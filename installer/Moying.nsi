@@ -70,6 +70,7 @@ Section "Edit Markdown 主程序 (必需)" SecCore
 
   File "/oname=EditMarkdown.exe" "${EXE_PATH}"
   File "..\README.md"
+  File "/oname=LICENSE.txt" "..\LICENSE"
   File "/oname=LICENSE-Scintilla.txt" "..\third_party\scintilla\License.txt"
   File "/oname=LICENSE-MD4C.md" "..\third_party\md4c\LICENSE.md"
 
@@ -117,6 +118,7 @@ Section "Uninstall"
   SetShellVarContext current
   Delete "$INSTDIR\EditMarkdown.exe"
   Delete "$INSTDIR\README.md"
+  Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\LICENSE-Scintilla.txt"
   Delete "$INSTDIR\LICENSE-MD4C.md"
   Delete "$INSTDIR\uninstall.exe"

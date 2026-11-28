@@ -1,96 +1,108 @@
-# Edit Markdown · Google Pixel UI 轻量级 Windows Markdown 编辑器
+# Edit Markdown
 
-Edit Markdown 是一款基于原生 Win32 API、Direct2D/DirectWrite 与 GDI+ 抗锯齿绘图构建的轻量级 C++17 Markdown 编辑器，面向 64 位 Windows 10 / Windows 11。v1.0.0 采用 **Google Pixel UI（Material You / Material 3 Expressive）** 视觉风格，兼具静态编译单文件零依赖优势与细腻的 Material You 桌面写作体验。
+Edit Markdown is a lightweight native Markdown editor for 64-bit Windows 10 and 11. It is written in C++17 and uses Win32, Direct2D, DirectWrite, and GDI+. Version 1.0.0 introduces a Google Pixel–inspired interface based on Material You and Material 3 Expressive. The portable build runs as a single executable without a separate runtime installation.
 
-## 功能特性
+## Download
 
-- **Google Pixel UI（Material You）视觉体系**：
-  - **OKLCH 感知色阶引擎**：由种子色自动生成完整 Material 3 色调层级（`Surface Container` 多层级表面、`Primary/Secondary/Tertiary Container`、状态叠加层与语法配色）。
-  - **无边框一体化 Pixel 顶栏**：保留 Windows 11 原生圆角、阴影与窗口贴靠，融合文档状态胶囊、视图切换分段按钮、主次操作胶囊及圆形窗口控制按钮。
-  - **Pixel Tablet 风格左侧导航栏**：顶部 56dp 圆角方形 FAB（新建文档）、胶囊激活指示器（编辑 / 设置）与左下角一键深浅色切换。
-  - **圆角色调双栏卡片与拖拽分栏**：Markdown 源码与实时预览分别置于 22dp 大圆角色调卡片中，支持顶部「源码 / 双栏 / 预览」一键切换及拖拽中间胶囊手柄调整分栏比例（双击恢复 50/50）。
-  - **Pixel 风格设置页与组件**：内置 Material 3 分段按钮、Android Pixel 风格 3 分区圆形动态取色盘（跟随 Windows 系统强调色 + 6 套 Pixel 经典色板）、字号步进器与带勾选态的 Material 3 Expressive Switch。
-  - **自绘 Pixel 模态弹窗与 Snackbar 轻提示**：未保存更改确认弹窗与保存/主题/开关切换反馈均统一采用 Material 3 视觉语言。
-- **高效编辑与实时排版**：
-  - 静态编译 Scintilla 源码区（行号、语法高亮、可调字号、自动换行、快捷键格式化）。
-  - MD4C + Windows RichEdit (`Msftedit.dll`) 实时双栏排版预览与双向按比例同步滚动。
-  - 独立「保存」（`Ctrl+S`）与「另存为」（`Ctrl+Shift+S`，支持 Markdown / PDF / 纯文本导出）操作，支持 UTF-8/BOM 原子读写、命令行打开及窗口拖拽打开 `.md` 文件。
-  - 设置项自动持久化至当前用户注册表（`HKCU\Software\Edit Markdown`，首次启动自动兼容迁移旧 `HKCU\Software\Moying` 设置）。
+Get the Windows x64 installer or portable ZIP from [GitHub Releases](https://github.com/li-zheng-prog/edit-markdown-cpp/releases). Extract the portable ZIP and run `EditMarkdown.exe` to use the editor without installing it.
 
-## 系统要求
+## Features
 
-- **操作系统**：Windows 10 (64 位，版本 1809+) 或 Windows 11 (64 位)
-- **架构**：x64 (`amd64`)
+### Interface and appearance
 
-## 技术栈与第三方依赖
+- **Dynamic Material You colors.** An OKLCH tonal palette generator derives surface, primary, secondary, and tertiary colors, state overlays, and syntax colors from a seed color.
+- **Integrated title bar.** A frameless title bar combines a document status indicator, a segmented view switcher, action buttons, and circular window controls. It retains native Windows 11 rounded corners, shadows, and window snapping.
+- **Pixel Tablet–inspired sidebar.** A 56 dp rounded New Document button, pill-shaped selection indicators for Editor and Settings, and a one-click light/dark toggle keep common actions within reach.
+- **Adjustable split view.** The source editor and live preview sit in separate cards with 22 dp rounded corners. Switch between Source, Split, and Preview, drag the divider to resize the panes, or double-click it to restore a 50/50 split.
+- **Settings and feedback.** The settings page includes a three-segment color picker with the Windows accent color and six Pixel-inspired palettes, a font-size stepper, and Material 3 Expressive switches. Custom dialogs confirm unsaved changes, and snackbars acknowledge saves and settings changes.
 
-| 组件 | 用途 | 许可证 |
+### Editing and preview
+
+- **Scintilla source editor** with line numbers, syntax highlighting, adjustable text size, word wrap, and formatting shortcuts.
+- **Live MD4C preview** with bidirectional proportional scrolling, LaTeX math, mind maps, and flowcharts.
+- **Save and export.** Use `Ctrl+S` to save, or `Ctrl+Shift+S` to save as Markdown, PDF, or plain text.
+- **UTF-8 support.** The editor reads UTF-8 with or without a byte-order mark and writes files atomically. Open a `.md` file from the command line or drag it onto the window.
+- **Persistent settings.** Preferences are stored under `HKCU\Software\Edit Markdown`. On first launch, the editor can migrate settings from `HKCU\Software\Moying`.
+
+## System requirements
+
+- 64-bit Windows 10, version 1809 or later, or Windows 11
+- x64 (`amd64`) processor
+
+## Technology and dependencies
+
+| Component | Role | License |
 | --- | --- | --- |
-| 原生 Win32 / GDI+ / DWM / UxTheme / RichEdit | 无边框顶栏、抗锯齿 Pixel UI 绘制、系统主题与预览 | Windows 系统组件 |
-| [Scintilla](third_party/scintilla/) | 源码编辑区、行号与语法样式 | Scintilla License（见 `third_party/scintilla/License.txt`） |
-| [MD4C](third_party/md4c/) | CommonMark / GFM Markdown 解析 | MIT License（见 `third_party/md4c/LICENSE.md`） |
+| Win32, Direct2D, DirectWrite, GDI+, DWM, and UxTheme | Native windowing, rendering, and system integration | Windows system components |
+| [Scintilla](third_party/scintilla/) | Source editing, line numbers, and styling | [Scintilla License](third_party/scintilla/License.txt) |
+| [MD4C](third_party/md4c/) | CommonMark and GFM parsing | [MIT License](third_party/md4c/LICENSE.md) |
 
-## 从源码构建
+## Build from source
 
-### 构建工具要求
+### Prerequisites
 
-- CMake 3.21+
-- Ninja（或 MSVC / Visual Studio 2022+）
-- MinGW-w64 x64 (GCC / `windres.exe`) 或 MSVC x64 工具链
-- NSIS 3.x (`makensis.exe`，用于打包 Windows 安装程序)
+- CMake 3.21 or newer
+- Ninja and an x64 MinGW-w64 toolchain with GCC and `windres.exe`, or Visual Studio 2022 or newer with the x64 MSVC toolchain
+- NSIS 3.x with `makensis.exe` on `PATH` if you want to build the installer
 
-### 配置与编译（MinGW + Ninja）
+### Configure and build with MinGW and Ninja
 
 ```powershell
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release -j 8
+cmake --build build-release --parallel 8
 ```
 
-> 若在部分 MinGW 版本下因中文路径导致 `windres.exe` 报错，可将 `-B` 构建目录改为纯英文路径（例如 `C:\edit-markdown-build`）。
+If `windres.exe` fails on a path containing non-ASCII characters, place the source and build directories under an ASCII-only path such as `C:\edit-markdown` and rerun the build commands.
 
-### 运行测试
+### Run the tests
 
 ```powershell
 ctest --test-dir build-release --output-on-failure
 ```
 
-## 打包安装程序（NSIS）
+### Build the NSIS installer
+
+Run the following from the repository root after compiling the editor.
 
 ```powershell
-New-Item -ItemType Directory -Force -Path ".\dist" | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 /DEXE_PATH="$PWD\build-release\EditMarkdown.exe" /DOUT_FILE="..\dist\EditMarkdown-1.0.0-win64-setup.exe" "installer\Moying.nsi"
+New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-1.0.0-win64-setup.exe installer\Moying.nsi
 ```
 
-输出安装包位于 `dist\EditMarkdown-1.0.0-win64-setup.exe`。`dist/` 已被 `.gitignore` 排除，安装包请通过 GitHub Releases 发布。
+The installer is written to `dist\EditMarkdown-1.0.0-win64-setup.exe`.
 
-## 项目结构
+## Project layout
 
 ```text
-├── .gitattributes
-├── .gitignore
-├── CHANGELOG.md
-├── CMakeLists.txt
-├── README.md
+├── CHANGELOG.md               # Release history
+├── CMakeLists.txt             # Build and test configuration
+├── LICENSE                    # GNU General Public License v3.0
+├── README.md                  # Project documentation
+├── dist/                      # Windows builds
+├── icon/                      # Icon assets and generation script
 ├── installer/
-│   └── Moying.nsi          # NSIS 安装程序脚本
+│   └── Moying.nsi             # NSIS installer script
 ├── src/
-│   ├── theme.h / .cpp      # Material You OKLCH 动态配色引擎与设置持久化
-│   ├── pixel_draw.h / .cpp # GDI+ 抗锯齿 Pixel UI 组件库与 Material 矢量图标
-│   ├── pixel_dialog.h/.cpp # Pixel 风格自绘模态弹窗
-│   ├── app.h / app.cpp     # 无边框顶栏、导航栏、双栏卡片、设置页与主控逻辑
-│   ├── document.h / .cpp   # UTF-8/BOM 文件原子读写
-│   ├── markdown.h / .cpp   # Markdown 高亮与 RTF 预览生成
-│   ├── Moying.ico          # Pixel 风格多分辨率应用图标
-│   ├── Moying.manifest     # PerMonitorV2 DPI 与 CommonControls v6 清单
-│   └── Moying.rc           # 资源清单、图标与版本信息
+│   ├── app.h, app.cpp         # Main window, editor, and settings
+│   ├── document.h, document.cpp # UTF-8 file handling and atomic saves
+│   ├── markdown.h, markdown.cpp # Markdown parsing and preview helpers
+│   ├── preview_view.h, preview_view.cpp # Direct2D and DirectWrite preview
+│   ├── theme.h, theme.cpp     # Material You palettes and persisted settings
+│   ├── pixel_draw.h, pixel_draw.cpp # GDI+ controls and vector icons
+│   ├── pixel_dialog.h, pixel_dialog.cpp # Custom dialogs
+│   ├── Moying.ico             # Application icon
+│   ├── Moying.manifest        # Per-Monitor V2 DPI and Common Controls v6
+│   └── Moying.rc              # Windows resources and version information
 ├── tests/
-│   └── core.cpp            # 高亮、RTF 渲染、Material You 配色与文档读写测试
+│   └── core.cpp               # Core editor and file-handling tests
 └── third_party/
-    ├── md4c/               # MD4C 源码与 MIT 许可证
-    └── scintilla/          # Scintilla 源码与许可证
+    ├── md4c/                  # MD4C source and MIT license
+    └── scintilla/             # Scintilla source and license
 ```
 
-## 第三方许可证
+## License
 
-- **Scintilla**: Copyright 1998-2021 by Neil Hodgson，详见 [`third_party/scintilla/License.txt`](third_party/scintilla/License.txt)。
-- **MD4C**: Copyright © 2016-2024 Martin Mitáš，MIT 许可证，详见 [`third_party/md4c/LICENSE.md`](third_party/md4c/LICENSE.md)。
+Edit Markdown is licensed under the GNU General Public License version 3 only (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full text.
+
+- **Scintilla** is copyright 1998–2021 by Neil Hodgson. See the [Scintilla License](third_party/scintilla/License.txt).
+- **MD4C** is copyright 2016–2024 by Martin Mitáš and distributed under the [MIT License](third_party/md4c/LICENSE.md).
