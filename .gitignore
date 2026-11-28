@@ -1,0 +1,29 @@
+# Build output
+/build*/
+/out/
+/cmake-build-*/
+CMakeUserPresets.json
+
+# Installer output (publish via GitHub Releases)
+/dist/
+
+# IDE / editor
+/.vs/
+/.vscode/
+/.idea/
+*.user
+*.suo
+
+# Compiled artifacts
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.ilk
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,884 @@
+// 核心模块单元测试：覆盖 Markdown 高亮、多语言代码分词、LaTeX 数学解析、
+// RTF 预览、Material You 调色板、文档原子读写、连续圆角几何、多标签栏布局、
+// 快捷键管理、字体枚举与混排切分、思维导图及流程图解析布局等无界面逻辑。
+#include "apple_corners.h"
+#include "document.h"
+#include "flowchart.h"
+#include "fonts.h"
+#include "hotkeys.h"
+#include "markdown.h"
+#include "math_ast.h"
+#include "mindmap.h"
+#include "syntax.h"
+#include "tab_bar.h"
+#include "theme.h"
+#include <cassert>
+#include <cmath>
+#include <filesystem>
+#include <string>
+
+namespace {
+// 按 BT.601 权重估算 RGB 颜色的感知亮度（0..255），用于校验明暗对比度。
+int luminance(COLORREF c) {
+    return (299 * GetRValue(c) + 587 * GetGValue(c) + 114 * GetBValue(c)) / 1000;
+}
+
+// 查找指定偏移位置命中的代码语法分词类型，未命中则视为普通文本。
+moying::CodeToken tokenAt(const std::vector<moying::CodeTokenSpan>& spans, size_t offset) {
+    for (const auto& sp : spans) {
+        if (offset >= sp.start && offset < sp.start + sp.length) return sp.token;
+    }
+    return moying::CodeToken::Plain;
+}
+} // namespace
+
+int main() {
+    using namespace moying;
+
+    // 1. Existing Markdown highlighting tests
+    // [测试组 1] 基础 Markdown 语法高亮：标题、粗体、行内代码、引用、任务列表、链接及无语言围栏代码块。
+    const auto styled = highlight("# title\n\n**bold** and `code`\n");
+    assert(styled.size() == 29);
+    assert(styled[0] == Heading);
+    assert(styled[2] == Heading);
+    assert(styled[9] == Strong);
+    assert(styled[11] == Strong);
+    assert(styled[22] == Code);
+    assert(styled[25] == Code);
+
+    const std::string_view multiSrc = "> quote\n- [x] task\n[link](https://example.com)\n```\ncode\n```\n";
+    const auto multi = highlight(multiSrc);
+    assert(multi[0] == Quote);
+    assert(multi[8] == Marker);
+    assert(multi[10] == Marker);
+    const auto linkPos = multiSrc.find("[link]");
+    assert(multi[linkPos] == Link);
+    const auto fencePos = multiSrc.find("```");
+    assert(multi[fencePos] == Fence);
+    assert(multi[fencePos + 4] == Code); // untagged fence stays plain Code
+
+    // 2. VS Code syntax highlighter tests across languages
+    // [测试组 2] 多语言代码分词高亮：语言名归一、C++/Python/JSON/HTML/CSS 词法分类、UTF-16 偏移对齐与深浅色板。
+    {
+        assert(normalizeCodeLang("C++") == "cpp");
+        assert(normalizeCodeLang("tsx") == "tsx");
+        assert(normalizeCodeLang("py") == "python");
+        assert(normalizeCodeLang("ps1") == "powershell");
+        assert(isMathFenceLang("math"));
+        assert(isMathFenceLang("KaTeX"));
+        assert(!isMathFenceLang("latex"));
+        assert(displayCodeLang("cpp") == L"C++");
+        assert(displayCodeLang("ts") == L"TypeScript");
+
+        // C++ highlighting: preprocessor, comments, control vs declaration keywords, types, functions, strings, escapes, numbers
+        const std::string cpp = "#include <vector>\n/* multi\nline */\nint main() {\n    if (true) return 42;\n    const char* s = \"hi\\n\";\n}\n";
+        const auto cppSpans = tokenizeCode(cpp, "cpp");
+        assert(tokenAt(cppSpans, cpp.find("#include")) == CodeToken::Preprocessor);
+        assert(tokenAt(cppSpans, cpp.find("<vector>")) == CodeToken::String);
+        assert(tokenAt(cppSpans, cpp.find("multi")) == CodeToken::Comment);
+        assert(tokenAt(cppSpans, cpp.find("line")) == CodeToken::Comment);
+        assert(tokenAt(cppSpans, cpp.find("int ")) == CodeToken::Keyword);
+        assert(tokenAt(cppSpans, cpp.find("main")) == CodeToken::Function);
+        assert(tokenAt(cppSpans, cpp.find("if ")) == CodeToken::Control);
+        assert(tokenAt(cppSpans, cpp.find("true")) == CodeToken::Constant);
+        assert(tokenAt(cppSpans, cpp.find("return")) == CodeToken::Control);
+        assert(tokenAt(cppSpans, cpp.find("42")) == CodeToken::Number);
+        assert(tokenAt(cppSpans, cpp.find("\"hi")) == CodeToken::String);
+        assert(tokenAt(cppSpans, cpp.find("\\n")) == CodeToken::Escape);
+
+        // Python highlighting: decorator, def, triple-quoted string, f-string, comment
+        const std::string py = "@dataclass\ndef foo(x: int) -> str:\n    # note\n    return f\"val={x}\"\n";
+        const auto pySpans = tokenizeCode(py, "python");
+        assert(tokenAt(pySpans, py.find("@dataclass")) == CodeToken::Preprocessor);
+        assert(tokenAt(pySpans, py.find("def ")) == CodeToken::Keyword);
+        assert(tokenAt(pySpans, py.find("foo")) == CodeToken::Function);
+        assert(tokenAt(pySpans, py.find("int")) == CodeToken::Type);
+        assert(tokenAt(pySpans, py.find("# note")) == CodeToken::Comment);
+        assert(tokenAt(pySpans, py.find("return")) == CodeToken::Control);
+
+        // JSON highlighting: property keys as Attribute vs values as String/Number/Constant
+        const std::string json = "{\"name\": \"Moying\", \"ver\": 2, \"ok\": true}";
+        const auto jsonSpans = tokenizeCode(json, "json");
+        assert(tokenAt(jsonSpans, json.find("\"name\"")) == CodeToken::Attribute);
+        assert(tokenAt(jsonSpans, json.find("\"Moying\"")) == CodeToken::String);
+        assert(tokenAt(jsonSpans, json.find("2")) == CodeToken::Number);
+        assert(tokenAt(jsonSpans, json.find("true")) == CodeToken::Constant);
+
+        // HTML & CSS highlighting
+        const std::string html = "<div class=\"card\"><!-- c --></div>";
+        const auto htmlSpans = tokenizeCode(html, "html");
+        assert(tokenAt(htmlSpans, html.find("div")) == CodeToken::Tag);
+        assert(tokenAt(htmlSpans, html.find("class")) == CodeToken::Attribute);
+        assert(tokenAt(htmlSpans, html.find("\"card\"")) == CodeToken::String);
+        assert(tokenAt(htmlSpans, html.find("<!--")) == CodeToken::Comment);
+
+        const std::string css = ".card { color: #ff00aa; margin: 12px; }";
+        const auto cssSpans = tokenizeCode(css, "css");
+        assert(tokenAt(cssSpans, css.find(".card")) == CodeToken::Tag);
+        assert(tokenAt(cssSpans, css.find("color")) == CodeToken::Attribute);
+        assert(tokenAt(cssSpans, css.find("#ff00aa")) == CodeToken::Constant);
+        assert(tokenAt(cssSpans, css.find("12px")) == CodeToken::Number);
+
+        // UTF-8 -> UTF-16 offset conversion with CJK characters before token
+        const std::string cjkCpp = "// 中文注释\nreturn 1;\n";
+        const auto u16Spans = tokenizeCodeForUtf16(cjkCpp, "cpp");
+        const std::wstring wide = toWide(cjkCpp);
+        const size_t retU16 = wide.find(L"return");
+        assert(tokenAt(u16Spans, retU16) == CodeToken::Control);
+
+        // VS Code palette Dark+ vs Light+ sanity
+        const auto vsDark = vscodeCodePalette(true);
+        const auto vsLight = vscodeCodePalette(false);
+        assert(luminance(vsDark.bg) < 50);
+        assert(luminance(vsLight.bg) > 220);
+        assert(vsDark.tokens[static_cast<size_t>(CodeToken::Keyword)] != vsDark.tokens[static_cast<size_t>(CodeToken::Control)]);
+        assert(vsLight.tokens[static_cast<size_t>(CodeToken::Keyword)] != vsLight.tokens[static_cast<size_t>(CodeToken::Control)]);
+    }
+
+    // 3. Upgraded Markdown source highlighter tests (tagged code, math, tables, quotes, intraword _, nested lists, HR, parens link)
+    // [测试组 3] 增强版 Markdown 源码高亮：带语言代码块、公式防斜体误判、货币 $ 防公式误判、表格、嵌套列表与含括号链接。
+    {
+        const std::string md =
+            "```cpp\n"
+            "int x = 1;\n"
+            "```\n"
+            "公式$a_1 + b_2$结束，价格 $5 到 $10。\n"
+            "$$\n"
+            "\\frac{a}{b}\n"
+            "$$\n"
+            "| Col1 | Col2 |\n"
+            "| --- | :---: |\n"
+            "| a | b |\n"
+            "- item\n"
+            "    - nested\n"
+            "foo_bar_baz and [C](https://en.wikipedia.org/wiki/C_(lang))\n"
+            "\n---\n";
+        const auto st = highlight(md);
+        assert(st.size() == md.size());
+        assert(st[md.find("int")] == CodeKeyword);
+        assert(st[md.find("1;")] == CodeNumber);
+        assert(st[md.find("a_1")] == Math);
+        assert(st[md.find("_1")] == Math); // underscore inside math must NOT become Italic!
+        assert(st[md.find("$5")] == Normal); // currency must NOT become Math!
+        assert(st[md.find("\\frac")] == Math);
+        assert(st[md.find("| ---")] == TablePipe);
+        assert(st[md.find("| a")] == TablePipe);
+        assert(st[md.find("- nested")] == Marker); // 4-space nested list must NOT become Code!
+        assert(st[md.find("bar")] == Normal); // intraword underscore must NOT become Italic!
+        assert(st[md.find("(lang))") + 6] == Link); // balanced parens in URL stay Link!
+        assert(st[md.find("\n---") + 1] == Marker); // standalone HR highlighted as Marker!
+    }
+
+    // 4. LaTeX Math preprocessor & AST parser tests
+    // [测试组 4] LaTeX 数学公式预处理提取（含引用块内块级公式与货币/代码排除）及 AST 解析容错。
+    {
+        const std::string doc =
+            "中文$E=mc^2$无空格，价格 $5 和 $10 不是公式，代码 `$x$` 不处理，后续公式 $y+1$ 正常。\n\n"
+            "$$\n"
+            "\\int_{0}^{\\infty} e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n"
+            "$$\n\n"
+            "> $$\n"
+            "> \\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}\n"
+            "> $$\n";
+        const auto pre = extractMarkdownMath(doc);
+        assert(pre.items.size() == 4);
+        assert(!pre.items[0].display && pre.items[0].latex == "E=mc^2");
+        assert(!pre.items[1].display && pre.items[1].latex == "y+1");
+        assert(pre.items[2].display && pre.items[2].latex.find("\\frac{\\sqrt{\\pi}}{2}") != std::string::npos);
+        assert(pre.items[3].display && pre.items[3].latex.find("\\begin{pmatrix}") != std::string::npos);
+        assert(pre.markdown.find("$5") != std::string::npos);
+        assert(pre.markdown.find("$10") != std::string::npos);
+        assert(pre.markdown.find("`$x$`") != std::string::npos);
+
+        // AST structural checks
+        const auto fracAst = parseLatexMath(L"\\frac{a+b}{c}");
+        assert(fracAst.kind == MathNodeKind::Frac && fracAst.hasBar && fracAst.children.size() == 2);
+
+        const auto sqrtAst = parseLatexMath(L"\\sqrt[3]{x^2 + 1}");
+        assert(sqrtAst.kind == MathNodeKind::Sqrt && sqrtAst.children.size() == 2);
+
+        const auto matAst = parseLatexMath(L"\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}");
+        assert(matAst.kind == MathNodeKind::Matrix && matAst.rows.size() == 2 && matAst.rows[0].size() == 2);
+        assert(matAst.leftDelim == L"(" && matAst.rightDelim == L")");
+
+        const auto casesAst = parseLatexMath(L"\\begin{cases} x & x \\ge 0 \\\\ -x & x < 0 \\end{cases}");
+        assert(casesAst.kind == MathNodeKind::Matrix && casesAst.isCases && casesAst.rows.size() == 2);
+
+        const auto sumAst = parseLatexMath(L"\\sum_{i=1}^{n} i^2");
+        assert(sumAst.kind == MathNodeKind::Row && !sumAst.children.empty());
+        assert(sumAst.children[0].kind == MathNodeKind::Scripts);
+
+        // Malformed / unbalanced LaTeX must never crash or hang
+        const auto malformed = parseLatexMath(L"\\frac{a}{\\sqrt{\\left( \\begin{matrix} 1 & \\unknowncmd {{{");
+        (void)malformed;
+    }
+
+    // 5. System default font & Legacy Markdown to RTF tests
+    // [测试组 5] 系统默认字体/区域探测与传统 Markdown -> RTF 渲染器校验（字体表、加粗、高亮、表格及空输入）。
+    const std::wstring sysFont = readSystemDefaultFontFamily();
+    assert(!sysFont.empty());
+    const std::wstring sysLocale = readSystemDefaultLocaleName();
+    assert(!sysLocale.empty());
+    {
+        std::string sysFontRtf;
+        for (wchar_t ch : sysFont) {
+            const unsigned cp = static_cast<unsigned>(ch);
+            if (cp < 0x80) {
+                if (cp >= 32) sysFontRtf.push_back(static_cast<char>(cp));
+            } else {
+                const int signedUnit = cp > 32767 ? static_cast<int>(cp) - 65536 : static_cast<int>(cp);
+                sysFontRtf += "\\u" + std::to_string(signedUnit) + '?';
+            }
+        }
+        const PreviewColors palette{0x00111111, 0x00222222, 0x00333333, 0x00444444, 0x00555555, 0x00666666};
+        const auto rtf = renderMarkdown("# Title\n\nHello **world** &amp; `code`\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", palette, 9000);
+        assert(rtf.rfind("{\\rtf1", 0) == 0);
+        assert(rtf.find("{\\f0\\fnil\\fcharset1 " + sysFontRtf + ";}") != std::string::npos);
+        assert(rtf.find("{\\f1\\fnil\\fcharset1 " + sysFontRtf + ";}") != std::string::npos);
+        assert(rtf.find("Cascadia Mono") == std::string::npos);
+        assert(rtf.find("JetBrains Mono") == std::string::npos);
+        assert(rtf.find("Title") != std::string::npos);
+        assert(rtf.find("\\b ") != std::string::npos);
+        assert(rtf.find("\\highlight4\\cf6 ") != std::string::npos);
+        assert(rtf.find("\\trowd") != std::string::npos);
+        assert(rtf.find("\\u38?") != std::string::npos || rtf.find('&') != std::string::npos);
+
+        const auto emptyRtf = renderMarkdown("", palette, 9000);
+        assert(emptyRtf.rfind("{\\rtf1", 0) == 0);
+    }
+
+    // 6. Material You palette generation tests
+    // [测试组 6] Material You 动态色板：明暗层次对比度、全部预设种子色及低彩度灰种子回退蓝色相校验。
+    const auto lightP = buildMaterialPalette(RGB(26, 115, 232), false);
+    assert(!lightP.dark);
+    assert(luminance(lightP.cardBg) > luminance(lightP.canvasBg));
+    assert(luminance(lightP.cardBg) > 240);
+    assert(luminance(lightP.onSurface) < 65);
+    assert(luminance(lightP.primaryContainer) > 190);
+    assert(luminance(lightP.onPrimaryContainer) < 85);
+
+    const auto darkP = buildMaterialPalette(RGB(26, 115, 232), true);
+    assert(darkP.dark);
+    assert(luminance(darkP.cardBg) > luminance(darkP.canvasBg));
+    assert(luminance(darkP.canvasBg) < 40);
+    assert(luminance(darkP.onSurface) > 210);
+    assert(luminance(darkP.primary) > 140);
+    assert(luminance(darkP.onPrimary) < 70);
+
+    const auto& presets = accentPresets();
+    assert(presets.size() == kAccentPresetCount);
+    for (size_t i = 1; i < presets.size(); ++i) {
+        const auto pLight = buildMaterialPalette(presets[i].seed, false);
+        const auto pDark = buildMaterialPalette(presets[i].seed, true);
+        assert(pLight.primary != pLight.surface);
+        assert(pDark.primary != pDark.surface);
+    }
+
+    const auto grayP = buildMaterialPalette(RGB(128, 128, 128), false);
+    assert(GetBValue(grayP.primary) > GetRValue(grayP.primary));
+
+    // 8. Apple continuous corner geometry & concentricity invariants
+    // [测试组 8] Apple 连续圆角几何不变量：嵌套同心圆角半径公式、60% 平滑过渡圆心一致、胶囊退化与选择性圆角路径。
+    {
+        using namespace moying::apple;
+        auto approxEq = [](float a, float b, float eps = 1e-3f) { return std::abs(a - b) <= eps; };
+
+        // Concentricity formulas across all UI containers
+        assert(approxEq(concentricRadius(kToolbarRadiusDp, static_cast<float>(kFormatBarPadDp)), 6.0f));
+        assert(approxEq(concentricRadius(kRailIslandRadiusDp, static_cast<float>(kRailIslandPadDp)), 8.0f));
+        assert(approxEq(kIconBadgeRadiusDp, kButtonRadiusDp));
+        assert(approxEq(kNavItemRadiusDp, kButtonRadiusDp));
+        assert(approxEq(concentricRadius(kWorkspaceCardRadiusDp, static_cast<float>(kCardHeaderPadDp)), 6.0f));
+        assert(approxEq(concentricRadius(kSettingsCardRadiusDp, static_cast<float>(kSettingsRowInsetDp)), 8.0f));
+        assert(approxEq(concentricRadius(kSegmentedRadiusDp, static_cast<float>(kSegmentedPadDp)), 6.0f));
+        assert(approxEq(concentricRadius(kSegmentedCompactRadiusDp, static_cast<float>(kSegmentedCompactPadDp)), 6.0f));
+        assert(approxEq(concentricRadius(kPreviewCardRadiusDp, kCodeHeaderPadDp, kMinControlRadiusDp), 6.0f));
+        const float q2 = concentricRadius(kPreviewCardRadiusDp, kQuoteInnerPadDp, kMinNestedRadiusDp);
+        assert(approxEq(q2, 6.0f));
+        const float q3 = concentricRadius(q2, kQuoteInnerPadDp, kMinNestedRadiusDp);
+        assert(approxEq(q3, kMinNestedRadiusDp)); // floors cleanly at 4dp
+
+        // Full continuous corner (60% smoothing) preserves exact arc center at (r, r)
+        const CornerSpec outer = computeCornerSpec(14.0f, 100.0f, 100.0f);
+        assert(outer.active && outer.hasTransition);
+        assert(approxEq(outer.radius, 14.0f));
+        assert(approxEq(outer.reach, 14.0f * (1.0f + kCornerSmoothing)));
+        const float outerDx = outer.segs[0].end.x - outer.radius;
+        const float outerDy = outer.segs[0].end.y - outer.radius;
+        assert(approxEq(std::hypot(outerDx, outerDy), outer.radius, 1e-2f));
+        assert(approxEq(outer.segs[1].end.x, outer.segs[0].end.y));
+        assert(approxEq(outer.segs[1].end.y, outer.segs[0].end.x));
+        assert(approxEq(outer.segs[2].end.x, 0.0f) && approxEq(outer.segs[2].end.y, outer.reach));
+
+        // Inner concentric corner inset by 6dp shares the EXACT same circular arc center (14, 14)
+        const float pad = 6.0f;
+        const CornerSpec inner = computeCornerSpec(concentricRadius(14.0f, pad), 94.0f, 94.0f);
+        assert(inner.active && approxEq(inner.radius, 8.0f));
+        const float innerWorldX = pad + inner.segs[0].end.x;
+        const float innerWorldY = pad + inner.segs[0].end.y;
+        assert(approxEq(std::hypot(innerWorldX - 14.0f, innerWorldY - 14.0f), 8.0f, 1e-2f));
+
+        // Full capsule gracefully degrades to pure circular arc without transition Beziers
+        const CornerSpec cap = computeCornerSpec(14.0f, 14.0f, 14.0f);
+        assert(cap.active && !cap.hasTransition);
+        assert(approxEq(cap.reach, 14.0f));
+        assert(approxEq(cap.segs[0].end.x, 14.0f) && approxEq(cap.segs[0].end.y, 0.0f));
+        assert(approxEq(cap.segs[1].end.x, 0.0f) && approxEq(cap.segs[1].end.y, 14.0f));
+
+        // Selective top-only corners emit exact 6 cubics (3 per rounded corner) and close cleanly
+        int begins = 0, cubics = 0, closes = 0;
+        emitContinuousRoundRect(
+            0.0f, 0.0f, 200.0f, 32.0f, 12.0f,
+            true, true, false, false,
+            [&](Point2F) { ++begins; },
+            [&](Point2F) {},
+            [&](Point2F, Point2F, Point2F) { ++cubics; },
+            [&]() { ++closes; });
+        assert(begins == 1 && cubics == 6 && closes == 1);
+    }
+
+    // 7. Document read/write tests
+    // [测试组 7] 文档原子读写往返校验：UTF-8 BOM 保留与非法字节序列拦截。
+    const auto temp = std::filesystem::temp_directory_path() / "moying-core-test.md";
+    Document original{"你好\n\n# 标题\n", true};
+    std::wstring error;
+    assert(writeDocument(temp.wstring(), original, error));
+    Document loaded;
+    assert(readDocument(temp.wstring(), loaded, error));
+    assert(loaded.utf8 == original.utf8);
+    assert(loaded.bom);
+
+    Document invalid{"\xff\xfe", false};
+    assert(!writeDocument(temp.wstring(), invalid, error));
+    std::filesystem::remove(temp);
+
+    // 9. Multi-tab layout, overflow scrolling, drag reorder, and path deduplication tests
+    // [测试组 9] 多标签栏核心逻辑：自然排版、等比压缩、溢出滚动、命中测试、拖拽滞回、关闭切焦、路径归一与重名消歧。
+    {
+        TabBarMetrics m{};
+        m.bounds = RECT{100, 12, 700, 46}; // 600px available width
+        m.tabGap = 6;
+        m.minTabWidth = 120;
+        m.maxTabWidth = 210;
+        m.newBtnSize = 34;
+        m.scrollBtnWidth = 26;
+        m.scrollBtnGap = 4;
+        m.closeBtnSize = 20;
+        m.closeRightPad = 7;
+
+        // Natural widths fit cleanly without shrinking or overflow
+        const auto fit = computeTabBarLayout(m, {140, 180}, 0);
+        assert(!fit.overflowing);
+        assert(fit.tabs.size() == 2);
+        assert(fit.tabs[0].width == 140);
+        assert(fit.tabs[1].width == 180);
+        assert(fit.tabs[0].rect.left == 100 && fit.tabs[0].rect.right == 240);
+        assert(fit.tabs[1].rect.left == 246 && fit.tabs[1].rect.right == 426);
+        assert(fit.newBtnRect.left == 432 && fit.newBtnRect.right == 466);
+        assert(fit.scrollLeftRect.right == fit.scrollLeftRect.left);
+        assert(fit.maxScrollX == 0);
+
+        // Hit testing tab body, close button, '+' button, and trailing caption gap
+        assert(hitTestTabBarLayout(fit, 120, 28) == (TabHit{TabHitPart::TabBody, 0}));
+        assert(hitTestTabBarLayout(fit, fit.tabs[0].closeRect.left + 4, 28) == (TabHit{TabHitPart::TabClose, 0}));
+        assert(hitTestTabBarLayout(fit, 260, 28) == (TabHit{TabHitPart::TabBody, 1}));
+        assert(hitTestTabBarLayout(fit, fit.newBtnRect.left + 10, 28) == (TabHit{TabHitPart::NewTabButton, -1}));
+        assert(hitTestTabBarLayout(fit, 650, 28) == (TabHit{TabHitPart::None, -1}));
+
+        // Proportional shrink before overflow (4 tabs * 180 natural = 738 > 560, but 4 * 120 + 18 = 498 <= 560)
+        const auto shrunk = computeTabBarLayout(m, {140, 200, 180, 200}, 0);
+        assert(!shrunk.overflowing);
+        assert(shrunk.tabs.size() == 4);
+        assert(shrunk.newBtnRect.right <= m.bounds.right);
+        for (const auto& slot : shrunk.tabs) {
+            assert(slot.width >= m.minTabWidth);
+        }
+
+        // Overflow mode activates scroll buttons and clamps scrollX (6 tabs * 120 + 30 = 750 > 560)
+        const auto over = computeTabBarLayout(m, {160, 160, 160, 160, 160, 160}, 99999);
+        assert(over.overflowing);
+        assert(over.scrollLeftRect.right > over.scrollLeftRect.left);
+        assert(over.scrollRightRect.right > over.scrollRightRect.left);
+        assert(over.newBtnRect.right == m.bounds.right);
+        assert(over.maxScrollX > 0);
+        assert(over.scrollX == over.maxScrollX);
+        assert(hitTestTabBarLayout(over, over.scrollLeftRect.left + 5, 28) == (TabHit{TabHitPart::ScrollLeftButton, -1}));
+        assert(hitTestTabBarLayout(over, over.scrollRightRect.left + 5, 28) == (TabHit{TabHitPart::ScrollRightButton, -1}));
+
+        // Ensure hidden leftmost tab scrolls cleanly back into view
+        const int backToFirst = ensureTabVisibleScrollX(over, 0);
+        assert(backToFirst == 0);
+        const auto atStart = computeTabBarLayout(m, {160, 160, 160, 160, 160, 160}, 0);
+        assert(ensureTabVisibleScrollX(atStart, 5) == atStart.maxScrollX);
+
+        // Drag reorder hysteresis check across uneven tab widths
+        assert(computeTabDragTargetIndex(fit, 0, (fit.tabs[1].rect.left + fit.tabs[1].rect.right) / 2 + 1) == 1);
+        assert(computeTabDragTargetIndex(fit, 0, (fit.tabs[1].rect.left + fit.tabs[1].rect.right) / 2 - 1) == 0);
+        assert(computeTabDragTargetIndex(fit, 1, (fit.tabs[0].rect.left + fit.tabs[0].rect.right) / 2 - 1) == 0);
+
+        // Next active tab index after close
+        assert(nextActiveTabAfterClose(3, 1, 0) == 0); // closed left of active
+        assert(nextActiveTabAfterClose(3, 1, 2) == 1); // closed right of active
+        assert(nextActiveTabAfterClose(3, 1, 1) == 1); // closed active middle -> right neighbor slides into index 1
+        assert(nextActiveTabAfterClose(3, 2, 2) == 1); // closed active rightmost -> selects left neighbor
+        assert(nextActiveTabAfterClose(1, 0, 0) == 0); // last tab resets to 0
+
+        // Windows path canonicalization (case & slash insensitive)
+        assert(canonicalFilePathKey(L"C:/Docs/Sub/../Readme.MD") == canonicalFilePathKey(L"c:\\docs\\readme.md"));
+        assert(fileBaseName(L"C:\\Users\\demo\\notes.md") == L"notes.md");
+
+        // Untitled sequential allocation fills lowest unused gap
+        assert(allocateUntitledTabName({}) == L"\u672A\u547D\u540D.md");
+        assert(allocateUntitledTabName({L"\u672A\u547D\u540D.md"}) == L"\u672A\u547D\u540D 2.md");
+        assert(allocateUntitledTabName({L"\u672A\u547D\u540D.md", L"\u672A\u547D\u540D 3.md"}) == L"\u672A\u547D\u540D 2.md");
+
+        // Duplicate filename disambiguation uses parent folder
+        const auto labels = buildTabDisplayLabels(
+            {L"C:\\repo\\docs\\README.md", L"C:\\repo\\api\\README.md", L"C:\\repo\\CHANGELOG.md", L""},
+            {L"", L"", L"", L"\u672A\u547D\u540D.md"});
+        assert(labels.size() == 4);
+        assert(labels[0] == L"docs/README.md");
+        assert(labels[1] == L"api/README.md");
+        assert(labels[2] == L"CHANGELOG.md");
+        assert(labels[3] == L"\u672A\u547D\u540D.md");
+    }
+
+    // 10. Obsidian default hotkeys, customization, conflict resolution, and install-dir JSON persistence
+    // [测试组 10] 快捷键管理：Obsidian 默认映射、小键盘缩放回退、解析校验、冲突解决、JSON 原子持久化及双语标签。
+    {
+        HotkeyManager hk;
+
+        // Every Obsidian default must be conflict-free and unmodified initially
+        assert(!hk.hasAnyConflict());
+        assert(!hk.hasAnyCustomization());
+        assert(hk.customizedCount() == 0);
+
+        // Verify key Obsidian Windows defaults
+        assert(hk.chordFor(HotkeyAction::NewNote) == (KeyChord{kModCtrl, 'N'}));
+        assert(hk.chordFor(HotkeyAction::OpenFile) == (KeyChord{kModCtrl, 'O'}));
+        assert(hk.chordFor(HotkeyAction::Save) == (KeyChord{kModCtrl, 'S'}));
+        assert(hk.chordFor(HotkeyAction::SaveAs) == (KeyChord{kModCtrl | kModShift, 'S'}));
+        assert(hk.chordFor(HotkeyAction::NewTab) == (KeyChord{kModCtrl, 'T'}));
+        assert(hk.chordFor(HotkeyAction::CloseTab) == (KeyChord{kModCtrl, 'W'}));
+        assert(hk.chordFor(HotkeyAction::ReopenClosedTab) == (KeyChord{kModCtrl | kModShift, 'T'}));
+        assert(hk.chordFor(HotkeyAction::NextTab) == (KeyChord{kModCtrl, VK_TAB}));
+        assert(hk.chordFor(HotkeyAction::PrevTab) == (KeyChord{kModCtrl | kModShift, VK_TAB}));
+        assert(hk.chordFor(HotkeyAction::Tab1) == (KeyChord{kModCtrl, '1'}));
+        assert(hk.chordFor(HotkeyAction::Tab8) == (KeyChord{kModCtrl, '8'}));
+        assert(hk.chordFor(HotkeyAction::TabLast) == (KeyChord{kModCtrl, '9'}));
+        assert(hk.chordFor(HotkeyAction::ToggleReadEdit) == (KeyChord{kModCtrl, 'E'}));
+        assert(hk.chordFor(HotkeyAction::ViewEditor).empty());
+        assert(hk.chordFor(HotkeyAction::ViewSplit).empty());
+        assert(hk.chordFor(HotkeyAction::ViewPreview).empty());
+        assert(hk.chordFor(HotkeyAction::ZoomIn) == (KeyChord{kModCtrl, VK_OEM_PLUS}));
+        assert(hk.chordFor(HotkeyAction::ZoomOut) == (KeyChord{kModCtrl, VK_OEM_MINUS}));
+        assert(hk.chordFor(HotkeyAction::ZoomReset) == (KeyChord{kModCtrl, '0'}));
+        assert(hk.chordFor(HotkeyAction::OpenSettings) == (KeyChord{kModCtrl, VK_OEM_COMMA}));
+        assert(hk.chordFor(HotkeyAction::Redo) == (KeyChord{kModCtrl | kModShift, 'Z'}));
+        assert(hk.chordFor(HotkeyAction::PastePlain) == (KeyChord{kModCtrl | kModShift, 'V'}));
+        assert(hk.chordFor(HotkeyAction::DeleteLine) == (KeyChord{kModCtrl, 'D'}));
+        assert(hk.chordFor(HotkeyAction::Indent) == (KeyChord{kModCtrl, VK_OEM_6}));
+        assert(hk.chordFor(HotkeyAction::Unindent) == (KeyChord{kModCtrl, VK_OEM_4}));
+        assert(hk.chordFor(HotkeyAction::ToggleBold) == (KeyChord{kModCtrl, 'B'}));
+        assert(hk.chordFor(HotkeyAction::ToggleItalic) == (KeyChord{kModCtrl, 'I'}));
+        assert(hk.chordFor(HotkeyAction::InsertLink) == (KeyChord{kModCtrl, 'K'}));
+        assert(hk.chordFor(HotkeyAction::ToggleCheckbox) == (KeyChord{kModCtrl, 'L'}));
+        assert(hk.chordFor(HotkeyAction::ToggleComment) == (KeyChord{kModCtrl, VK_OEM_2}));
+
+        // Numpad fallback matching for zoom shortcuts
+        const auto npPlus = hk.matchChord(KeyChord{kModCtrl, VK_ADD});
+        assert(npPlus.size() == 1 && npPlus[0] == HotkeyAction::ZoomIn);
+        const auto npMinus = hk.matchChord(KeyChord{kModCtrl, VK_SUBTRACT});
+        assert(npMinus.size() == 1 && npMinus[0] == HotkeyAction::ZoomOut);
+        const auto npZero = hk.matchChord(KeyChord{kModCtrl, VK_NUMPAD0});
+        assert(npZero.size() == 1 && npZero[0] == HotkeyAction::ZoomReset);
+
+        // Chord formatting, serialization, parsing & validation
+        assert(HotkeyManager::formatChord(KeyChord{kModCtrl | kModShift, 'T'}) == L"Ctrl+Shift+T");
+        assert(HotkeyManager::formatChord(KeyChord{kModCtrl, VK_OEM_PLUS}) == L"Ctrl+=");
+        assert(HotkeyManager::formatChord(KeyChord{kModCtrl, VK_OEM_2}) == L"Ctrl+/");
+        assert(HotkeyManager::formatChord(KeyChord{kModNone, VK_F2}) == L"F2");
+
+        KeyChord parsed{};
+        assert(HotkeyManager::parseChord("Ctrl+Alt+Shift+K", parsed) &&
+               parsed == (KeyChord{kModCtrl | kModAlt | kModShift, 'K'}));
+        assert(HotkeyManager::parseChord("Mod+=", parsed) && parsed == (KeyChord{kModCtrl, VK_OEM_PLUS}));
+        assert(HotkeyManager::parseChord("Ctrl++", parsed) && parsed == (KeyChord{kModCtrl, VK_OEM_PLUS}));
+        assert(HotkeyManager::parseChord("Ctrl+Numpad+", parsed) && parsed == (KeyChord{kModCtrl, VK_ADD}));
+        assert(HotkeyManager::parseChord("F5", parsed) && parsed == (KeyChord{kModNone, VK_F5}));
+        assert(HotkeyManager::parseChord("", parsed) && parsed.empty());
+        assert(!HotkeyManager::parseChord("A", parsed));       // bare printable key rejected
+        assert(!HotkeyManager::parseChord("Shift+A", parsed)); // Shift-only printable rejected
+        assert(!HotkeyManager::parseChord("Escape", parsed));  // bare Escape rejected
+        assert(HotkeyManager::isModifierVk(VK_CONTROL) && !HotkeyManager::isValidChord(KeyChord{kModCtrl, VK_CONTROL}));
+
+        // Conflict detection and "keep this action" resolution
+        hk.setChord(HotkeyAction::ToggleItalic, KeyChord{kModCtrl, 'B'});
+        assert(hk.hasConflict(HotkeyAction::ToggleBold));
+        assert(hk.hasConflict(HotkeyAction::ToggleItalic));
+        assert(hk.conflictActionCount() == 2);
+        const auto confs = hk.conflictsFor(HotkeyAction::ToggleItalic);
+        assert(confs.size() == 1 && confs[0] == HotkeyAction::ToggleBold);
+
+        const int cleared = hk.resolveConflictsKeeping(HotkeyAction::ToggleItalic);
+        assert(cleared == 1);
+        assert(!hk.hasAnyConflict());
+        assert(hk.chordFor(HotkeyAction::ToggleItalic) == (KeyChord{kModCtrl, 'B'}));
+        assert(hk.chordFor(HotkeyAction::ToggleBold).empty());
+        assert(hk.isCustomized(HotkeyAction::ToggleBold));
+        assert(hk.isCustomized(HotkeyAction::ToggleItalic));
+
+        // Assign an unassigned command and test JSON & atomic file persistence round-trip
+        hk.setChord(HotkeyAction::ToggleHeading1, KeyChord{kModCtrl | kModAlt, '1'});
+        hk.setChord(HotkeyAction::ViewSplit, KeyChord{kModNone, VK_F9});
+        const auto hkFile = std::filesystem::temp_directory_path() / "moying-hotkeys-test.json";
+        std::wstring saveErr;
+        assert(hk.saveToFile(hkFile.wstring(), &saveErr));
+
+        HotkeyManager reloaded;
+        assert(reloaded.loadFromFile(hkFile.wstring()));
+        assert(reloaded.chordFor(HotkeyAction::ToggleItalic) == (KeyChord{kModCtrl, 'B'}));
+        assert(reloaded.chordFor(HotkeyAction::ToggleBold).empty());
+        assert(reloaded.chordFor(HotkeyAction::ToggleHeading1) == (KeyChord{kModCtrl | kModAlt, '1'}));
+        assert(reloaded.chordFor(HotkeyAction::ViewSplit) == (KeyChord{kModNone, VK_F9}));
+        assert(reloaded.chordFor(HotkeyAction::ToggleReadEdit) == (KeyChord{kModCtrl, 'E'}));
+        std::filesystem::remove(hkFile);
+
+        // Flat user-edited JSON compatibility
+        HotkeyManager flat;
+        assert(flat.loadFromJson("{\"format.bold\": \"Ctrl+Alt+B\", \"tab.close\": \"\"}"));
+        assert(flat.chordFor(HotkeyAction::ToggleBold) == (KeyChord{kModCtrl | kModAlt, 'B'}));
+        assert(flat.chordFor(HotkeyAction::CloseTab).empty());
+
+        // Install directory path resolves to `<exe_dir>\hotkeys.json`
+        const std::wstring defaultPath = defaultHotkeysFilePath();
+        assert(defaultPath.size() > 12);
+        assert(defaultPath.rfind(L"\\hotkeys.json") == defaultPath.size() - 13);
+
+        // Bilingual localization coverage for language resolution, accent presets, hotkeys, and untitled tabs
+        assert(resolveUiLanguage(LanguageMode::Chinese) == UiLanguage::Chinese);
+        assert(resolveUiLanguage(LanguageMode::English) == UiLanguage::English);
+        const UiLanguage sysLang = resolveUiLanguage(LanguageMode::System);
+        assert(sysLang == UiLanguage::Chinese || sysLang == UiLanguage::English);
+        for (const auto& preset : accentPresets()) {
+            assert(std::wstring_view(accentPresetName(preset, UiLanguage::Chinese)).size() > 0);
+            assert(std::wstring_view(accentPresetName(preset, UiLanguage::English)).size() > 0);
+        }
+        for (const auto& sp : HotkeyManager::specs()) {
+            assert(std::wstring_view(HotkeyManager::actionLabel(sp.action, false)).size() > 0);
+            assert(std::wstring_view(HotkeyManager::actionLabel(sp.action, true)).size() > 0);
+        }
+        assert(std::wstring_view(HotkeyManager::categoryLabel(HotkeyCategory::FileAndTabs, true)) == L"File & Tabs");
+        assert(allocateUntitledTabName({}, L"Untitled") == L"Untitled.md");
+        assert(allocateUntitledTabName({L"Untitled.md"}, L"Untitled") == L"Untitled 2.md");
+    }
+
+    // 11. System font enumeration, adaptive presets, fallback resolution, and mixed-script splitting
+    // [测试组 11] 系统字体管理：四类字体筛选排序、自适应预设匹配、缺失字体回退、复合字体规格及中英混排/代理对切分。
+    {
+        const auto catalog = enumerateSystemFonts();
+        assert(!catalog.empty());
+        for (const auto& f : catalog) {
+            assert(!f.familyName.empty());
+            assert(f.familyName[0] != L'@');
+        }
+
+        const auto zhFonts = fontsForCategory(catalog, FontCategory::Chinese);
+        const auto enFonts = fontsForCategory(catalog, FontCategory::English);
+        const auto codeFonts = fontsForCategory(catalog, FontCategory::Code);
+        const auto mathFonts = fontsForCategory(catalog, FontCategory::Math);
+        assert(!zhFonts.empty());
+        assert(!enFonts.empty());
+        assert(!codeFonts.empty());
+        assert(!mathFonts.empty());
+        for (const auto* f : zhFonts) assert(f->supportsCjk);
+        for (const auto* f : enFonts) assert(f->supportsLatin);
+        for (const auto* f : codeFonts) assert(f->isMonospace && f->supportsLatin);
+        // OpenType Math fonts must always rank ahead of fallback serif fonts
+        bool seenNonOtMath = false;
+        for (const auto* f : mathFonts) {
+            if (!f->isOpenTypeMath) seenNonOtMath = true;
+            else assert(!seenNonOtMath);
+        }
+
+        // Preset infos & adaptive preset matching
+        const auto& presetInfos = fontPresetInfos();
+        assert(presetInfos.size() == kFontPresetCount);
+        for (size_t i = 0; i < kFontPresetCount; ++i) {
+            assert(std::wstring_view(presetInfos[i].nameZh).size() > 0);
+            assert(std::wstring_view(presetInfos[i].nameEn).size() > 0);
+            const FontConfig pCfg = buildFontPresetConfig(i, catalog);
+            if (i == 0) {
+                assert(pCfg.isAllDefault());
+                assert(matchFontPreset(pCfg, catalog) == 0);
+            } else {
+                assert(matchFontPreset(pCfg, catalog) >= 0);
+            }
+        }
+        for (size_t c = 0; c < kFontCategoryCount; ++c) {
+            const auto cat = static_cast<FontCategory>(c);
+            assert(std::wstring_view(fontCategoryLabel(cat, false)).size() > 0);
+            assert(std::wstring_view(fontCategoryLabel(cat, true)).size() > 0);
+        }
+
+        // Resolution falls back safely for empty or uninstalled family names
+        const ResolvedFonts defRes = resolveFontConfig(FontConfig{}, catalog);
+        assert(!defRes.zh.empty() && !defRes.en.empty() && !defRes.code.empty() && !defRes.math.empty());
+        FontConfig badCfg{L"NonExistentFont_XYZ_1", L"NonExistentFont_XYZ_2", L"NonExistentFont_XYZ_3", L"NonExistentFont_XYZ_4"};
+        assert(matchFontPreset(badCfg, catalog) == -1);
+        const ResolvedFonts fallbackRes = resolveFontConfig(badCfg, catalog);
+        assert(fallbackRes == defRes);
+
+        // Scintilla composite font spec
+        assert(formatScintillaFontSpec(L"Georgia", L"Noto Serif SC") == "Georgia|Noto Serif SC");
+        assert(formatScintillaFontSpec(L"Segoe UI", L"segoe ui") == "Segoe UI");
+
+        // Mixed-script CJK/Latin segmentation (including contextual smart quotes & surrogate pairs)
+        assert(isCjkCodePoint(0x4E2D));  // 中
+        assert(isCjkCodePoint(0xFF0C));  // ，
+        assert(isCjkCodePoint(0x20000)); // CJK Ext B
+        assert(!isCjkCodePoint('A'));
+        const std::wstring mixed = L"Hello \u4E2D\u6587\u201C\u5F15\u53F7\u201D World 123";
+        const auto runs = splitScriptFontRuns(mixed);
+        assert(runs.size() == 3);
+        assert(!runs[0].isCjk && mixed.substr(runs[0].start, runs[0].length) == L"Hello ");
+        assert(runs[1].isCjk && mixed.substr(runs[1].start, runs[1].length) == L"\u4E2D\u6587\u201C\u5F15\u53F7\u201D");
+        assert(!runs[2].isCjk && mixed.substr(runs[2].start, runs[2].length) == L" World 123");
+
+        // Surrogate pair handling (U+20000 = 0xD840 0xDC00)
+        std::wstring extB;
+        extB.push_back(L'A');
+        extB.push_back(static_cast<wchar_t>(0xD840));
+        extB.push_back(static_cast<wchar_t>(0xDC00));
+        extB.push_back(L'B');
+        const auto extRuns = splitScriptFontRuns(extB);
+        assert(extRuns.size() == 3);
+        assert(!extRuns[0].isCjk && extRuns[0].length == 1);
+        assert(extRuns[1].isCjk && extRuns[1].start == 1 && extRuns[1].length == 2);
+        assert(!extRuns[2].isCjk && extRuns[2].start == 3 && extRuns[2].length == 1);
+    }
+
+    // 12. Mind Map fence detection, dual-syntax parser (Markdown/Markmap & Mermaid), layout, and collapse tests
+    // [测试组 12] 思维导图模块：围栏识别、Markmap/Mermaid 双语法解析、单向/双向无重叠布局与分支折叠统计。
+    {
+        // Language normalization & fence detection
+        assert(normalizeCodeLang("mindmap") == "mindmap");
+        assert(normalizeCodeLang("MarkMap") == "markmap");
+        assert(normalizeCodeLang("mermaid") == "mermaid");
+        assert(normalizeCodeLang("mmd") == "mermaid");
+        assert(displayCodeLang("mindmap") == L"Mind Map");
+        assert(displayCodeLang("mermaid") == L"Mermaid");
+        assert(isMindmapFenceLang("mindmap"));
+        assert(isMindmapFenceLang("markmap"));
+        assert(!isMindmapFenceLang("mermaid"));
+        assert(isMindmapFenceBlock("mindmap", "# Root\n- A"));
+        assert(isMindmapFenceBlock("mermaid", "%% comment\nmindmap\n  root((Center))"));
+        assert(!isMindmapFenceBlock("mermaid", "flowchart TD\n  A --> B"));
+
+        // Exact 0-based line scanner for fenced code blocks
+        const std::string mdDoc =
+            "# Title\n"
+            "\n"
+            "```cpp\n"
+            "int a = 1;\n"
+            "```\n"
+            "\n"
+            "```mindmap\n"
+            "# Core\n"
+            "## Branch A\n"
+            "- Leaf 1\n"
+            "```\n";
+        const auto fences = scanFencedCodeBlocks(mdDoc);
+        assert(fences.size() == 2);
+        assert(fences[0].normLang == "cpp" && fences[0].openFenceLine == 2 && fences[0].bodyStartLine == 3);
+        assert(fences[1].normLang == "mindmap" && fences[1].openFenceLine == 6 && fences[1].bodyStartLine == 7);
+
+        // Markdown / Markmap syntax parsing + inline cleanup + exact source line mapping
+        const std::string mdTree =
+            "# **Moying** Architecture\n"
+            "## Rendering\n"
+            "- `Direct2D` canvas\n"
+            "  - [DirectWrite](https://example.com) text\n"
+            "- [x] Mind Map support\n"
+            "## Editor\n"
+            "1. Scintilla\n"
+            "2. Multi-tab\n";
+        const MindmapDoc mmMd = parseMindmap(mdTree, "mindmap", 10);
+        assert(mmMd.valid && !mmMd.isMermaid && !mmMd.syntheticRoot);
+        assert(mmMd.root.text == L"Moying Architecture");
+        assert(mmMd.root.sourceLine == 10);
+        assert(mmMd.root.children.size() == 2);
+        assert(mmMd.root.children[0].text == L"Rendering" && mmMd.root.children[0].sourceLine == 11);
+        assert(mmMd.root.children[0].branchIndex == 0);
+        assert(mmMd.root.children[0].children.size() == 2);
+        assert(mmMd.root.children[0].children[0].text == L"Direct2D canvas" && mmMd.root.children[0].children[0].sourceLine == 12);
+        assert(mmMd.root.children[0].children[0].children.size() == 1);
+        assert(mmMd.root.children[0].children[0].children[0].text == L"DirectWrite text");
+        assert(mmMd.root.children[0].children[0].children[0].sourceLine == 13);
+        assert(mmMd.root.children[0].children[1].text.find(L"\u2611") != std::wstring::npos);
+        assert(mmMd.root.children[1].text == L"Editor" && mmMd.root.children[1].branchIndex == 1);
+        assert(mmMd.root.children[1].children.size() == 2);
+        assert(mmMd.totalNodes == 8);
+
+        // Mermaid mindmap syntax parsing (all shapes, comments, icon/class directives, line breaks)
+        const std::string mmdSrc =
+            "%% Mermaid sample\n"
+            "mindmap\n"
+            "  root((Project<br/>Plan))\n"
+            "    ::icon(fa fa-book)\n"
+            "    Design[UI & UX]\n"
+            "      (Apple Corners)\n"
+            "      {{Hexagon Node}}\n"
+            "    Backend\n"
+            "      cloud)Cloud Service(\n"
+            "      bang(((Core Engine)))\n";
+        const MindmapDoc mmMermaid = parseMindmap(mmdSrc, "mermaid", 20);
+        assert(mmMermaid.valid && mmMermaid.isMermaid && !mmMermaid.syntheticRoot);
+        assert(mmMermaid.root.shape == MindmapNodeShape::Circle);
+        assert(mmMermaid.root.text == L"Project\nPlan");
+        assert(mmMermaid.root.sourceLine == 22);
+        assert(mmMermaid.root.children.size() == 2);
+        assert(mmMermaid.root.children[0].text == L"UI & UX" && mmMermaid.root.children[0].shape == MindmapNodeShape::Rect);
+        assert(mmMermaid.root.children[0].children.size() == 2);
+        assert(mmMermaid.root.children[0].children[0].text == L"Apple Corners" && mmMermaid.root.children[0].children[0].shape == MindmapNodeShape::Rounded);
+        assert(mmMermaid.root.children[0].children[1].text == L"Hexagon Node" && mmMermaid.root.children[0].children[1].shape == MindmapNodeShape::Hexagon);
+        assert(mmMermaid.root.children[1].text == L"Backend");
+        assert(mmMermaid.root.children[1].children.size() == 2);
+        assert(mmMermaid.root.children[1].children[0].text == L"Cloud Service" && mmMermaid.root.children[1].children[0].shape == MindmapNodeShape::Cloud);
+        assert(mmMermaid.root.children[1].children[1].text == L"Core Engine" && mmMermaid.root.children[1].children[1].shape == MindmapNodeShape::DoubleCircle);
+
+        // Mermaid CJK ID prefix (`设计[UI]`) parses as Rect, while spaced remark (`后端 (Go)`) stays Auto plain text
+        const MindmapDoc cjkMermaid = parseMindmap(
+            "mindmap\n  root((中心))\n    \xE8\xAE\xBE\xE8\xAE\xA1[UI \xE4\xB8\x8E\xE4\xBA\xA4\xE4\xBA\x92]\n    \xE5\x90\x8E\xE7\xAB\xAF (Go)\n",
+            "mermaid", 0);
+        assert(cjkMermaid.valid && cjkMermaid.root.children.size() == 2);
+        assert(cjkMermaid.root.children[0].shape == MindmapNodeShape::Rect &&
+               cjkMermaid.root.children[0].text == L"UI \u4E0E\u4EA4\u4E92");
+        assert(cjkMermaid.root.children[1].shape == MindmapNodeShape::Auto &&
+               cjkMermaid.root.children[1].text == L"\u540E\u7AEF (Go)");
+
+        // Multiple top-level roots wrap safely into synthetic root
+        const MindmapDoc multiRoot = parseMindmap("- Branch 1\n- Branch 2\n", "mindmap", 0);
+        assert(multiRoot.valid && multiRoot.syntheticRoot && multiRoot.root.children.size() == 2);
+
+        // Empty mindmap returns valid=false safely
+        assert(!parseMindmap("   \n%% only comment\n", "mermaid", 0).valid);
+
+        // Layout invariant checks: RightTree, Bidirectional, and Collapse
+        auto fixedMeasure = [](const MindmapNode&) -> MindmapSizeF { return {100.0f, 32.0f}; };
+        auto assertNoOverlap = [](const MindmapLayout& ly) {
+            for (size_t a = 0; a < ly.nodes.size(); ++a) {
+                for (size_t b = a + 1; b < ly.nodes.size(); ++b) {
+                    const auto& na = ly.nodes[a];
+                    const auto& nb = ly.nodes[b];
+                    const bool overlapX = (na.x < nb.x + nb.width - 0.5f) && (nb.x < na.x + na.width - 0.5f);
+                    const bool overlapY = (na.y < nb.y + nb.height - 0.5f) && (nb.y < na.y + na.height - 0.5f);
+                    assert(!(overlapX && overlapY));
+                }
+            }
+        };
+
+        std::unordered_set<uint32_t> emptyCollapsed;
+        const auto rightLy = layoutMindmap(mmMd, MindmapLayoutMode::RightTree, emptyCollapsed, fixedMeasure);
+        assert(rightLy.nodes.size() == static_cast<size_t>(mmMd.totalNodes));
+        assert(rightLy.edges.size() == static_cast<size_t>(mmMd.totalNodes - 1));
+        assert(rightLy.width() > 200.0f && rightLy.height() > 100.0f);
+        assertNoOverlap(rightLy);
+
+        const auto bidirLy = layoutMindmap(mmMd, MindmapLayoutMode::Bidirectional, emptyCollapsed, fixedMeasure);
+        assert(bidirLy.nodes.size() == static_cast<size_t>(mmMd.totalNodes));
+        bool hasLeft = false, hasRight = false;
+        for (const auto& n : bidirLy.nodes) {
+            if (n.side < 0) hasLeft = true;
+            if (n.side > 0) hasRight = true;
+        }
+        assert(hasLeft && hasRight);
+        assertNoOverlap(bidirLy);
+
+        // Collapsing first primary branch hides its 3 descendants
+        const uint32_t firstBranchId = mmMd.root.children[0].id;
+        std::unordered_set<uint32_t> collapsed{firstBranchId};
+        const auto colLy = layoutMindmap(mmMd, MindmapLayoutMode::RightTree, collapsed, fixedMeasure);
+        assert(colLy.nodes.size() == static_cast<size_t>(mmMd.totalNodes - 3));
+        bool foundCollapsed = false;
+        for (const auto& n : colLy.nodes) {
+            if (n.id == firstBranchId) {
+                assert(n.collapsed && n.hiddenDescendantCount == 3);
+                foundCollapsed = true;
+            }
+        }
+        assert(foundCollapsed);
+        assertNoOverlap(colLy);
+
+        // Syntax tokenizer coverage for mindmap / mermaid
+        const auto mmTokens = tokenizeCode("%% note\nmindmap\n  root((Hi))\n", "mermaid");
+        assert(tokenAt(mmTokens, 0) == CodeToken::Comment);
+        assert(tokenAt(mmTokens, 8) == CodeToken::Keyword);
+    }
+
+    // 13. Mermaid Flowchart parser, cycle/loop detection, subgraph, and layered layout tests
+    // [测试组 13] Mermaid 流程图模块：节点形状与边样式解析、循环回边检测、子图嵌套及无重叠分层布局。
+    {
+        // User's exact while-loop flowchart LR sample!
+        const std::string whileFlow =
+            "flowchart LR\n"
+            "  C{\xE8\xA1\xA8\xE8\xBE\xBE\xE5\xBC\x8F \xE7\x9C\x9F?} -->|\xE7\x9C\x9F| S[\xE5\xBE\xAA\xE7\x8E\xAF\xE4\xBD\x93] --> C\n"
+            "  C -->|\xE5\x81\x87| E([\xE5\xBE\xAA\xE7\x8E\xAF\xE7\xBB\x93\xE6\x9D\x9F])\n";
+        assert(isFlowchartFenceBlock("mermaid", whileFlow));
+        assert(!isMindmapFenceBlock("mermaid", whileFlow));
+        assert(isFlowchartFenceBlock("flowchart", whileFlow));
+        assert(isFlowchartFenceBlock("mermaid", "graph TD\n  A --> B"));
+
+        const FlowGraph fg = parseFlowchart(whileFlow, "mermaid", 5);
+        assert(fg.valid && fg.direction == FlowDirection::LR);
+        assert(fg.nodes.size() == 3);
+        assert(fg.edges.size() == 3);
+        assert(fg.nodes[0].id == "C" && fg.nodes[0].shape == FlowNodeShape::Diamond && fg.nodes[0].sourceLine == 6);
+        assert(fg.nodes[1].id == "S" && fg.nodes[1].shape == FlowNodeShape::Rect && fg.nodes[1].sourceLine == 6);
+        assert(fg.nodes[2].id == "E" && fg.nodes[2].shape == FlowNodeShape::Stadium && fg.nodes[2].sourceLine == 7);
+        assert(fg.edges[0].from == 0 && fg.edges[0].to == 1 && fg.edges[0].label == L"\u771F");
+        assert(fg.edges[1].from == 1 && fg.edges[1].to == 0 && fg.edges[1].label.empty());
+        assert(fg.edges[2].from == 0 && fg.edges[2].to == 2 && fg.edges[2].label == L"\u5047");
+
+        auto flowMeasure = [](const FlowNode&) -> FlowSizeF { return {120.0f, 44.0f}; };
+        const FlowLayout ly = layoutFlowchart(fg, flowMeasure);
+        assert(ly.nodes.size() == 3 && ly.edges.size() == 3);
+        assert(ly.nodes[0].layer == 0 && ly.nodes[1].layer == 1 && ly.nodes[2].layer == 1);
+        assert(ly.edges[1].isBackEdge);
+        assert(!ly.edges[0].isBackEdge && !ly.edges[2].isBackEdge);
+        assert(ly.nodes[1].x > ly.nodes[0].x + ly.nodes[0].width);
+        // Zero node overlap invariant
+        for (size_t a = 0; a < ly.nodes.size(); ++a) {
+            for (size_t b = a + 1; b < ly.nodes.size(); ++b) {
+                const auto& na = ly.nodes[a];
+                const auto& nb = ly.nodes[b];
+                const bool ox = (na.x < nb.x + nb.width - 0.5f) && (nb.x < na.x + na.width - 0.5f);
+                const bool oy = (na.y < nb.y + nb.height - 0.5f) && (nb.y < na.y + na.height - 0.5f);
+                assert(!(ox && oy));
+            }
+        }
+
+        // Complex flowchart TD with subgraphs, inline arrow labels, dashed/thick arrows, and & fan-in
+        const std::string complexFlow =
+            "graph TD\n"
+            "  subgraph sg1 [Pipeline]\n"
+            "    A([Start]) -- init --> B[(DB)]\n"
+            "    B -. check .-> C{{Validate}}\n"
+            "  end\n"
+            "  C & B ==> D[[Done]]\n";
+        const FlowGraph cg = parseFlowchart(complexFlow, "mermaid", 0);
+        assert(cg.valid && cg.direction == FlowDirection::TB);
+        assert(cg.subgraphs.size() == 1 && cg.subgraphs[0].title == L"Pipeline");
+        assert(cg.nodes.size() == 4 && cg.edges.size() == 4);
+        assert(cg.nodes[1].shape == FlowNodeShape::Cylinder);
+        assert(cg.nodes[2].shape == FlowNodeShape::Hexagon);
+        assert(cg.nodes[3].shape == FlowNodeShape::Subroutine);
+        assert(cg.edges[0].label == L"init" && cg.edges[0].style == FlowEdgeStyle::Solid);
+        assert(cg.edges[1].label == L"check" && cg.edges[1].style == FlowEdgeStyle::Dashed);
+        assert(cg.edges[2].style == FlowEdgeStyle::Thick);
+        const FlowLayout cly = layoutFlowchart(cg, flowMeasure);
+        assert(cly.subgraphs.size() == 1 && cly.subgraphs[0].width > 120.0f);
+        assert(cly.nodes[3].y > cly.nodes[0].y);
+    }
+    return 0;
+}

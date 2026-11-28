@@ -1,0 +1,1001 @@
+// 快捷键管理模块：定义内置命令与 Obsidian 风格默认键位，提供组合键解析/格式化、
+// 冲突检测与一键解决、零依赖容错 JSON 读写，以及安装目录 hotkeys.json 原子持久化。
+#include "hotkeys.h"
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+
+namespace moying {
+namespace {
+
+constexpr KeyChord mkChord(uint8_t mods, uint16_t vk) {
+    return KeyChord{mods, vk};
+}
+
+std::string asciiLower(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+std::string_view trimAscii(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+// 特殊按键的虚拟键码、JSON 规范名与界面展示名映射表。
+struct KeyNameEntry {
+    uint16_t vk;
+    const char* canonical;
+    const wchar_t* display;
+};
+
+constexpr KeyNameEntry kNamedKeys[] = {
+    {VK_TAB, "Tab", L"Tab"},
+    {VK_RETURN, "Enter", L"Enter"},
+    {VK_SPACE, "Space", L"Space"},
+    {VK_BACK, "Backspace", L"Backspace"},
+    {VK_DELETE, "Delete", L"Delete"},
+    {VK_INSERT, "Insert", L"Insert"},
+    {VK_HOME, "Home", L"Home"},
+    {VK_END, "End", L"End"},
+    {VK_PRIOR, "PageUp", L"PageUp"},
+    {VK_NEXT, "PageDown", L"PageDown"},
+    {VK_UP, "Up", L"\u2191"},
+    {VK_DOWN, "Down", L"\u2193"},
+    {VK_LEFT, "Left", L"\u2190"},
+    {VK_RIGHT, "Right", L"\u2192"},
+    {VK_ESCAPE, "Escape", L"Esc"},
+    {VK_OEM_PLUS, "=", L"="},
+    {VK_OEM_MINUS, "-", L"-"},
+    {VK_OEM_COMMA, ",", L","},
+    {VK_OEM_PERIOD, ".", L"."},
+    {VK_OEM_2, "/", L"/"},
+    {VK_OEM_1, ";", L";"},
+    {VK_OEM_3, "`", L"`"},
+    {VK_OEM_4, "[", L"["},
+    {VK_OEM_5, "\\", L"\\"},
+    {VK_OEM_6, "]", L"]"},
+    {VK_OEM_7, "'", L"'"},
+    {VK_ADD, "Numpad+", L"Numpad+"},
+    {VK_SUBTRACT, "Numpad-", L"Numpad-"},
+    {VK_MULTIPLY, "Numpad*", L"Numpad*"},
+    {VK_DIVIDE, "Numpad/", L"Numpad/"},
+    {VK_DECIMAL, "Numpad.", L"Numpad."},
+};
+
+std::string keyTokenAscii(uint16_t vk) {
+    if (vk >= 'A' && vk <= 'Z') {
+        return std::string(1, static_cast<char>(vk));
+    }
+    if (vk >= '0' && vk <= '9') {
+        return std::string(1, static_cast<char>(vk));
+    }
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        return "F" + std::to_string(vk - VK_F1 + 1);
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        return "Numpad" + std::to_string(vk - VK_NUMPAD0);
+    }
+    for (const auto& entry : kNamedKeys) {
+        if (entry.vk == vk) return entry.canonical;
+    }
+    char buf[16] = {};
+    std::snprintf(buf, sizeof(buf), "VK_%02X", static_cast<unsigned>(vk));
+    return buf;
+}
+
+std::wstring keyTokenDisplay(uint16_t vk) {
+    if (vk >= 'A' && vk <= 'Z') {
+        return std::wstring(1, static_cast<wchar_t>(vk));
+    }
+    if (vk >= '0' && vk <= '9') {
+        return std::wstring(1, static_cast<wchar_t>(vk));
+    }
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        return L"F" + std::to_wstring(vk - VK_F1 + 1);
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        return L"Numpad" + std::to_wstring(vk - VK_NUMPAD0);
+    }
+    for (const auto& entry : kNamedKeys) {
+        if (entry.vk == vk) return entry.display;
+    }
+    wchar_t buf[16] = {};
+    std::swprintf(buf, std::size(buf), L"VK_%02X", static_cast<unsigned>(vk));
+    return buf;
+}
+
+// 将单个主键词元解析为 Windows 虚拟键码：支持单字符、F1..F24、Numpad0..9、
+// VK_XX 十六进制码、规范键名以及便于手动编辑 hotkeys.json 的常用别名。
+uint16_t parseKeyToken(std::string_view raw) {
+    const std::string_view trimmed = trimAscii(raw);
+    if (trimmed.empty()) return 0;
+
+    if (trimmed.size() == 1) {
+        const unsigned char ch = static_cast<unsigned char>(trimmed[0]);
+        if (ch >= 'a' && ch <= 'z') return static_cast<uint16_t>(ch - 'a' + 'A');
+        if (ch >= 'A' && ch <= 'Z') return static_cast<uint16_t>(ch);
+        if (ch >= '0' && ch <= '9') return static_cast<uint16_t>(ch);
+        switch (ch) {
+        case '=':
+        case '+':
+            return VK_OEM_PLUS;
+        case '-':
+            return VK_OEM_MINUS;
+        case ',':
+            return VK_OEM_COMMA;
+        case '.':
+            return VK_OEM_PERIOD;
+        case '/':
+            return VK_OEM_2;
+        case ';':
+            return VK_OEM_1;
+        case '`':
+            return VK_OEM_3;
+        case '[':
+            return VK_OEM_4;
+        case '\\':
+            return VK_OEM_5;
+        case ']':
+            return VK_OEM_6;
+        case '\'':
+            return VK_OEM_7;
+        default:
+            return 0;
+        }
+    }
+
+    const std::string low = asciiLower(trimmed);
+    if (low.size() >= 2 && low[0] == 'f') {
+        bool allDigits = true;
+        for (size_t i = 1; i < low.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(low[i]))) {
+                allDigits = false;
+                break;
+            }
+        }
+        if (allDigits) {
+            const int n = std::atoi(low.c_str() + 1);
+            if (n >= 1 && n <= 24) return static_cast<uint16_t>(VK_F1 + n - 1);
+        }
+    }
+    if (low.rfind("numpad", 0) == 0 && low.size() == 7 && std::isdigit(static_cast<unsigned char>(low[6]))) {
+        return static_cast<uint16_t>(VK_NUMPAD0 + (low[6] - '0'));
+    }
+    if (low.rfind("vk_", 0) == 0 && low.size() > 3) {
+        unsigned val = 0;
+        if (std::sscanf(low.c_str() + 3, "%x", &val) == 1 && val > 0 && val <= 0xFF) {
+            return static_cast<uint16_t>(val);
+        }
+    }
+
+    for (const auto& entry : kNamedKeys) {
+        if (asciiLower(entry.canonical) == low) return entry.vk;
+    }
+
+    // Friendly aliases for manual editing of hotkeys.json
+    if (low == "plus" || low == "equal" || low == "equals") return VK_OEM_PLUS;
+    if (low == "minus" || low == "dash") return VK_OEM_MINUS;
+    if (low == "comma") return VK_OEM_COMMA;
+    if (low == "period" || low == "dot") return VK_OEM_PERIOD;
+    if (low == "slash") return VK_OEM_2;
+    if (low == "backslash") return VK_OEM_5;
+    if (low == "semicolon") return VK_OEM_1;
+    if (low == "backquote" || low == "grave") return VK_OEM_3;
+    if (low == "bracketleft") return VK_OEM_4;
+    if (low == "bracketright") return VK_OEM_6;
+    if (low == "quote") return VK_OEM_7;
+    if (low == "return") return VK_RETURN;
+    if (low == "esc") return VK_ESCAPE;
+    if (low == "del") return VK_DELETE;
+    if (low == "ins") return VK_INSERT;
+    if (low == "pgup") return VK_PRIOR;
+    if (low == "pgdn" || low == "pgdown") return VK_NEXT;
+    if (low == "arrowup") return VK_UP;
+    if (low == "arrowdown") return VK_DOWN;
+    if (low == "arrowleft") return VK_LEFT;
+    if (low == "arrowright") return VK_RIGHT;
+    if (low == "numpadadd") return VK_ADD;
+    if (low == "numpadsubtract") return VK_SUBTRACT;
+    if (low == "numpadmultiply") return VK_MULTIPLY;
+    if (low == "numpaddivide") return VK_DIVIDE;
+    return 0;
+}
+
+std::string jsonEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buf[8] = {};
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+// Minimal recursive-descent JSON reader tailored for hotkeys.json
+// 专用于 hotkeys.json 的零依赖极简递归下降 JSON 读取器：支持标准转义、\uXXXX 转 UTF-8 以及跳过未知值。
+struct JsonCursor {
+    std::string_view src;
+    size_t pos = 0;
+
+    void skipWs() {
+        while (pos < src.size()) {
+            const char c = src[pos];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++pos;
+            } else {
+                break;
+            }
+        }
+    }
+
+    bool consume(char ch) {
+        skipWs();
+        if (pos < src.size() && src[pos] == ch) {
+            ++pos;
+            return true;
+        }
+        return false;
+    }
+
+    char peek() {
+        skipWs();
+        return pos < src.size() ? src[pos] : '\0';
+    }
+
+    bool parseString(std::string& out) {
+        skipWs();
+        if (pos >= src.size() || src[pos] != '"') return false;
+        ++pos;
+        out.clear();
+        while (pos < src.size()) {
+            const char c = src[pos++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos >= src.size()) return false;
+                const char esc = src[pos++];
+                switch (esc) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    if (pos + 4 > src.size()) return false;
+                    unsigned code = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const char h = src[pos++];
+                        code <<= 4;
+                        if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
+                        else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(h - 'A' + 10);
+                        else return false;
+                    }
+                    if (code < 0x80) {
+                        out.push_back(static_cast<char>(code));
+                    } else if (code < 0x800) {
+                        out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    } else {
+                        out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    }
+                    break;
+                }
+                default:
+                    out.push_back(esc);
+                    break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool skipValue() {
+        const char c = peek();
+        if (c == '\0') return false;
+        if (c == '"') {
+            std::string dummy;
+            return parseString(dummy);
+        }
+        if (c == '{') {
+            ++pos;
+            if (consume('}')) return true;
+            while (true) {
+                std::string k;
+                if (!parseString(k)) return false;
+                if (!consume(':')) return false;
+                if (!skipValue()) return false;
+                if (consume('}')) return true;
+                if (!consume(',')) return false;
+            }
+        }
+        if (c == '[') {
+            ++pos;
+            if (consume(']')) return true;
+            while (true) {
+                if (!skipValue()) return false;
+                if (consume(']')) return true;
+                if (!consume(',')) return false;
+            }
+        }
+        // number, true, false, null
+        const size_t start = pos;
+        while (pos < src.size()) {
+            const char ch = src[pos];
+            if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                break;
+            }
+            ++pos;
+        }
+        return pos > start;
+    }
+};
+
+std::wstring formatWinError(DWORD err) {
+    wchar_t* msg = nullptr;
+    const DWORD len = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, err, 0, reinterpret_cast<LPWSTR>(&msg), 0, nullptr);
+    std::wstring out;
+    if (len > 0 && msg) {
+        out.assign(msg, len);
+        while (!out.empty() && (out.back() == L'\r' || out.back() == L'\n' || out.back() == L' ')) {
+            out.pop_back();
+        }
+        LocalFree(msg);
+    }
+    if (out.empty()) {
+        out = L"\u9519\u8BEF\u7801 " + std::to_wstring(err);
+    }
+    return out;
+}
+
+} // namespace
+
+// 全局内置快捷键规格表：采用 Obsidian 风格默认键位，分为文件与标签、视图与外观、
+// 编辑操作、Markdown 排版四大类，同时声明是否仅编辑器聚焦生效及是否允许长按连发。
+const std::vector<HotkeySpec>& HotkeyManager::specs() {
+    static const std::vector<HotkeySpec> kSpecs = {
+        // --- File & Tabs ---
+        {HotkeyAction::NewNote, HotkeyCategory::FileAndTabs, "file.new",
+            L"\u65B0\u5EFA\u6587\u6863", L"New document", mkChord(kModCtrl, 'N'), false, false},
+        {HotkeyAction::OpenFile, HotkeyCategory::FileAndTabs, "file.open",
+            L"\u6253\u5F00\u6587\u4EF6", L"Open file", mkChord(kModCtrl, 'O'), false, false},
+        {HotkeyAction::Save, HotkeyCategory::FileAndTabs, "file.save",
+            L"\u4FDD\u5B58", L"Save", mkChord(kModCtrl, 'S'), false, false},
+        {HotkeyAction::SaveAs, HotkeyCategory::FileAndTabs, "file.save_as",
+            L"\u53E6\u5B58\u4E3A", L"Save as", mkChord(kModCtrl | kModShift, 'S'), false, false},
+        {HotkeyAction::NewTab, HotkeyCategory::FileAndTabs, "tab.new",
+            L"\u65B0\u5EFA\u6807\u7B7E\u9875", L"New tab", mkChord(kModCtrl, 'T'), false, false},
+        {HotkeyAction::CloseTab, HotkeyCategory::FileAndTabs, "tab.close",
+            L"\u5173\u95ED\u5F53\u524D\u6807\u7B7E\u9875", L"Close current tab", mkChord(kModCtrl, 'W'), false, false},
+        {HotkeyAction::ReopenClosedTab, HotkeyCategory::FileAndTabs, "tab.reopen_closed",
+            L"\u6062\u590D\u5DF2\u5173\u95ED\u6807\u7B7E\u9875", L"Reopen closed tab", mkChord(kModCtrl | kModShift, 'T'), false, false},
+        {HotkeyAction::NextTab, HotkeyCategory::FileAndTabs, "tab.next",
+            L"\u4E0B\u4E00\u4E2A\u6807\u7B7E\u9875", L"Next tab", mkChord(kModCtrl, VK_TAB), false, true},
+        {HotkeyAction::PrevTab, HotkeyCategory::FileAndTabs, "tab.prev",
+            L"\u4E0A\u4E00\u4E2A\u6807\u7B7E\u9875", L"Previous tab", mkChord(kModCtrl | kModShift, VK_TAB), false, true},
+        {HotkeyAction::Tab1, HotkeyCategory::FileAndTabs, "tab.goto_1",
+            L"\u5207\u6362\u5230\u7B2C 1 \u4E2A\u6807\u7B7E\u9875", L"Switch to tab 1", mkChord(kModCtrl, '1'), false, false},
+        {HotkeyAction::Tab2, HotkeyCategory::FileAndTabs, "tab.goto_2",
+            L"\u5207\u6362\u5230\u7B2C 2 \u4E2A\u6807\u7B7E\u9875", L"Switch to tab 2", mkChord(kModCtrl, '2'), false, false},
+        {HotkeyAction::Tab3, HotkeyCategory::FileAndTabs, "tab.goto_3",
+            L"\u5207\u6362\u5230\u7B2C 3 \u4E2A\u6807\u7B7E\u9875", L"Switch to tab 3", mkChord(kModCtrl, '3'), false, false},
+        {HotkeyAction::Tab4, HotkeyCategory::FileAndTabs, "tab.goto_4",
+            L"\u5207\u6362\u5230\u7B2C 4 \u4E2A\u6807\u7B7E\u9875", L"Switch to tab 4", mkChord(kModCtrl, '4'), false, false},
+        {HotkeyAction::Tab5, HotkeyCategory::FileAndTabs, "tab.goto_5",
+            L"\u5207\u6362\u5230\u7B2C 5 \u4E2A\u6807\u7B7E\u9875", L"Switch to tab 5", mkChord(kModCtrl, '5'), false, false},
+        {HotkeyAction::Tab6, HotkeyCategory::FileAndTabs, "tab.goto_6",
+            L"\u5207\u6362\u5230\u7B2C 6 \u4E2A\u6807\u7B7E\u9875", L"Switch to tab 6", mkChord(kModCtrl, '6'), false, false},
+        {HotkeyAction::Tab7, HotkeyCategory::FileAndTabs, "tab.goto_7",
+            L"\u5207\u6362\u5230\u7B2C 7 \u4E2A\u6807\u7B7E\u9875", L"Switch to tab 7", mkChord(kModCtrl, '7'), false, false},
+        {HotkeyAction::Tab8, HotkeyCategory::FileAndTabs, "tab.goto_8",
+            L"\u5207\u6362\u5230\u7B2C 8 \u4E2A\u6807\u7B7E\u9875", L"Switch to tab 8", mkChord(kModCtrl, '8'), false, false},
+        {HotkeyAction::TabLast, HotkeyCategory::FileAndTabs, "tab.goto_last",
+            L"\u5207\u6362\u5230\u6700\u540E\u4E00\u4E2A\u6807\u7B7E\u9875", L"Switch to last tab", mkChord(kModCtrl, '9'), false, false},
+        {HotkeyAction::CloseOtherTabs, HotkeyCategory::FileAndTabs, "tab.close_others",
+            L"\u5173\u95ED\u5176\u4ED6\u6807\u7B7E\u9875", L"Close other tabs", KeyChord{}, false, false},
+
+        // --- View & Appearance ---
+        {HotkeyAction::ToggleReadEdit, HotkeyCategory::ViewAndApp, "view.toggle_reading",
+            L"\u5207\u6362\u9605\u8BFB / \u7F16\u8F91\u89C6\u56FE", L"Toggle reading / editing view", mkChord(kModCtrl, 'E'), false, false},
+        {HotkeyAction::ViewEditor, HotkeyCategory::ViewAndApp, "view.editor",
+            L"\u5207\u6362\u5230\u6E90\u7801\u89C6\u56FE", L"Switch to editor view", KeyChord{}, false, false},
+        {HotkeyAction::ViewSplit, HotkeyCategory::ViewAndApp, "view.split",
+            L"\u5207\u6362\u5230\u53CC\u680F\u89C6\u56FE", L"Switch to split view", KeyChord{}, false, false},
+        {HotkeyAction::ViewPreview, HotkeyCategory::ViewAndApp, "view.preview",
+            L"\u5207\u6362\u5230\u9884\u89C8\u89C6\u56FE", L"Switch to preview view", KeyChord{}, false, false},
+        {HotkeyAction::ZoomIn, HotkeyCategory::ViewAndApp, "view.zoom_in",
+            L"\u589E\u5927\u5B57\u53F7", L"Increase font size", mkChord(kModCtrl, VK_OEM_PLUS), false, true},
+        {HotkeyAction::ZoomOut, HotkeyCategory::ViewAndApp, "view.zoom_out",
+            L"\u51CF\u5C0F\u5B57\u53F7", L"Decrease font size", mkChord(kModCtrl, VK_OEM_MINUS), false, true},
+        {HotkeyAction::ZoomReset, HotkeyCategory::ViewAndApp, "view.zoom_reset",
+            L"\u91CD\u7F6E\u5B57\u53F7", L"Reset font size", mkChord(kModCtrl, '0'), false, false},
+        {HotkeyAction::OpenSettings, HotkeyCategory::ViewAndApp, "app.settings",
+            L"\u6253\u5F00 / \u5173\u95ED\u8BBE\u7F6E", L"Open / close settings", mkChord(kModCtrl, VK_OEM_COMMA), false, false},
+        {HotkeyAction::ToggleTheme, HotkeyCategory::ViewAndApp, "view.toggle_theme",
+            L"\u5207\u6362\u6DF1\u6D45\u8272\u4E3B\u9898", L"Toggle light / dark theme", KeyChord{}, false, false},
+        {HotkeyAction::ToggleWordWrap, HotkeyCategory::ViewAndApp, "editor.toggle_wrap",
+            L"\u5207\u6362\u81EA\u52A8\u6362\u884C", L"Toggle word wrap", KeyChord{}, false, false},
+        {HotkeyAction::ToggleSyncScroll, HotkeyCategory::ViewAndApp, "view.toggle_sync_scroll",
+            L"\u5207\u6362\u53CC\u680F\u540C\u6B65\u6EDA\u52A8", L"Toggle sync scroll", KeyChord{}, false, false},
+
+        // --- Editing ---
+        {HotkeyAction::Redo, HotkeyCategory::Editing, "editor.redo",
+            L"\u91CD\u505A", L"Redo", mkChord(kModCtrl | kModShift, 'Z'), true, true},
+        {HotkeyAction::PastePlain, HotkeyCategory::Editing, "editor.paste_plain",
+            L"\u7C98\u8D34\u4E3A\u7EAF\u6587\u672C", L"Paste as plain text", mkChord(kModCtrl | kModShift, 'V'), true, false},
+        {HotkeyAction::DeleteLine, HotkeyCategory::Editing, "editor.delete_line",
+            L"\u5220\u9664\u5F53\u524D\u884C", L"Delete current line", mkChord(kModCtrl, 'D'), true, true},
+        {HotkeyAction::Indent, HotkeyCategory::Editing, "editor.indent",
+            L"\u589E\u52A0\u7F29\u8FDB", L"Indent line", mkChord(kModCtrl, VK_OEM_6), true, true},
+        {HotkeyAction::Unindent, HotkeyCategory::Editing, "editor.unindent",
+            L"\u51CF\u5C11\u7F29\u8FDB", L"Unindent line", mkChord(kModCtrl, VK_OEM_4), true, true},
+        {HotkeyAction::SwapLineUp, HotkeyCategory::Editing, "editor.swap_line_up",
+            L"\u4E0A\u79FB\u5F53\u524D\u884C", L"Move line up", KeyChord{}, true, true},
+        {HotkeyAction::SwapLineDown, HotkeyCategory::Editing, "editor.swap_line_down",
+            L"\u4E0B\u79FB\u5F53\u524D\u884C", L"Move line down", KeyChord{}, true, true},
+        {HotkeyAction::DuplicateLine, HotkeyCategory::Editing, "editor.duplicate_line",
+            L"\u590D\u5236\u5F53\u524D\u884C", L"Duplicate line", KeyChord{}, true, true},
+
+        // --- Markdown Formatting ---
+        {HotkeyAction::ToggleBold, HotkeyCategory::Formatting, "format.bold",
+            L"\u5207\u6362\u52A0\u7C97", L"Toggle bold", mkChord(kModCtrl, 'B'), true, false},
+        {HotkeyAction::ToggleItalic, HotkeyCategory::Formatting, "format.italic",
+            L"\u5207\u6362\u659C\u4F53", L"Toggle italic", mkChord(kModCtrl, 'I'), true, false},
+        {HotkeyAction::InsertLink, HotkeyCategory::Formatting, "format.link",
+            L"\u63D2\u5165\u94FE\u63A5", L"Insert link", mkChord(kModCtrl, 'K'), true, false},
+        {HotkeyAction::ToggleCheckbox, HotkeyCategory::Formatting, "format.checkbox",
+            L"\u5207\u6362\u5F85\u529E\u590D\u9009\u6846", L"Toggle task checkbox", mkChord(kModCtrl, 'L'), true, false},
+        {HotkeyAction::ToggleComment, HotkeyCategory::Formatting, "format.comment",
+            L"\u5207\u6362\u6CE8\u91CA", L"Toggle comment", mkChord(kModCtrl, VK_OEM_2), true, false},
+        {HotkeyAction::ToggleStrike, HotkeyCategory::Formatting, "format.strikethrough",
+            L"\u5207\u6362\u5220\u9664\u7EBF", L"Toggle strikethrough", KeyChord{}, true, false},
+        {HotkeyAction::ToggleHighlight, HotkeyCategory::Formatting, "format.highlight",
+            L"\u5207\u6362\u9AD8\u4EAE", L"Toggle highlight", KeyChord{}, true, false},
+        {HotkeyAction::ToggleCode, HotkeyCategory::Formatting, "format.code",
+            L"\u5207\u6362\u884C\u5185\u4EE3\u7801", L"Toggle inline code", KeyChord{}, true, false},
+        {HotkeyAction::InsertCodeBlock, HotkeyCategory::Formatting, "format.code_block",
+            L"\u63D2\u5165\u4EE3\u7801\u5757", L"Insert code block", KeyChord{}, true, false},
+        {HotkeyAction::ToggleQuote, HotkeyCategory::Formatting, "format.quote",
+            L"\u5207\u6362\u5F15\u7528", L"Toggle blockquote", KeyChord{}, true, false},
+        {HotkeyAction::ToggleBulletList, HotkeyCategory::Formatting, "format.bullet_list",
+            L"\u5207\u6362\u65E0\u5E8F\u5217\u8868", L"Toggle bullet list", KeyChord{}, true, false},
+        {HotkeyAction::ToggleOrderedList, HotkeyCategory::Formatting, "format.ordered_list",
+            L"\u5207\u6362\u6709\u5E8F\u5217\u8868", L"Toggle numbered list", KeyChord{}, true, false},
+        {HotkeyAction::InsertHr, HotkeyCategory::Formatting, "format.hr",
+            L"\u63D2\u5165\u5206\u5272\u7EBF", L"Insert horizontal rule", KeyChord{}, true, false},
+        {HotkeyAction::ToggleHeading1, HotkeyCategory::Formatting, "format.h1",
+            L"\u5207\u6362\u4E00\u7EA7\u6807\u9898 (H1)", L"Toggle heading 1 (H1)", KeyChord{}, true, false},
+        {HotkeyAction::ToggleHeading2, HotkeyCategory::Formatting, "format.h2",
+            L"\u5207\u6362\u4E8C\u7EA7\u6807\u9898 (H2)", L"Toggle heading 2 (H2)", KeyChord{}, true, false},
+        {HotkeyAction::ToggleHeading3, HotkeyCategory::Formatting, "format.h3",
+            L"\u5207\u6362\u4E09\u7EA7\u6807\u9898 (H3)", L"Toggle heading 3 (H3)", KeyChord{}, true, false},
+        {HotkeyAction::ToggleHeading4, HotkeyCategory::Formatting, "format.h4",
+            L"\u5207\u6362\u56DB\u7EA7\u6807\u9898 (H4)", L"Toggle heading 4 (H4)", KeyChord{}, true, false},
+        {HotkeyAction::ToggleHeading5, HotkeyCategory::Formatting, "format.h5",
+            L"\u5207\u6362\u4E94\u7EA7\u6807\u9898 (H5)", L"Toggle heading 5 (H5)", KeyChord{}, true, false},
+        {HotkeyAction::ToggleHeading6, HotkeyCategory::Formatting, "format.h6",
+            L"\u5207\u6362\u516D\u7EA7\u6807\u9898 (H6)", L"Toggle heading 6 (H6)", KeyChord{}, true, false},
+    };
+    return kSpecs;
+}
+
+const HotkeySpec* HotkeyManager::specFor(HotkeyAction action) {
+    for (const auto& sp : specs()) {
+        if (sp.action == action) return &sp;
+    }
+    return nullptr;
+}
+
+HotkeyAction HotkeyManager::actionFromId(std::string_view id) {
+    for (const auto& sp : specs()) {
+        if (id == sp.id) return sp.action;
+    }
+    return HotkeyAction::None;
+}
+
+const wchar_t* HotkeyManager::categoryLabel(HotkeyCategory category, bool english) {
+    switch (category) {
+    case HotkeyCategory::FileAndTabs: return english ? L"File & Tabs" : L"\u6587\u4EF6\u4E0E\u6807\u7B7E\u9875";
+    case HotkeyCategory::ViewAndApp: return english ? L"View & App" : L"\u89C6\u56FE\u4E0E\u5916\u89C2";
+    case HotkeyCategory::Editing: return english ? L"Editing" : L"\u7F16\u8F91\u64CD\u4F5C";
+    case HotkeyCategory::Formatting: return english ? L"Formatting" : L"Markdown \u6392\u7248";
+    default: return L"";
+    }
+}
+
+const wchar_t* HotkeyManager::actionLabel(HotkeyAction action, bool english) {
+    const HotkeySpec* sp = specFor(action);
+    if (!sp) return L"";
+    return (english && sp->labelEn && sp->labelEn[0] != L'\0') ? sp->labelEn : sp->label;
+}
+
+HotkeyManager::HotkeyManager() {
+    resetAll();
+}
+
+KeyChord HotkeyManager::chordFor(HotkeyAction action) const {
+    const size_t idx = static_cast<size_t>(action);
+    if (idx >= bindings_.size()) return {};
+    return bindings_[idx];
+}
+
+KeyChord HotkeyManager::defaultChordFor(HotkeyAction action) const {
+    const HotkeySpec* sp = specFor(action);
+    return sp ? sp->defaultChord : KeyChord{};
+}
+
+bool HotkeyManager::isCustomized(HotkeyAction action) const {
+    if (action == HotkeyAction::None || static_cast<size_t>(action) >= kHotkeyActionCount) return false;
+    return chordFor(action) != defaultChordFor(action);
+}
+
+size_t HotkeyManager::customizedCount() const {
+    size_t n = 0;
+    for (const auto& sp : specs()) {
+        if (isCustomized(sp.action)) ++n;
+    }
+    return n;
+}
+
+bool HotkeyManager::hasAnyCustomization() const {
+    return customizedCount() > 0;
+}
+
+void HotkeyManager::setChord(HotkeyAction action, KeyChord chord) {
+    const size_t idx = static_cast<size_t>(action);
+    if (action == HotkeyAction::None || idx >= bindings_.size()) return;
+    if (chord.empty()) {
+        bindings_[idx] = {};
+    } else {
+        bindings_[idx] = chord;
+    }
+}
+
+void HotkeyManager::clearChord(HotkeyAction action) {
+    setChord(action, {});
+}
+
+void HotkeyManager::resetAction(HotkeyAction action) {
+    setChord(action, defaultChordFor(action));
+}
+
+void HotkeyManager::resetAll() {
+    bindings_.assign(kHotkeyActionCount, KeyChord{});
+    for (const auto& sp : specs()) {
+        const size_t idx = static_cast<size_t>(sp.action);
+        if (idx < bindings_.size()) {
+            bindings_[idx] = sp.defaultChord;
+        }
+    }
+}
+
+// 查找与指定命令共享同一非空快捷键的其他命令（未绑定状态不视为冲突）。
+std::vector<HotkeyAction> HotkeyManager::conflictsFor(HotkeyAction action) const {
+    std::vector<HotkeyAction> out;
+    const KeyChord mine = chordFor(action);
+    if (mine.empty()) return out;
+    for (const auto& sp : specs()) {
+        if (sp.action == action) continue;
+        if (chordFor(sp.action) == mine) {
+            out.push_back(sp.action);
+        }
+    }
+    return out;
+}
+
+bool HotkeyManager::hasConflict(HotkeyAction action) const {
+    const KeyChord mine = chordFor(action);
+    if (mine.empty()) return false;
+    for (const auto& sp : specs()) {
+        if (sp.action != action && chordFor(sp.action) == mine) return true;
+    }
+    return false;
+}
+
+size_t HotkeyManager::conflictActionCount() const {
+    size_t n = 0;
+    for (const auto& sp : specs()) {
+        if (hasConflict(sp.action)) ++n;
+    }
+    return n;
+}
+
+bool HotkeyManager::hasAnyConflict() const {
+    return conflictActionCount() > 0;
+}
+
+// 解决快捷键冲突：保留 keepAction 的当前绑定，清空其余同键位命令并返回被清空数量。
+int HotkeyManager::resolveConflictsKeeping(HotkeyAction keepAction) {
+    const KeyChord target = chordFor(keepAction);
+    if (target.empty()) return 0;
+    int cleared = 0;
+    for (const auto& sp : specs()) {
+        if (sp.action == keepAction) continue;
+        if (chordFor(sp.action) == target) {
+            clearChord(sp.action);
+            ++cleared;
+        }
+    }
+    return cleared;
+}
+
+// 匹配按键组合对应的命令列表；若无直接匹配，则将小键盘 +/-/0 回退到主键盘 =/-/0 以兼容缩放快捷键。
+std::vector<HotkeyAction> HotkeyManager::matchChord(const KeyChord& chord) const {
+    std::vector<HotkeyAction> matches;
+    if (chord.empty()) return matches;
+    for (const auto& sp : specs()) {
+        if (chordFor(sp.action) == chord) {
+            matches.push_back(sp.action);
+        }
+    }
+    if (!matches.empty()) return matches;
+
+    // Convenient numpad fallback for Obsidian zoom shortcuts (Ctrl+Numpad+ / - / 0)
+    // whenever the numpad key itself isn't explicitly bound to another command.
+    uint16_t fallbackVk = 0;
+    if (chord.vk == VK_ADD) fallbackVk = VK_OEM_PLUS;
+    else if (chord.vk == VK_SUBTRACT) fallbackVk = VK_OEM_MINUS;
+    else if (chord.vk == VK_NUMPAD0) fallbackVk = '0';
+
+    if (fallbackVk != 0) {
+        const KeyChord fb{chord.modifiers, fallbackVk};
+        for (const auto& sp : specs()) {
+            if (chordFor(sp.action) == fb) {
+                matches.push_back(sp.action);
+            }
+        }
+    }
+    return matches;
+}
+
+std::wstring HotkeyManager::formatModifiersPrefix(uint8_t modifiers) {
+    std::wstring out;
+    if (modifiers & kModCtrl) out += L"Ctrl+";
+    if (modifiers & kModAlt) out += L"Alt+";
+    if (modifiers & kModShift) out += L"Shift+";
+    return out;
+}
+
+std::wstring HotkeyManager::formatChord(const KeyChord& chord) {
+    if (chord.empty()) return {};
+    return formatModifiersPrefix(chord.modifiers) + keyTokenDisplay(chord.vk);
+}
+
+std::string HotkeyManager::serializeChord(const KeyChord& chord) {
+    if (chord.empty()) return {};
+    std::string out;
+    if (chord.modifiers & kModCtrl) out += "Ctrl+";
+    if (chord.modifiers & kModAlt) out += "Alt+";
+    if (chord.modifiers & kModShift) out += "Shift+";
+    out += keyTokenAscii(chord.vk);
+    return out;
+}
+
+// 解析组合键字符串（如 "Ctrl+Shift+T"、"Mod+="、"Ctrl++"、"Ctrl+Numpad+"）：
+// 空串视为合法的显式解绑；特殊处理末尾 '+' 避免被分隔符拆空，最后经 isValidChord 校验。
+bool HotkeyManager::parseChord(std::string_view text, KeyChord& out) {
+    out = {};
+    const std::string_view trimmed = trimAscii(text);
+    if (trimmed.empty()) {
+        return true; // Explicitly unbound
+    }
+
+    uint8_t mods = kModNone;
+    std::vector<std::string_view> parts;
+    size_t i = 0;
+    while (i < trimmed.size()) {
+        size_t plus = trimmed.find('+', i);
+        if (plus == std::string_view::npos) {
+            parts.push_back(trimmed.substr(i));
+            break;
+        }
+        // Handle trailing '+' or 'Numpad+' as the actual key token (e.g. "Ctrl++" or "Ctrl+Numpad+")
+        if (plus == trimmed.size() - 1) {
+            if (plus == i) {
+                parts.push_back("+");
+            } else {
+                parts.push_back(trimmed.substr(i)); // e.g. "Numpad+"
+            }
+            break;
+        }
+        if (plus > i) {
+            parts.push_back(trimmed.substr(i, plus - i));
+        }
+        i = plus + 1;
+    }
+
+    if (parts.empty()) return false;
+
+    for (size_t idx = 0; idx + 1 < parts.size(); ++idx) {
+        const std::string low = asciiLower(trimAscii(parts[idx]));
+        if (low == "ctrl" || low == "control" || low == "mod" || low == "cmd") {
+            mods |= kModCtrl;
+        } else if (low == "alt" || low == "option") {
+            mods |= kModAlt;
+        } else if (low == "shift") {
+            mods |= kModShift;
+        } else {
+            return false;
+        }
+    }
+
+    const uint16_t vk = parseKeyToken(parts.back());
+    if (vk == 0) return false;
+    const KeyChord candidate{mods, vk};
+    if (!isValidChord(candidate)) return false;
+    out = candidate;
+    return true;
+}
+
+bool HotkeyManager::isModifierVk(uint16_t vk) {
+    switch (vk) {
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+    case VK_LWIN:
+    case VK_RWIN:
+    case VK_CAPITAL:
+    case VK_NUMLOCK:
+    case VK_SCROLL:
+    case VK_PROCESSKEY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// 校验组合键是否合法：禁止单独修饰键；仅 F1..F24 允许无修饰单按，
+// 其余按键（含 Esc）必须搭配 Ctrl 或 Alt，以免劫持正常文本输入与弹窗取消键。
+bool HotkeyManager::isValidChord(const KeyChord& chord) {
+    if (chord.vk == 0 || isModifierVk(chord.vk)) return false;
+    // Function keys F1..F24 are valid with or without modifiers
+    if (chord.vk >= VK_F1 && chord.vk <= VK_F24) return true;
+    // Escape alone is reserved for cancelling dialogs/settings/recording
+    if (chord.vk == VK_ESCAPE) {
+        return (chord.modifiers & (kModCtrl | kModAlt)) != 0;
+    }
+    // All other keys require Ctrl or Alt so regular typing & navigation aren't hijacked
+    return (chord.modifiers & (kModCtrl | kModAlt)) != 0;
+}
+
+// 仅序列化与默认键位不同的差量覆盖项（包含显式解绑后的空串），保持配置简洁且便于随版本升级默认方案。
+std::string HotkeyManager::toJson() const {
+    std::string out;
+    out.reserve(512);
+    out += "{\n";
+    out += "  \"version\": 1,\n";
+    out += "  \"preset\": \"obsidian\",\n";
+    out += "  \"bindings\": {";
+
+    bool first = true;
+    for (const auto& sp : specs()) {
+        if (!isCustomized(sp.action)) continue;
+        if (first) {
+            out += "\n";
+            first = false;
+        } else {
+            out += ",\n";
+        }
+        out += "    \"";
+        out += jsonEscape(sp.id);
+        out += "\": \"";
+        out += jsonEscape(serializeChord(chordFor(sp.action)));
+        out += "\"";
+    }
+    if (!first) out += "\n  ";
+    out += "}\n";
+    out += "}\n";
+    return out;
+}
+
+// 从 JSON 文本加载快捷键覆写：自动剥离 UTF-8 BOM，同时兼容嵌套 "bindings" 对象与用户手写的扁平键值格式；
+// 仅在整体语法解析成功后才重置并应用覆写，避免损坏文件污染当前内存配置。
+bool HotkeyManager::loadFromJson(std::string_view json) {
+    // Strip UTF-8 BOM if present
+    if (json.size() >= 3 &&
+        static_cast<unsigned char>(json[0]) == 0xEF &&
+        static_cast<unsigned char>(json[1]) == 0xBB &&
+        static_cast<unsigned char>(json[2]) == 0xBF) {
+        json.remove_prefix(3);
+    }
+
+    JsonCursor cur{json, 0};
+    if (!cur.consume('{')) return false;
+
+    std::vector<std::pair<HotkeyAction, KeyChord>> parsedOverrides;
+    auto parseBindingsObject = [&](JsonCursor& c) -> bool {
+        if (!c.consume('{')) return false;
+        if (c.consume('}')) return true;
+        while (true) {
+            std::string key;
+            if (!c.parseString(key)) return false;
+            if (!c.consume(':')) return false;
+            if (c.peek() == '"') {
+                std::string val;
+                if (!c.parseString(val)) return false;
+                const HotkeyAction act = actionFromId(key);
+                if (act != HotkeyAction::None) {
+                    KeyChord chord{};
+                    if (parseChord(val, chord)) {
+                        parsedOverrides.push_back({act, chord});
+                    }
+                }
+            } else if (!c.skipValue()) {
+                return false;
+            }
+            if (c.consume('}')) return true;
+            if (!c.consume(',')) return false;
+        }
+    };
+
+    if (!cur.consume('}')) {
+        while (true) {
+            std::string key;
+            if (!cur.parseString(key)) return false;
+            if (!cur.consume(':')) return false;
+            if (key == "bindings" && cur.peek() == '{') {
+                if (!parseBindingsObject(cur)) return false;
+            } else if (cur.peek() == '"') {
+                // Also accept flat { "format.bold": "Ctrl+Alt+B" } user-edited files
+                std::string val;
+                if (!cur.parseString(val)) return false;
+                const HotkeyAction act = actionFromId(key);
+                if (act != HotkeyAction::None) {
+                    KeyChord chord{};
+                    if (parseChord(val, chord)) {
+                        parsedOverrides.push_back({act, chord});
+                    }
+                }
+            } else if (!cur.skipValue()) {
+                return false;
+            }
+            if (cur.consume('}')) break;
+            if (!cur.consume(',')) return false;
+        }
+    }
+
+    resetAll();
+    for (const auto& [act, chord] : parsedOverrides) {
+        setChord(act, chord);
+    }
+    return true;
+}
+
+// 读取快捷键配置文件（限制 4MB 上限防止异常大文件拖垮内存）并委托 loadFromJson 解析。
+bool HotkeyManager::loadFromFile(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 4 * 1024 * 1024) {
+        CloseHandle(file);
+        return false;
+    }
+
+    std::string content(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD totalRead = 0;
+    while (totalRead < content.size()) {
+        DWORD chunk = 0;
+        const DWORD toRead = static_cast<DWORD>(content.size() - totalRead);
+        if (!ReadFile(file, content.data() + totalRead, toRead, &chunk, nullptr) || chunk == 0) {
+            break;
+        }
+        totalRead += chunk;
+    }
+    CloseHandle(file);
+    content.resize(totalRead);
+    return loadFromJson(content);
+}
+
+// 原子保存快捷键配置：先写入同目录 .tmp 临时文件并 FlushFileBuffers 落盘，再通过 MoveFileExW 替换目标文件。
+bool HotkeyManager::saveToFile(const std::wstring& path, std::wstring* errorOut) const {
+    const std::string json = toJson();
+    const std::wstring tempPath = path + L".tmp";
+
+    HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (errorOut) *errorOut = formatWinError(GetLastError());
+        return false;
+    }
+
+    DWORD totalWritten = 0;
+    bool writeOk = true;
+    while (totalWritten < json.size()) {
+        DWORD chunk = 0;
+        const DWORD toWrite = static_cast<DWORD>(json.size() - totalWritten);
+        if (!WriteFile(file, json.data() + totalWritten, toWrite, &chunk, nullptr)) {
+            if (errorOut) *errorOut = formatWinError(GetLastError());
+            writeOk = false;
+            break;
+        }
+        totalWritten += chunk;
+    }
+    if (writeOk) {
+        FlushFileBuffers(file);
+    }
+    CloseHandle(file);
+
+    if (!writeOk) {
+        DeleteFileW(tempPath.c_str());
+        return false;
+    }
+
+    if (!MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (errorOut) *errorOut = formatWinError(GetLastError());
+        DeleteFileW(tempPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+// 获取当前可执行文件所在目录（动态倍增缓冲区以兼容超长路径），用于定位便携式 hotkeys.json。
+std::wstring executableDirectory() {
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return L".";
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            break;
+        }
+        if (buf.size() >= 32768) {
+            buf.resize(len);
+            break;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    const size_t slash = buf.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L".";
+    return buf.substr(0, slash);
+}
+
+std::wstring defaultHotkeysFilePath() {
+    std::wstring dir = executableDirectory();
+    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') {
+        dir.push_back(L'\\');
+    }
+    dir += L"hotkeys.json";
+    return dir;
+}
+
+} // namespace moying

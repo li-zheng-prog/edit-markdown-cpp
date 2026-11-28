@@ -1,0 +1,66 @@
+#pragma once
+// Markdown 实时预览子窗口与 PDF 导出接口：基于 md4c + Direct2D/DirectWrite 渲染富文本、公式、思维导图与流程图。
+#include <windows.h>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include "theme.h"
+
+namespace moying {
+
+// 原生 Win32 Direct2D + DirectWrite Markdown 预览控件，支持平滑滚动、双向同步、文本选中复制、链接点击与图表交互。
+// Native Win32 Direct2D + DirectWrite Markdown preview control.
+// Renders Markdown (parsed via md4c) with crisp DirectWrite typography and
+// unified rounded corners for inline code pills, fenced code blocks,
+// blockquotes, and tables. Supports scrolling, bidirectional sync, mouse text
+// selection, Ctrl+C copy, Ctrl+A select-all, and clickable http/https links.
+class MarkdownPreview {
+public:
+    MarkdownPreview();
+    ~MarkdownPreview();
+    MarkdownPreview(const MarkdownPreview&) = delete;
+    MarkdownPreview& operator=(const MarkdownPreview&) = delete;
+
+    bool create(HWND parent, HINSTANCE instance, int controlId, const MaterialPalette& palette, int baseFontPt);
+    HWND hwnd() const;
+
+    void setMarkdown(std::string_view utf8);
+    void setTheme(const MaterialPalette& palette);
+    void setEnglishUi(bool english);
+    void setFontSizePt(int pt);
+    void setFonts(const ResolvedFonts& fonts);
+    void setScrollCallback(std::function<void()> cb);
+    void setSourceLineCallback(std::function<void(int)> cb);
+
+    // Normalized vertical scroll position in [0.0, 1.0].
+    double scrollRatio() const;
+    void setScrollRatio(double ratio, bool animate = false);
+    void resetScroll();
+
+    // Notify after Per-Monitor DPI changes so Direct2D target & layout rescale cleanly.
+    void onDpiChanged();
+
+private:
+    struct Impl;
+    friend struct PdfExportHelper;
+    std::unique_ptr<Impl> impl_;
+};
+
+// A4 分页 PDF 导出配置选项
+struct PdfExportOptions {
+    std::wstring outputPath;
+    std::wstring documentTitle;
+    COLORREF accentSeed = RGB(26, 115, 232);
+    int baseFontPt = 12;
+    ResolvedFonts fonts{};
+    bool englishUi = false;
+};
+
+// 将 Markdown 导出为浅色主题 A4 分页 PDF（优先调用 Direct2D 1.1 矢量打印，不可用时回退至内置 PDF 1.4 生成器）
+// Exports Markdown content as a paginated A4 light-theme PDF document.
+// Uses native Direct2D 1.1 vector printing (Microsoft Print to PDF) when available,
+// with an automatic zero-dependency high-DPI PDF 1.4 fallback.
+bool exportMarkdownToPdf(std::string_view utf8, const PdfExportOptions& options, std::wstring& errorOut);
+
+} // namespace moying

@@ -1,0 +1,26 @@
+# Normalize line endings
+* text=auto
+
+*.c       text eol=lf
+*.h       text eol=lf
+*.cpp     text eol=lf
+*.cxx     text eol=lf
+*.txt     text eol=lf
+*.md      text eol=lf
+*.iface   text eol=lf
+*.cmake   text eol=lf
+
+# Windows-specific files keep CRLF
+*.rc       text eol=crlf
+*.manifest text eol=crlf
+*.nsi      text eol=crlf
+*.ps1      text eol=crlf
+*.bat      text eol=crlf
+
+# Binary
+*.ico  binary
+*.png  binary
+*.exe  binary
+
+# Vendored code is excluded from GitHub language stats
+third_party/** linguist-vendored
