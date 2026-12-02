@@ -340,6 +340,11 @@ MaterialPalette buildMaterialPalette(COLORREF seed, bool dark) {
         p.cardBg = p.surfaceContainerLowest;
         p.railBg = p.surfaceContainer;
         p.toolbarBg = p.surfaceContainerLow;
+        // Browser-style top tab strip: noticeably tinted darker than pure-white workspace card so active tab pops cleanly
+        p.tabBarBg = toneColor(0.895f, neutralVarC * 1.15f, primaryHue);
+        p.tabActiveBg = p.cardBg;
+        p.tabHoverBg = blendColor(p.tabBarBg, p.cardBg, 0.42f);
+        p.tabButtonBg = blendColor(p.tabBarBg, p.cardBg, 0.50f);
         p.gutterBg = p.surfaceContainerLow;
         p.gutterText = p.onSurfaceVariant;
         p.caretLine = blendColor(p.cardBg, p.primaryContainer, 0.34f);
@@ -368,21 +373,21 @@ MaterialPalette buildMaterialPalette(COLORREF seed, bool dark) {
         p.tertiaryContainer = toneColor(0.35f, tertiaryC * 0.72f, tertiaryHue);
         p.onTertiaryContainer = toneColor(0.93f, tertiaryC * 0.35f, tertiaryHue);
 
-        // Dark mode: deeper canvas with elevated tonal cards
-        p.surface = toneColor(0.165f, neutralC, primaryHue);
-        p.surfaceContainerLowest = toneColor(0.135f, neutralC, primaryHue);
-        p.surfaceContainerLow = toneColor(0.205f, neutralC * 1.15f, primaryHue);
-        p.surfaceContainer = toneColor(0.235f, neutralC * 1.35f, primaryHue);
-        p.surfaceContainerHigh = toneColor(0.275f, neutralC * 1.5f, primaryHue);
-        p.surfaceContainerHighest = toneColor(0.320f, neutralVarC * 0.95f, primaryHue);
+        // Dark mode: pure neutral achromatic gray surfaces (zero theme hue tint) while keeping chromatic accents
+        p.surface = toneColor(0.165f, 0.0f, 0.0f);
+        p.surfaceContainerLowest = toneColor(0.135f, 0.0f, 0.0f);
+        p.surfaceContainerLow = toneColor(0.205f, 0.0f, 0.0f);
+        p.surfaceContainer = toneColor(0.235f, 0.0f, 0.0f);
+        p.surfaceContainerHigh = toneColor(0.275f, 0.0f, 0.0f);
+        p.surfaceContainerHighest = toneColor(0.320f, 0.0f, 0.0f);
 
-        p.onSurface = toneColor(0.915f, neutralC, primaryHue);
-        p.onSurfaceVariant = toneColor(0.74f, neutralVarC, primaryHue);
-        p.outline = toneColor(0.58f, neutralVarC, primaryHue);
-        p.outlineVariant = toneColor(0.34f, neutralVarC * 0.9f, primaryHue);
+        p.onSurface = toneColor(0.915f, 0.0f, 0.0f);
+        p.onSurfaceVariant = toneColor(0.74f, 0.0f, 0.0f);
+        p.outline = toneColor(0.58f, 0.0f, 0.0f);
+        p.outlineVariant = toneColor(0.34f, 0.0f, 0.0f);
 
-        p.inverseSurface = toneColor(0.91f, neutralC, primaryHue);
-        p.inverseOnSurface = toneColor(0.22f, neutralC, primaryHue);
+        p.inverseSurface = toneColor(0.91f, 0.0f, 0.0f);
+        p.inverseOnSurface = toneColor(0.22f, 0.0f, 0.0f);
         p.inversePrimary = toneColor(0.49f, primaryC, primaryHue);
 
         p.error = RGB(242, 184, 181);
@@ -395,9 +400,14 @@ MaterialPalette buildMaterialPalette(COLORREF seed, bool dark) {
         p.cardBg = p.surfaceContainerLow;
         p.railBg = p.surface;
         p.toolbarBg = p.surfaceContainer;
+        // Browser-style top tab strip: deep pure-neutral obsidian strip darker than dark workspace card
+        p.tabBarBg = toneColor(0.115f, 0.0f, 0.0f);
+        p.tabActiveBg = p.cardBg;
+        p.tabHoverBg = blendColor(p.tabBarBg, p.onSurface, 0.085f);
+        p.tabButtonBg = blendColor(p.tabBarBg, p.cardBg, 0.72f);
         p.gutterBg = p.surfaceContainer;
         p.gutterText = p.onSurfaceVariant;
-        p.caretLine = blendColor(p.cardBg, p.primaryContainer, 0.36f);
+        p.caretLine = blendColor(p.cardBg, p.onSurface, 0.055f);
         p.selectionBg = blendColor(p.cardBg, p.primary, 0.30f);
 
         p.syntaxHeading = p.primary;
@@ -439,6 +449,9 @@ AppSettings loadSettings() {
     }
     s.wordWrap = readRegDword(key, L"WordWrap", 1) != 0;
     s.syncScroll = readRegDword(key, L"SyncScroll", 1) != 0;
+    s.limitLineWidth = readRegDword(key, L"LimitLineWidth", 1) != 0;
+    s.syntaxBarExpanded = readRegDword(key, L"SyntaxBarExpanded", 1) != 0;
+    s.railExpanded = readRegDword(key, L"RailExpanded", 1) != 0;
     const int themeRaw = static_cast<int>(readRegDword(key, L"ThemeMode", 0));
     s.themeMode = (themeRaw >= 0 && themeRaw <= 2) ? static_cast<ThemeMode>(themeRaw) : ThemeMode::System;
     const int langRaw = static_cast<int>(readRegDword(key, L"LanguageMode", 0));
@@ -469,6 +482,9 @@ void saveSettings(const AppSettings& settings) {
     }
     writeRegDword(key, L"WordWrap", settings.wordWrap ? 1u : 0u);
     writeRegDword(key, L"SyncScroll", settings.syncScroll ? 1u : 0u);
+    writeRegDword(key, L"LimitLineWidth", settings.limitLineWidth ? 1u : 0u);
+    writeRegDword(key, L"SyntaxBarExpanded", settings.syntaxBarExpanded ? 1u : 0u);
+    writeRegDword(key, L"RailExpanded", settings.railExpanded ? 1u : 0u);
     writeRegDword(key, L"ThemeMode", static_cast<DWORD>(settings.themeMode));
     writeRegDword(key, L"LanguageMode", static_cast<DWORD>(settings.languageMode));
     writeRegDword(key, L"AccentIndex", static_cast<DWORD>(settings.accentIndex));

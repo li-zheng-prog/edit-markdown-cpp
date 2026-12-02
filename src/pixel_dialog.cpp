@@ -207,6 +207,12 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         state->finished = true;
         DestroyWindow(hwnd);
         return 0;
+    case WM_DESTROY:
+        state->finished = true;
+        return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     default:
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
@@ -250,7 +256,8 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
     const int x = ownerRect.left + ((ownerRect.right - ownerRect.left) - dlgW) / 2;
     const int y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - dlgH) / 2;
 
-    HWND dlg = CreateWindowExW(0, kDialogClass, spec.title.data(),
+    const std::wstring titleText(spec.title);
+    HWND dlg = CreateWindowExW(0, kDialogClass, titleText.c_str(),
         WS_POPUP | WS_CLIPCHILDREN, x, y, dlgW, dlgH, owner, nullptr, instance, &state);
     if (!dlg) {
         DeleteObject(state.titleFont);
@@ -279,15 +286,32 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
     SetFocus(dlg);
 
     MSG msg{};
-    while (!state.finished && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool gotQuit = false;
+    int quitCode = 0;
+    while (!state.finished) {
+        const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            gotQuit = true;
+            quitCode = static_cast<int>(msg.wParam);
+            break;
+        }
+        if (gm < 0) break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    if (owner) {
+    if (IsWindow(dlg)) {
+        DestroyWindow(dlg);
+    }
+    if (owner && IsWindow(owner)) {
         EnableWindow(owner, TRUE);
-        SetForegroundWindow(owner);
-        SetActiveWindow(owner);
+        if (!gotQuit) {
+            SetForegroundWindow(owner);
+            SetActiveWindow(owner);
+        }
+    }
+    if (gotQuit) {
+        PostQuitMessage(quitCode);
     }
 
     DeleteObject(state.titleFont);
@@ -316,6 +340,7 @@ struct MenuState {
     UINT result = 0;
     bool finished = false;
     bool dwmRounded = false;
+    bool hasIcons = false;
     int dpi = 96;
 
     int hitRow(int x, int y) const {
@@ -400,11 +425,26 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 const COLORREF fg = row.item.enabled
                     ? p.onSurface
                     : blendColor(bg, p.onSurfaceVariant, 0.45f);
+                const COLORREF iconFg = row.item.enabled
+                    ? ((hov || pre) ? p.onSurface : p.onSurfaceVariant)
+                    : blendColor(bg, p.onSurfaceVariant, 0.40f);
                 const COLORREF scFg = row.item.enabled
                     ? p.onSurfaceVariant
                     : blendColor(bg, p.onSurfaceVariant, 0.35f);
 
-                RECT labelRc{row.rect.left + textPadX, row.rect.top, row.rect.right - textPadX, row.rect.bottom};
+                int textLeft = row.rect.left + textPadX;
+                if (state->hasIcons) {
+                    const int iconSz = px::dpiScale(16, dpi);
+                    const int iconGap = px::dpiScale(10, dpi);
+                    if (row.item.icon != px::Icon::None) {
+                        const int iy = row.rect.top + (static_cast<int>(row.rect.bottom - row.rect.top) - iconSz) / 2;
+                        px::drawIcon(dc, RECT{textLeft, iy, textLeft + iconSz, iy + iconSz},
+                            row.item.icon, iconFg, 1.8f);
+                    }
+                    textLeft += iconSz + iconGap;
+                }
+
+                RECT labelRc{textLeft, row.rect.top, row.rect.right - textPadX, row.rect.bottom};
                 px::drawText(dc, labelRc, row.item.label, fg, state->itemFont,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER);
                 if (!row.item.shortcut.empty()) {
@@ -494,6 +534,12 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         state->finished = true;
         DestroyWindow(hwnd);
         return 0;
+    case WM_DESTROY:
+        state->finished = true;
+        return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     default:
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
@@ -522,10 +568,18 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
     state.itemFont = px::createUiFont(px::dpiScale(13, state.dpi), FW_NORMAL, uiFace);
     state.shortcutFont = px::createUiFont(px::dpiScale(12, state.dpi), FW_NORMAL, uiFace);
 
+    for (const auto& it : items) {
+        if (it.id != 0 && it.icon != px::Icon::None) {
+            state.hasIcons = true;
+            break;
+        }
+    }
+
     const int pad = px::dpiScale(5, state.dpi);
-    const int rowH = px::dpiScale(30, state.dpi);
+    const int rowH = px::dpiScale(state.hasIcons ? 34 : 30, state.dpi);
     const int sepH = px::dpiScale(9, state.dpi);
     const int textPadX = px::dpiScale(10, state.dpi);
+    const int iconColW = state.hasIcons ? (px::dpiScale(16, state.dpi) + px::dpiScale(10, state.dpi)) : 0;
     const int scGap = px::dpiScale(22, state.dpi);
 
     int maxRowW = px::dpiScale(164, state.dpi);
@@ -537,7 +591,7 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
         } else {
             const int lw = dc ? px::measureTextWidth(dc, it.label, state.itemFont) : px::dpiScale(80, state.dpi);
             const int sw = (!it.shortcut.empty() && dc) ? (scGap + px::measureTextWidth(dc, it.shortcut, state.shortcutFont)) : 0;
-            maxRowW = std::max(maxRowW, lw + sw + textPadX * 2);
+            maxRowW = std::max(maxRowW, iconColW + lw + sw + textPadX * 2);
             totalH += rowH;
         }
     }
@@ -592,14 +646,25 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
     SetFocus(menu);
 
     MSG msg{};
-    while (!state.finished && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool gotQuit = false;
+    int quitCode = 0;
+    bool hasReplayMsg = false;
+    MSG replayMsg{};
+    while (!state.finished) {
+        const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            gotQuit = true;
+            quitCode = static_cast<int>(msg.wParam);
+            break;
+        }
+        if (gm < 0) break;
         if (msg.hwnd != menu && (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN ||
             msg.message == WM_MBUTTONDOWN || msg.message == WM_NCLBUTTONDOWN ||
             msg.message == WM_NCRBUTTONDOWN || msg.message == WM_MOUSEWHEEL)) {
             state.finished = true;
+            replayMsg = msg;
+            hasReplayMsg = true;
             DestroyWindow(menu);
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
             break;
         }
         TranslateMessage(&msg);
@@ -607,11 +672,16 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
     }
 
     if (IsWindow(menu)) DestroyWindow(menu);
-    if (owner && IsWindow(owner)) {
+    if (owner && IsWindow(owner) && !gotQuit) {
         SetActiveWindow(owner);
     }
     DeleteObject(state.itemFont);
     DeleteObject(state.shortcutFont);
+    if (gotQuit) {
+        PostQuitMessage(quitCode);
+    } else if (hasReplayMsg && replayMsg.hwnd && IsWindow(replayMsg.hwnd)) {
+        PostMessageW(replayMsg.hwnd, replayMsg.message, replayMsg.wParam, replayMsg.lParam);
+    }
     return state.result;
 }
 

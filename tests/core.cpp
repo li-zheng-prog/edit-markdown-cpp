@@ -9,6 +9,7 @@
 #include "markdown.h"
 #include "math_ast.h"
 #include "mindmap.h"
+#include "single_instance.h"
 #include "syntax.h"
 #include "tab_bar.h"
 #include "theme.h"
@@ -253,6 +254,8 @@ int main() {
     assert(!lightP.dark);
     assert(luminance(lightP.cardBg) > luminance(lightP.canvasBg));
     assert(luminance(lightP.cardBg) > 240);
+    assert(lightP.tabActiveBg == lightP.cardBg);
+    assert(luminance(lightP.tabActiveBg) > luminance(lightP.tabBarBg));
     assert(luminance(lightP.onSurface) < 65);
     assert(luminance(lightP.primaryContainer) > 190);
     assert(luminance(lightP.onPrimaryContainer) < 85);
@@ -261,10 +264,16 @@ int main() {
     assert(darkP.dark);
     assert(luminance(darkP.cardBg) > luminance(darkP.canvasBg));
     assert(luminance(darkP.canvasBg) < 40);
+    assert(darkP.tabActiveBg == darkP.cardBg);
+    assert(luminance(darkP.tabActiveBg) > luminance(darkP.tabBarBg));
+    assert(luminance(darkP.tabBarBg) < luminance(darkP.canvasBg));
     assert(luminance(darkP.onSurface) > 210);
     assert(luminance(darkP.primary) > 140);
     assert(luminance(darkP.onPrimary) < 70);
 
+    const auto isNeutralGray = [](COLORREF c) {
+        return GetRValue(c) == GetGValue(c) && GetGValue(c) == GetBValue(c);
+    };
     const auto& presets = accentPresets();
     assert(presets.size() == kAccentPresetCount);
     for (size_t i = 1; i < presets.size(); ++i) {
@@ -272,6 +281,27 @@ int main() {
         const auto pDark = buildMaterialPalette(presets[i].seed, true);
         assert(pLight.primary != pLight.surface);
         assert(pDark.primary != pDark.surface);
+        // Dark mode base surfaces, cards, tracks, outlines & text stay strictly pure neutral gray
+        assert(isNeutralGray(pDark.surface));
+        assert(isNeutralGray(pDark.surfaceContainerLowest));
+        assert(isNeutralGray(pDark.surfaceContainerLow));
+        assert(isNeutralGray(pDark.surfaceContainer));
+        assert(isNeutralGray(pDark.surfaceContainerHigh));
+        assert(isNeutralGray(pDark.surfaceContainerHighest));
+        assert(isNeutralGray(pDark.canvasBg));
+        assert(isNeutralGray(pDark.cardBg));
+        assert(isNeutralGray(pDark.toolbarBg));
+        assert(isNeutralGray(pDark.tabBarBg));
+        assert(isNeutralGray(pDark.codeSurface));
+        assert(isNeutralGray(pDark.caretLine));
+        assert(isNeutralGray(pDark.outline));
+        assert(isNeutralGray(pDark.outlineVariant));
+        assert(isNeutralGray(pDark.onSurface));
+        assert(isNeutralGray(pDark.onSurfaceVariant));
+        // Interactive accent roles retain the selected theme color
+        assert(!isNeutralGray(pDark.primary));
+        assert(!isNeutralGray(pDark.primaryContainer));
+        assert(!isNeutralGray(pDark.secondaryContainer));
     }
 
     const auto grayP = buildMaterialPalette(RGB(128, 128, 128), false);
@@ -290,6 +320,12 @@ int main() {
         assert(approxEq(kNavItemRadiusDp, kButtonRadiusDp));
         assert(approxEq(concentricRadius(kWorkspaceCardRadiusDp, static_cast<float>(kCardHeaderPadDp)), 6.0f));
         assert(approxEq(concentricRadius(kSettingsCardRadiusDp, static_cast<float>(kSettingsRowInsetDp)), 8.0f));
+        assert(approxEq(concentricRadius(kDropdownCardRadiusDp, static_cast<float>(kDropdownCardPadDp)), 10.0f));
+        assert(approxEq(concentricRadius(kTabRadiusDp, static_cast<float>(kTabInsetPadDp)), kButtonRadiusDp));
+        assert(approxEq(concentricRadius(kTabCompactRadiusDp, static_cast<float>(kTabCompactInsetPadDp)), kButtonCompactRadiusDp));
+        assert(approxEq(concentricRadius(kTabRadiusDp, static_cast<float>(kTabClosePadDp), kMinControlRadiusDp), 4.0f));
+        assert(approxEq(concentricRadius(kButtonRadiusDp, static_cast<float>(kTabClosePadDp - kTabInsetPadDp), kMinControlRadiusDp), 4.0f));
+        assert(approxEq(concentricRadius(kTabCompactRadiusDp, static_cast<float>(kTabCompactClosePadDp), kMinControlRadiusDp), 3.0f));
         assert(approxEq(concentricRadius(kSegmentedRadiusDp, static_cast<float>(kSegmentedPadDp)), 6.0f));
         assert(approxEq(concentricRadius(kSegmentedCompactRadiusDp, static_cast<float>(kSegmentedCompactPadDp)), 6.0f));
         assert(approxEq(concentricRadius(kPreviewCardRadiusDp, kCodeHeaderPadDp, kMinControlRadiusDp), 6.0f));
@@ -335,6 +371,17 @@ int main() {
             [&](Point2F, Point2F, Point2F) { ++cubics; },
             [&]() { ++closes; });
         assert(begins == 1 && cubics == 6 && closes == 1);
+
+        // Asymmetric per-corner radii (Android 16 slider active segment: 10dp left, 3dp right) emit 12 cubics cleanly
+        int asymBegins = 0, asymCubics = 0, asymCloses = 0;
+        emitContinuousRoundRectRadii(
+            0.0f, 0.0f, 140.0f, 32.0f,
+            10.0f, 3.0f, 3.0f, 10.0f,
+            [&](Point2F) { ++asymBegins; },
+            [&](Point2F) {},
+            [&](Point2F, Point2F, Point2F) { ++asymCubics; },
+            [&]() { ++asymCloses; });
+        assert(asymBegins == 1 && asymCubics == 12 && asymCloses == 1);
     }
 
     // 7. Document read/write tests
@@ -441,6 +488,83 @@ int main() {
         assert(labels[1] == L"api/README.md");
         assert(labels[2] == L"CHANGELOG.md");
         assert(labels[3] == L"\u672A\u547D\u540D.md");
+
+        // Browser-style leading dropdown button ('v') and independent '+' button gap
+        TabBarMetrics bm = m;
+        bm.bounds = RECT{8, 7, 608, 41};
+        bm.dropdownBtnSize = 28;
+        bm.dropdownBtnGap = 11;
+        bm.tabGap = 2;
+        bm.newBtnSize = 28;
+        bm.newBtnGap = 10;
+        const auto browserFit = computeTabBarLayout(bm, {200, 200}, 0);
+        assert(!browserFit.overflowing);
+        assert(browserFit.dropdownBtnRect.left == 8 && browserFit.dropdownBtnRect.right == 36);
+        assert(browserFit.dropdownBtnRect.top == 10 && browserFit.dropdownBtnRect.bottom == 38);
+        assert(browserFit.tabs[0].rect.left == 47 && browserFit.tabs[0].rect.right == 247);
+        assert(browserFit.tabs[1].rect.left == 249 && browserFit.tabs[1].rect.right == 449);
+        assert(browserFit.newBtnRect.left == 459 && browserFit.newBtnRect.right == 487);
+        assert(browserFit.newBtnRect.top == 10 && browserFit.newBtnRect.bottom == 38);
+        assert(browserFit.stripRect.left == 8 && browserFit.stripRect.right == 487);
+        assert(hitTestTabBarLayout(browserFit, 20, 24) == (TabHit{TabHitPart::DropdownButton, -1}));
+        assert(hitTestTabBarLayout(browserFit, 100, 24) == (TabHit{TabHitPart::TabBody, 0}));
+        assert(hitTestTabBarLayout(browserFit, 470, 24) == (TabHit{TabHitPart::NewTabButton, -1}));
+
+        // Uniform top/bottom/left/right top-bar spacing (buttonTopInset = 0, contentBottomInset = gap)
+        TabBarMetrics um = m;
+        const int g = 8;
+        const int btnSz = 28;
+        const int footReach = 8;
+        um.bounds = RECT{g, g, 608, g + btnSz + g}; // top=8, bottom=44
+        um.dropdownBtnSize = btnSz;
+        um.dropdownBtnGap = g + footReach;
+        um.tabGap = g;
+        um.newBtnSize = btnSz;
+        um.newBtnGap = g + footReach;
+        um.buttonTopInset = 0;
+        um.contentBottomInset = g;
+        const auto uniFit = computeTabBarLayout(um, {200}, 0);
+        assert(!uniFit.overflowing);
+        // Top gap == bottom gap == left gap == foot-to-button gap == g (8px)
+        assert(uniFit.dropdownBtnRect.left == g);
+        assert(uniFit.dropdownBtnRect.top == g);
+        assert(um.bounds.bottom - uniFit.dropdownBtnRect.bottom == g);
+        assert((uniFit.tabs[0].rect.left - footReach) - uniFit.dropdownBtnRect.right == g);
+        assert(uniFit.tabs[0].rect.top == g);
+        assert(uniFit.newBtnRect.left - (uniFit.tabs[0].rect.right + footReach) == g);
+        assert(uniFit.newBtnRect.top == g);
+        assert(um.bounds.bottom - uniFit.newBtnRect.bottom == g);
+        // Tab close button centered in [g, g + btnSz], dead level with dropdown & '+' buttons
+        const int btnCenterY = (uniFit.dropdownBtnRect.top + uniFit.dropdownBtnRect.bottom) / 2;
+        const int closeCenterY = (uniFit.tabs[0].closeRect.top + uniFit.tabs[0].closeRect.bottom) / 2;
+        assert(closeCenterY == btnCenterY);
+
+        // Coaxial full-tab centering: attached tab [tabTop, th] shares exact vertical midpoint with 'v', close 'x', and '+'
+        TabBarMetrics cm = m;
+        const int tabTop = 5;
+        const int tabInsetV = 4;
+        const int th = tabTop + tabInsetV + btnSz + tabInsetV; // 5 + 4 + 28 + 4 = 41
+        cm.bounds = RECT{g, tabTop, 608, th};
+        cm.dropdownBtnSize = btnSz;
+        cm.dropdownBtnGap = 6;
+        cm.tabGap = 4;
+        cm.newBtnSize = btnSz;
+        cm.newBtnGap = 6;
+        cm.buttonTopInset = tabInsetV;
+        cm.contentBottomInset = 0;
+        const auto coax = computeTabBarLayout(cm, {200, 180}, 0);
+        assert(!coax.overflowing);
+        assert(coax.dropdownBtnRect.top == tabTop + tabInsetV);
+        assert(coax.dropdownBtnRect.bottom == th - tabInsetV);
+        assert(coax.newBtnRect.top == tabTop + tabInsetV);
+        assert(coax.newBtnRect.bottom == th - tabInsetV);
+        assert(coax.tabs[0].rect.left - coax.dropdownBtnRect.right == 6);
+        assert(coax.tabs[1].rect.left - coax.tabs[0].rect.right == 4);
+        assert(coax.newBtnRect.left - coax.tabs[1].rect.right == 6);
+        const int tabMid2 = coax.tabs[0].rect.top + coax.tabs[0].rect.bottom;
+        assert(coax.dropdownBtnRect.top + coax.dropdownBtnRect.bottom == tabMid2);
+        assert(coax.newBtnRect.top + coax.newBtnRect.bottom == tabMid2);
+        assert(coax.tabs[0].closeRect.top + coax.tabs[0].closeRect.bottom == tabMid2);
     }
 
     // 10. Obsidian default hotkeys, customization, conflict resolution, and install-dir JSON persistence
@@ -594,6 +718,21 @@ int main() {
         for (const auto* f : zhFonts) assert(f->supportsCjk);
         for (const auto* f : enFonts) assert(f->supportsLatin);
         for (const auto* f : codeFonts) assert(f->isMonospace && f->supportsLatin);
+        // Dedicated code fonts must always rank ahead of general/CJK monospace fonts
+        bool seenNonDedicatedCode = false;
+        bool hasConsolas = false;
+        for (const auto* f : codeFonts) {
+            if (f->familyName == L"Consolas") {
+                hasConsolas = true;
+                assert(f->isDedicatedCode);
+            }
+            if (!f->isDedicatedCode) seenNonDedicatedCode = true;
+            else assert(!seenNonDedicatedCode);
+        }
+        if (hasConsolas) {
+            assert(codeFonts.front()->familyName == L"Consolas");
+            assert(std::wstring_view(defaultCodeFontFamily()) == L"Consolas");
+        }
         // OpenType Math fonts must always rank ahead of fallback serif fonts
         bool seenNonOtMath = false;
         for (const auto* f : mathFonts) {
@@ -624,10 +763,25 @@ int main() {
         // Resolution falls back safely for empty or uninstalled family names
         const ResolvedFonts defRes = resolveFontConfig(FontConfig{}, catalog);
         assert(!defRes.zh.empty() && !defRes.en.empty() && !defRes.code.empty() && !defRes.math.empty());
+        assert(defRes.code == defaultCodeFontFamily());
+        assert(defRes.math == defaultMathFontFamily());
         FontConfig badCfg{L"NonExistentFont_XYZ_1", L"NonExistentFont_XYZ_2", L"NonExistentFont_XYZ_3", L"NonExistentFont_XYZ_4"};
         assert(matchFontPreset(badCfg, catalog) == -1);
         const ResolvedFonts fallbackRes = resolveFontConfig(badCfg, catalog);
         assert(fallbackRes == defRes);
+
+        // Fast direct-lookup overload (used on cold start) must match full-catalog results without scanning
+        invalidateSystemFontCache();
+        assert(resolveFontConfig(FontConfig{}) == defRes);
+        assert(resolveFontConfig(badCfg) == defRes);
+        if (!catalog.empty()) {
+            FontConfig singleCustom{};
+            singleCustom.en = catalog.front().familyName;
+            assert(resolveFontConfig(singleCustom) == resolveFontConfig(singleCustom, catalog));
+        }
+        prewarmSystemFontsAsync();
+        shutdownSystemFontPrewarm();
+        assert(!cachedSystemFonts().empty());
 
         // Scintilla composite font spec
         assert(formatScintillaFontSpec(L"Georgia", L"Noto Serif SC") == "Georgia|Noto Serif SC");
@@ -879,6 +1033,138 @@ int main() {
         const FlowLayout cly = layoutFlowchart(cg, flowMeasure);
         assert(cly.subgraphs.size() == 1 && cly.subgraphs[0].width > 120.0f);
         assert(cly.nodes[3].y > cly.nodes[0].y);
+    }
+
+    // 14. Default readable line width setting & toggle hotkey
+    // [测试组 14] 限制行宽默认开启配置及对应快捷键元数据校验。
+    {
+        AppSettings defSettings{};
+        assert(defSettings.limitLineWidth);
+        assert(kReadableLineWidthDp >= 720 && kReadableLineWidthDp <= 760);
+
+        HotkeyManager hk;
+        assert(hk.chordFor(HotkeyAction::ToggleLineWidth).empty());
+        assert(HotkeyManager::actionFromId("view.toggle_line_width") == HotkeyAction::ToggleLineWidth);
+        assert(std::wstring_view(HotkeyManager::actionLabel(HotkeyAction::ToggleLineWidth, false)) == L"\u5207\u6362\u9650\u5236\u884C\u5BBD");
+        assert(std::wstring_view(HotkeyManager::actionLabel(HotkeyAction::ToggleLineWidth, true)) == L"Toggle line width limit");
+        hk.setChord(HotkeyAction::ToggleLineWidth, KeyChord{kModCtrl | kModAlt, 'L'});
+        HotkeyManager reloaded;
+        assert(reloaded.loadFromJson(hk.toJson()));
+        assert(reloaded.chordFor(HotkeyAction::ToggleLineWidth) == (KeyChord{kModCtrl | kModAlt, 'L'}));
+    }
+
+    // 15. Single-instance CLI argument parsing, WM_COPYDATA payload codec, mutex lock & live window IPC tests
+    // [测试组 15] 单实例启动协调：参数解析与相对路径归一化、WM_COPYDATA 负载编解码/异常拦截、互斥锁及窗口消息往返。
+    {
+        // Argument parsing: --new-window, -- separator, and literal dashed file names
+        const auto req1 = parseLaunchArguments(
+            {L"--NEW-WINDOW", L"C:\\docs\\a.md", L"--", L"--new-window"},
+            /*resolveFullPaths=*/false);
+        assert(req1.forceNewWindow);
+        assert(req1.files.size() == 2);
+        assert(req1.files[0] == L"C:\\docs\\a.md");
+        assert(req1.files[1] == L"--new-window");
+
+        const auto req2 = parseLaunchArguments({L"", L"note.markdown", L"draft.mkd"}, /*resolveFullPaths=*/false);
+        assert(!req2.forceNewWindow);
+        assert(req2.files.size() == 2);
+        assert(req2.files[0] == L"note.markdown");
+        assert(req2.files[1] == L"draft.mkd");
+
+        // Relative path normalization produces an absolute path
+        const std::wstring absResolved = resolveLaunchFilePath(L"relative-sample.mdown");
+        assert(absResolved.size() > std::wstring_view(L"relative-sample.mdown").size());
+        assert(absResolved.find(L":\\") != std::wstring::npos || absResolved.rfind(L"\\\\", 0) == 0);
+
+        // Empty list round-trip (activate-only signal)
+        const auto emptyPayload = encodeOpenFilesPayload({});
+        std::vector<std::wstring> decoded{L"sentinel"};
+        assert(decodeOpenFilesPayload(emptyPayload.data(), emptyPayload.size(), decoded));
+        assert(decoded.empty());
+
+        // Unicode / CJK / spaces multi-file round-trip
+        const std::vector<std::wstring> sampleFiles = {
+            L"C:\\Users\\\u6D4B\u8BD5\\My Notes\\readme.md",
+            L"D:\\docs\\spec.markdown",
+            L"D:\\docs\\guide.mdown",
+            L"D:\\docs\\index.mkd",
+        };
+        const auto encoded = encodeOpenFilesPayload(sampleFiles);
+        assert(decodeOpenFilesPayload(encoded.data(), encoded.size(), decoded));
+        assert(decoded == sampleFiles);
+
+        // Malformed payloads must be rejected without clobbering outFiles
+        const std::vector<std::wstring> preserved = decoded;
+        assert(!decodeOpenFilesPayload(nullptr, 8, decoded));
+        assert(!decodeOpenFilesPayload(encoded.data(), 4, decoded)); // truncated header
+        assert(!decodeOpenFilesPayload(encoded.data(), encoded.size() - 1, decoded)); // truncated body
+        auto trailing = encoded;
+        trailing.push_back(0xAA);
+        assert(!decodeOpenFilesPayload(trailing.data(), trailing.size(), decoded)); // trailing garbage
+        auto badVersion = encoded;
+        badVersion[0] = 99;
+        assert(!decodeOpenFilesPayload(badVersion.data(), badVersion.size(), decoded)); // unsupported version
+        std::vector<uint8_t> overflowCount = {1, 0, 0, 0, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF};
+        assert(!decodeOpenFilesPayload(overflowCount.data(), overflowCount.size(), decoded)); // charCount overflow
+        assert(decoded == preserved);
+
+        // RAII mutex acquisition, move transfer, and release
+        SingleInstanceLock lockA;
+        assert(lockA.acquire(L"Local\\EditMarkdown.UnitTest.Mutex.v1", 1000));
+        assert(lockA.ownsLock());
+        SingleInstanceLock lockB = std::move(lockA);
+        assert(!lockA.ownsLock());
+        assert(lockB.ownsLock());
+        lockB.release();
+        assert(!lockB.ownsLock());
+
+        // Live Win32 WM_COPYDATA delivery to a message-only receiver window
+        struct ReceiverState {
+            bool accept = true;
+            std::vector<std::wstring> received;
+        } receiver{};
+
+        const wchar_t* testClass = L"MoyingUnitTestIpcReceiver";
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            if (msg == WM_NCCREATE) {
+                auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+                return TRUE;
+            }
+            if (msg == WM_COPYDATA) {
+                auto* st = reinterpret_cast<ReceiverState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
+                if (!st || !st->accept || !cds || cds->dwData != kSingleInstanceCopyDataMagic) {
+                    return 0;
+                }
+                if (!decodeOpenFilesPayload(cds->lpData, cds->cbData, st->received)) {
+                    return 0;
+                }
+                return kSingleInstanceAck;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        };
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = testClass;
+        const ATOM atom = RegisterClassExW(&wc);
+        assert(atom != 0);
+
+        HWND recvHwnd = CreateWindowExW(
+            0, testClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, &receiver);
+        assert(recvHwnd != nullptr);
+
+        assert(sendOpenFilesToWindow(recvHwnd, sampleFiles, 2000));
+        assert(receiver.received == sampleFiles);
+
+        // When target window rejects (e.g. closing), sendOpenFilesToWindow returns false
+        receiver.accept = false;
+        receiver.received.clear();
+        assert(!sendOpenFilesToWindow(recvHwnd, sampleFiles, 2000));
+        assert(receiver.received.empty());
+
+        DestroyWindow(recvHwnd);
+        UnregisterClassW(testClass, wc.hInstance);
     }
     return 0;
 }

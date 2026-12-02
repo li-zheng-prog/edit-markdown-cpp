@@ -46,11 +46,15 @@ struct AccentPreset {
 };
 
 inline constexpr size_t kAccentPresetCount = 7; // 0 = Follow System, 1..6 = Pixel Presets
+inline constexpr int kReadableLineWidthDp = 740; // Default readable max content width (dp at 96 DPI)
 
 // 持久化到 Windows 注册表的应用配置项
 struct AppSettings {
     bool wordWrap = true;
     bool syncScroll = true;
+    bool limitLineWidth = true;
+    bool syntaxBarExpanded = true;
+    bool railExpanded = true;
     ThemeMode themeMode = ThemeMode::System;
     LanguageMode languageMode = LanguageMode::System;
     int accentIndex = 0; // 0 = System Accent
@@ -108,6 +112,10 @@ struct MaterialPalette {
     COLORREF cardBg = 0;
     COLORREF railBg = 0;
     COLORREF toolbarBg = 0;
+    COLORREF tabBarBg = 0;
+    COLORREF tabActiveBg = 0;
+    COLORREF tabHoverBg = 0;
+    COLORREF tabButtonBg = 0;
     COLORREF gutterBg = 0;
     COLORREF gutterText = 0;
     COLORREF caretLine = 0;

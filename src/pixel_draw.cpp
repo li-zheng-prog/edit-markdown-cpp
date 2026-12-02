@@ -14,7 +14,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cwctype>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#define MOYING_HAS_SSE2 1
+#else
+#define MOYING_HAS_SSE2 0
+#endif
 #include <string>
 #include <unordered_map>
 
@@ -39,6 +46,34 @@ void buildRoundRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, 
     apple::emitContinuousRoundRect(
         x, y, w, h, r,
         roundTL, roundTR, roundBR, roundBL,
+        [&](apple::Point2F p) {
+            path.StartFigure();
+            cur = Gdiplus::PointF(p.x, p.y);
+        },
+        [&](apple::Point2F p) {
+            const Gdiplus::PointF next(p.x, p.y);
+            path.AddLine(cur, next);
+            cur = next;
+        },
+        [&](apple::Point2F c1, apple::Point2F c2, apple::Point2F end) {
+            const Gdiplus::PointF p1(c1.x, c1.y);
+            const Gdiplus::PointF p2(c2.x, c2.y);
+            const Gdiplus::PointF p3(end.x, end.y);
+            path.AddBezier(cur, p1, p2, p3);
+            cur = p3;
+        },
+        [&]() {
+            path.CloseFigure();
+        });
+}
+
+// 支持独立四角半径的 Apple 连续曲率圆角矩形路径
+void buildRoundRectRadiiPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h,
+                             float rTL, float rTR, float rBR, float rBL) {
+    if (w <= 0.0f || h <= 0.0f) return;
+    Gdiplus::PointF cur{};
+    apple::emitContinuousRoundRectRadii(
+        x, y, w, h, rTL, rTR, rBR, rBL,
         [&](apple::Point2F p) {
             path.StartFigure();
             cur = Gdiplus::PointF(p.x, p.y);
@@ -108,10 +143,50 @@ void setupQuality(Gdiplus::Graphics& g) {
     g.SetCompositingQuality(Gdiplus::CompositingQualityDefault);
 }
 
-// 线程局部活跃缓冲上下文：CachedBuffer::begin 期间记录当前绑定的 DC、复用 Graphics 及预乘 Alpha 标志
+// 线程局部活跃缓冲上下文：CachedBuffer::begin 期间记录当前绑定的 DC、复用 Graphics、预乘 Alpha 标志及缓冲指针
 thread_local HDC t_activeDc = nullptr;
 thread_local Gdiplus::Graphics* t_activeGraphics = nullptr;
 thread_local bool t_activeAlphaAware = false;
+thread_local CachedBuffer* t_activeBuffer = nullptr;
+thread_local int t_activeClipDepth = 0;
+
+// 精确 32bpp B8G8R8A8 预乘 Alpha 缩放与 Porter-Duff SRC_OVER 像素合成辅助（纯用户态 SWAR，零溢出）
+inline uint32_t scalePremulPixel(uint32_t px, uint32_t a) {
+    uint32_t rb = (px & 0x00FF00FFu) * a + 0x00800080u;
+    rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+    uint32_t ag = ((px >> 8) & 0x00FF00FFu) * a + 0x00800080u;
+    ag = ((ag + ((ag >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+    return rb | (ag << 8);
+}
+
+inline uint32_t scaleOpaqueToPremulPixel(uint32_t px, uint32_t a) {
+    uint32_t rb = (px & 0x00FF00FFu) * a + 0x00800080u;
+    rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+    uint32_t g = (((px >> 8) & 0xFFu) * a) + 128u;
+    g = (g + (g >> 8)) >> 8;
+    return rb | (g << 8) | (a << 24);
+}
+
+inline uint32_t blendPremulOverPixel(uint32_t s, uint32_t d, uint32_t invSa) {
+    uint32_t dRb = (d & 0x00FF00FFu) * invSa + 0x00800080u;
+    dRb = ((dRb + ((dRb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+    uint32_t dAg = ((d >> 8) & 0x00FF00FFu) * invSa + 0x00800080u;
+    dAg = ((dAg + ((dAg >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+    const uint32_t b = std::min(255u, (s & 0xFFu) + (dRb & 0xFFu));
+    const uint32_t g = std::min(255u, ((s >> 8) & 0xFFu) + (dAg & 0xFFu));
+    const uint32_t r = std::min(255u, ((s >> 16) & 0xFFu) + ((dRb >> 16) & 0xFFu));
+    const uint32_t a = std::min(255u, ((s >> 24) & 0xFFu) + ((dAg >> 16) & 0xFFu));
+    return b | (g << 8) | (r << 16) | (a << 24);
+}
+
+#if MOYING_HAS_SSE2
+// 16-bit 无符号精确 round(v * a / 255)，在 0..255 范围内无溢出：max = 255*255+128+254 = 65407 <= 65535
+inline __m128i sse2MulDiv255(__m128i v16, __m128i a16) {
+    const __m128i bias = _mm_set1_epi16(128);
+    const __m128i t = _mm_add_epi16(_mm_mullo_epi16(v16, a16), bias);
+    return _mm_srli_epi16(_mm_add_epi16(t, _mm_srli_epi16(t, 8)), 8);
+}
+#endif
 
 // 线程局部 32bpp DIB 文字暂存区：
 // GDI DrawTextW 会清零像素高 8 位 Alpha，在亚克力等 Alpha 感知表面绘制文字时，
@@ -478,12 +553,30 @@ CachedBuffer::~CachedBuffer() {
     reset();
 }
 
-void CachedBuffer::reset() {
+void CachedBuffer::deactivateContext() {
     if (memDc_ && t_activeDc == memDc_) {
-        t_activeDc = nullptr;
-        t_activeGraphics = nullptr;
-        t_activeAlphaAware = false;
+        if (savedPrevActive_) {
+            t_activeDc = prevActiveDc_;
+            t_activeGraphics = static_cast<Gdiplus::Graphics*>(prevActiveGraphics_);
+            t_activeAlphaAware = prevActiveAlphaAware_;
+            t_activeBuffer = prevActiveBuffer_;
+            savedPrevActive_ = false;
+            prevActiveDc_ = nullptr;
+            prevActiveGraphics_ = nullptr;
+            prevActiveAlphaAware_ = false;
+            prevActiveBuffer_ = nullptr;
+        } else {
+            t_activeDc = nullptr;
+            t_activeGraphics = nullptr;
+            t_activeAlphaAware = false;
+            t_activeBuffer = nullptr;
+        }
     }
+    fastPixelDirect_ = false;
+}
+
+void CachedBuffer::reset() {
+    deactivateContext();
     if (gdipGraphics_) {
         delete static_cast<Gdiplus::Graphics*>(gdipGraphics_);
         gdipGraphics_ = nullptr;
@@ -508,6 +601,7 @@ void CachedBuffer::reset() {
     capW_ = 0;
     capH_ = 0;
     alphaAware_ = false;
+    activeDirtyRect_ = RECT{0, 0, 0, 0};
 }
 
 // 开始一帧离屏绘制：按 128px 步进按需扩容/缩容 DIB，并同步设置 GDI 与 GDI+ 的脏区裁剪
@@ -552,6 +646,13 @@ HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRe
     if (!memDc_) return targetDc;
     SelectClipRgn(memDc_, updateRgn);
     IntersectClipRect(memDc_, dirtyRect.left, dirtyRect.top, dirtyRect.right, dirtyRect.bottom);
+    activeDirtyRect_ = RECT{
+        std::clamp(static_cast<int>(dirtyRect.left), 0, capW_),
+        std::clamp(static_cast<int>(dirtyRect.top), 0, capH_),
+        std::clamp(static_cast<int>(dirtyRect.right), 0, capW_),
+        std::clamp(static_cast<int>(dirtyRect.bottom), 0, capH_)
+    };
+    fastPixelDirect_ = (bits_ != nullptr && updateRgn == nullptr);
     if (auto* grp = static_cast<Gdiplus::Graphics*>(gdipGraphics_)) {
         const Gdiplus::Rect dirtyGdip(dirtyRect.left, dirtyRect.top,
             std::max(0, static_cast<int>(dirtyRect.right - dirtyRect.left)),
@@ -564,9 +665,17 @@ HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRe
             grp->ResetClip();
             grp->SetClip(dirtyGdip);
         }
+        if (t_activeBuffer != this) {
+            prevActiveDc_ = t_activeDc;
+            prevActiveGraphics_ = t_activeGraphics;
+            prevActiveAlphaAware_ = t_activeAlphaAware;
+            prevActiveBuffer_ = t_activeBuffer;
+            savedPrevActive_ = true;
+        }
         t_activeDc = memDc_;
         t_activeGraphics = grp;
         t_activeAlphaAware = alphaAware_;
+        t_activeBuffer = this;
     }
     return memDc_;
 }
@@ -574,11 +683,27 @@ HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRe
 void CachedBuffer::excludeRect(const RECT& r) {
     if (!memDc_) return;
     if (r.right > r.left && r.bottom > r.top) {
+        fastPixelDirect_ = false;
         ExcludeClipRect(memDc_, r.left, r.top, r.right, r.bottom);
         if (auto* grp = static_cast<Gdiplus::Graphics*>(gdipGraphics_)) {
             grp->SetClip(Gdiplus::Rect(r.left, r.top, r.right - r.left, r.bottom - r.top),
                 Gdiplus::CombineModeExclude);
         }
+    }
+}
+
+void CachedBuffer::clearTransparentFast(const RECT& r) {
+    if (!bits_ || capW_ <= 0 || capH_ <= 0) return;
+    const int x0 = std::max(static_cast<int>(activeDirtyRect_.left), std::clamp(static_cast<int>(r.left), 0, capW_));
+    const int y0 = std::max(static_cast<int>(activeDirtyRect_.top), std::clamp(static_cast<int>(r.top), 0, capH_));
+    const int x1 = std::min(static_cast<int>(activeDirtyRect_.right), std::clamp(static_cast<int>(r.right), 0, capW_));
+    const int y1 = std::min(static_cast<int>(activeDirtyRect_.bottom), std::clamp(static_cast<int>(r.bottom), 0, capH_));
+    if (x1 <= x0 || y1 <= y0) return;
+    GdiFlush();
+    auto* pixels = static_cast<uint32_t*>(bits_);
+    const size_t rowBytes = static_cast<size_t>(x1 - x0) * sizeof(uint32_t);
+    for (int y = y0; y < y1; ++y) {
+        std::memset(pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_) + x0, 0, rowBytes);
     }
 }
 
@@ -592,26 +717,33 @@ void CachedBuffer::makeRectOpaque(const RECT& r) {
     if (x1 <= x0 || y1 <= y0) return;
     GdiFlush();
     auto* pixels = static_cast<uint32_t*>(bits_);
+#if MOYING_HAS_SSE2
+    const __m128i alphaOr = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+#endif
     for (int y = y0; y < y1; ++y) {
         uint32_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
-        for (int x = x0; x < x1; ++x) {
+        int x = x0;
+#if MOYING_HAS_SSE2
+        for (; x + 4 <= x1; x += 4) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x), _mm_or_si128(v, alphaOr));
+        }
+#endif
+        for (; x < x1; ++x) {
             row[x] |= 0xFF000000u;
         }
     }
 }
 
 void CachedBuffer::finish() {
-    if (memDc_ && t_activeDc == memDc_) {
-        t_activeDc = nullptr;
-        t_activeGraphics = nullptr;
-        t_activeAlphaAware = false;
-    }
+    deactivateContext();
     if (memDc_ && bitmap_) {
         GdiFlush();
     }
 }
 
-// 将离屏缓冲的指定子矩形按整体不透明度（及可选每像素预乘 Alpha）合成到目标 DC
+// 将离屏缓冲的指定子矩形按整体不透明度（及可选每像素预乘 Alpha）合成到目标 DC；
+// 当目标为活跃 CachedBuffer 且无复杂裁剪时走纯用户态 SWAR 合成，避免每帧多次 GdiFlush 与内核态 GdiAlphaBlend 阻塞。
 void CachedBuffer::compositeSubRectOnto(HDC destDc, const RECT& clipDest, int destX, int destY,
     int srcX, int srcY, int srcW, int srcH, BYTE opacity) const {
     if (!memDc_ || !bitmap_ || !destDc || opacity == 0) return;
@@ -632,10 +764,183 @@ void CachedBuffer::compositeSubRectOnto(HDC destDc, const RECT& clipDest, int de
     if (srcY + srcH > capH_) srcH = capH_ - srcY;
     if (srcW <= 0 || srcH <= 0) return;
 
-    const int dstX0 = std::max(static_cast<int>(clipDest.left), destX);
-    const int dstY0 = std::max(static_cast<int>(clipDest.top), destY);
-    const int dstX1 = std::min(static_cast<int>(clipDest.right), destX + srcW);
-    const int dstY1 = std::min(static_cast<int>(clipDest.bottom), destY + srcH);
+    int dstX0 = std::max(static_cast<int>(clipDest.left), destX);
+    int dstY0 = std::max(static_cast<int>(clipDest.top), destY);
+    int dstX1 = std::min(static_cast<int>(clipDest.right), destX + srcW);
+    int dstY1 = std::min(static_cast<int>(clipDest.bottom), destY + srcH);
+    if (dstX1 <= dstX0 || dstY1 <= dstY0) return;
+
+    if (destDc == t_activeDc && t_activeBuffer && t_activeClipDepth == 0 &&
+        t_activeBuffer->canDirectPixelWrite() && bits_ && t_activeBuffer != this) {
+        dstX0 = std::max(dstX0, static_cast<int>(t_activeBuffer->activeDirtyRect_.left));
+        dstY0 = std::max(dstY0, static_cast<int>(t_activeBuffer->activeDirtyRect_.top));
+        dstX1 = std::min(dstX1, static_cast<int>(t_activeBuffer->activeDirtyRect_.right));
+        dstY1 = std::min(dstY1, static_cast<int>(t_activeBuffer->activeDirtyRect_.bottom));
+        const int copyW = dstX1 - dstX0;
+        const int copyH = dstY1 - dstY0;
+        if (copyW <= 0 || copyH <= 0) return;
+        const int adjSrcX = srcX + (dstX0 - destX);
+        const int adjSrcY = srcY + (dstY0 - destY);
+        if (adjSrcX < 0 || adjSrcY < 0 || adjSrcX + copyW > capW_ || adjSrcY + copyH > capH_) return;
+
+        // Flush any queued GDI draw calls (e.g. non-Acrylic fillSolid) before direct DIB writes;
+        // no-op in user-mode gdi32 when the GDI batch queue is empty.
+        GdiFlush();
+        const auto* srcPixels = static_cast<const uint32_t*>(bits_);
+        auto* dstPixels = static_cast<uint32_t*>(t_activeBuffer->bits_);
+        const int srcStride = capW_;
+        const int dstStride = t_activeBuffer->capW_;
+        const uint32_t a = opacity;
+
+        if (alphaAware_) {
+            if (a == 255u) {
+#if MOYING_HAS_SSE2
+                const __m128i zero = _mm_setzero_si128();
+                const __m128i alphaMask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+                const __m128i c255 = _mm_set1_epi16(255);
+#endif
+                for (int y = 0; y < copyH; ++y) {
+                    const uint32_t* sRow = srcPixels + static_cast<size_t>(adjSrcY + y) * static_cast<size_t>(srcStride) + adjSrcX;
+                    uint32_t* dRow = dstPixels + static_cast<size_t>(dstY0 + y) * static_cast<size_t>(dstStride) + dstX0;
+                    int x = 0;
+#if MOYING_HAS_SSE2
+                    for (; x + 4 <= copyW; x += 4) {
+                        const __m128i s4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sRow + x));
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(s4, zero)) == 0xFFFF) continue;
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(s4, alphaMask), alphaMask)) == 0xFFFF) {
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dRow + x), s4);
+                            continue;
+                        }
+                        const __m128i d4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dRow + x));
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(d4, zero)) == 0xFFFF) {
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dRow + x), s4);
+                            continue;
+                        }
+                        const __m128i sLo = _mm_unpacklo_epi8(s4, zero);
+                        const __m128i sHi = _mm_unpackhi_epi8(s4, zero);
+                        const __m128i saLo = _mm_shufflehi_epi16(_mm_shufflelo_epi16(sLo, _MM_SHUFFLE(3, 3, 3, 3)), _MM_SHUFFLE(3, 3, 3, 3));
+                        const __m128i saHi = _mm_shufflehi_epi16(_mm_shufflelo_epi16(sHi, _MM_SHUFFLE(3, 3, 3, 3)), _MM_SHUFFLE(3, 3, 3, 3));
+                        const __m128i dLo = sse2MulDiv255(_mm_unpacklo_epi8(d4, zero), _mm_sub_epi16(c255, saLo));
+                        const __m128i dHi = sse2MulDiv255(_mm_unpackhi_epi8(d4, zero), _mm_sub_epi16(c255, saHi));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dRow + x),
+                            _mm_packus_epi16(_mm_add_epi16(sLo, dLo), _mm_add_epi16(sHi, dHi)));
+                    }
+#endif
+                    for (; x < copyW; ++x) {
+                        const uint32_t s = sRow[x];
+                        if (s == 0u) continue;
+                        const uint32_t sa = s >> 24;
+                        if (sa == 255u) {
+                            dRow[x] = s;
+                        } else {
+                            const uint32_t d = dRow[x];
+                            dRow[x] = (d == 0u) ? s : blendPremulOverPixel(s, d, 255u - sa);
+                        }
+                    }
+                }
+            } else {
+#if MOYING_HAS_SSE2
+                const __m128i zero = _mm_setzero_si128();
+                const __m128i a16 = _mm_set1_epi16(static_cast<short>(a));
+                const __m128i c255 = _mm_set1_epi16(255);
+#endif
+                for (int y = 0; y < copyH; ++y) {
+                    const uint32_t* sRow = srcPixels + static_cast<size_t>(adjSrcY + y) * static_cast<size_t>(srcStride) + adjSrcX;
+                    uint32_t* dRow = dstPixels + static_cast<size_t>(dstY0 + y) * static_cast<size_t>(dstStride) + dstX0;
+                    int x = 0;
+#if MOYING_HAS_SSE2
+                    for (; x + 4 <= copyW; x += 4) {
+                        const __m128i s4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sRow + x));
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(s4, zero)) == 0xFFFF) continue;
+                        const __m128i sLo = sse2MulDiv255(_mm_unpacklo_epi8(s4, zero), a16);
+                        const __m128i sHi = sse2MulDiv255(_mm_unpackhi_epi8(s4, zero), a16);
+                        const __m128i d4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dRow + x));
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(d4, zero)) == 0xFFFF) {
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dRow + x), _mm_packus_epi16(sLo, sHi));
+                            continue;
+                        }
+                        const __m128i saLo = _mm_shufflehi_epi16(_mm_shufflelo_epi16(sLo, _MM_SHUFFLE(3, 3, 3, 3)), _MM_SHUFFLE(3, 3, 3, 3));
+                        const __m128i saHi = _mm_shufflehi_epi16(_mm_shufflelo_epi16(sHi, _MM_SHUFFLE(3, 3, 3, 3)), _MM_SHUFFLE(3, 3, 3, 3));
+                        const __m128i dLo = sse2MulDiv255(_mm_unpacklo_epi8(d4, zero), _mm_sub_epi16(c255, saLo));
+                        const __m128i dHi = sse2MulDiv255(_mm_unpackhi_epi8(d4, zero), _mm_sub_epi16(c255, saHi));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dRow + x),
+                            _mm_packus_epi16(_mm_add_epi16(sLo, dLo), _mm_add_epi16(sHi, dHi)));
+                    }
+#endif
+                    for (; x < copyW; ++x) {
+                        const uint32_t raw = sRow[x];
+                        if (raw == 0u) continue;
+                        const uint32_t s = scalePremulPixel(raw, a);
+                        const uint32_t sa = s >> 24;
+                        if (sa == 0u) continue;
+                        const uint32_t d = dRow[x];
+                        dRow[x] = (d == 0u) ? s : blendPremulOverPixel(s, d, 255u - sa);
+                    }
+                }
+            }
+        } else {
+            if (a == 255u) {
+                const bool dstAlpha = t_activeBuffer->alphaAware_;
+#if MOYING_HAS_SSE2
+                const __m128i alphaOr = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+#endif
+                for (int y = 0; y < copyH; ++y) {
+                    const uint32_t* sRow = srcPixels + static_cast<size_t>(adjSrcY + y) * static_cast<size_t>(srcStride) + adjSrcX;
+                    uint32_t* dRow = dstPixels + static_cast<size_t>(dstY0 + y) * static_cast<size_t>(dstStride) + dstX0;
+                    if (!dstAlpha) {
+                        std::memcpy(dRow, sRow, static_cast<size_t>(copyW) * sizeof(uint32_t));
+                    } else {
+                        int x = 0;
+#if MOYING_HAS_SSE2
+                        for (; x + 4 <= copyW; x += 4) {
+                            const __m128i s4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sRow + x));
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dRow + x), _mm_or_si128(s4, alphaOr));
+                        }
+#endif
+                        for (; x < copyW; ++x) {
+                            dRow[x] = sRow[x] | 0xFF000000u;
+                        }
+                    }
+                }
+            } else {
+                const uint32_t invA = 255u - a;
+#if MOYING_HAS_SSE2
+                const __m128i zero = _mm_setzero_si128();
+                const __m128i a16 = _mm_set1_epi16(static_cast<short>(a));
+                const __m128i invA16 = _mm_set1_epi16(static_cast<short>(invA));
+                const __m128i alphaOr = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+#endif
+                for (int y = 0; y < copyH; ++y) {
+                    const uint32_t* sRow = srcPixels + static_cast<size_t>(adjSrcY + y) * static_cast<size_t>(srcStride) + adjSrcX;
+                    uint32_t* dRow = dstPixels + static_cast<size_t>(dstY0 + y) * static_cast<size_t>(dstStride) + dstX0;
+                    int x = 0;
+#if MOYING_HAS_SSE2
+                    for (; x + 4 <= copyW; x += 4) {
+                        const __m128i s4 = _mm_or_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sRow + x)), alphaOr);
+                        const __m128i sLo = sse2MulDiv255(_mm_unpacklo_epi8(s4, zero), a16);
+                        const __m128i sHi = sse2MulDiv255(_mm_unpackhi_epi8(s4, zero), a16);
+                        const __m128i d4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dRow + x));
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(d4, zero)) == 0xFFFF) {
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dRow + x), _mm_packus_epi16(sLo, sHi));
+                            continue;
+                        }
+                        const __m128i dLo = sse2MulDiv255(_mm_unpacklo_epi8(d4, zero), invA16);
+                        const __m128i dHi = sse2MulDiv255(_mm_unpackhi_epi8(d4, zero), invA16);
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dRow + x),
+                            _mm_packus_epi16(_mm_add_epi16(sLo, dLo), _mm_add_epi16(sHi, dHi)));
+                    }
+#endif
+                    for (; x < copyW; ++x) {
+                        const uint32_t s = scaleOpaqueToPremulPixel(sRow[x], a);
+                        const uint32_t d = dRow[x];
+                        dRow[x] = (d == 0u) ? s : blendPremulOverPixel(s, d, invA);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     const int copyW = dstX1 - dstX0;
     const int copyH = dstY1 - dstY0;
     if (copyW <= 0 || copyH <= 0) return;
@@ -661,13 +966,187 @@ void CachedBuffer::compositeOnto(HDC destDc, int destW, int destH, int offsetX, 
     compositeSubRectOnto(destDc, RECT{0, 0, destW, destH}, offsetX, offsetY, 0, 0, srcW, srcH, opacity);
 }
 
+void CachedBuffer::drawScaledFrom(const CachedBuffer& src, int srcW, int srcH,
+    float dstX, float dstY, float dstW, float dstH) {
+    if (!gdipGraphics_ || !src.gdipBitmap_ || srcW <= 0 || srcH <= 0 || dstW <= 0.5f || dstH <= 0.5f) return;
+    auto* g = static_cast<Gdiplus::Graphics*>(gdipGraphics_);
+    auto* bmp = static_cast<Gdiplus::Bitmap*>(src.gdipBitmap_);
+    const auto oldInterp = g->GetInterpolationMode();
+    const auto oldOffset = g->GetPixelOffsetMode();
+    g->SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+    g->SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    g->DrawImage(bmp, Gdiplus::RectF(dstX, dstY, dstW, dstH),
+        0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(srcH), Gdiplus::UnitPixel);
+    g->SetPixelOffsetMode(oldOffset);
+    g->SetInterpolationMode(oldInterp);
+}
+
+bool CachedBuffer::blitSubRectTo(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const {
+    if (!memDc_ || !bitmap_ || !destDc || w <= 0 || h <= 0) return false;
+    if (srcX < 0) {
+        destX -= srcX;
+        w += srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        destY -= srcY;
+        h += srcY;
+        srcY = 0;
+    }
+    if (srcX >= capW_ || srcY >= capH_) return false;
+    w = std::min(w, capW_ - srcX);
+    h = std::min(h, capH_ - srcY);
+    if (w <= 0 || h <= 0) return false;
+    SelectClipRgn(memDc_, nullptr);
+    GdiFlush();
+    return BitBlt(destDc, destX, destY, w, h, memDc_, srcX, srcY, SRCCOPY) != FALSE;
+}
+
+// 3-pass 分离滑动窗口均值滤波逼近精确二维高斯模糊（O(W*H) 与半径无关，边缘钳位无黑边），
+// 可选叠加轻度毛玻璃饱和度提亮（vibrancy > 1）以还原 Apple 风格通透毛玻璃质感。
+void CachedBuffer::applyGaussianBlur(int w, int h, float sigma, float vibrancy) {
+    if (!bits_ || capW_ <= 0 || capH_ <= 0) return;
+    const int bw = std::min(w, capW_);
+    const int bh = std::min(h, capH_);
+    if (bw <= 0 || bh <= 0) return;
+    GdiFlush();
+
+    auto* pixels = static_cast<uint32_t*>(bits_);
+    if (bw <= 1 || bh <= 1 || sigma < 0.3f) {
+        for (int y = 0; y < bh; ++y) {
+            uint32_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
+            for (int x = 0; x < bw; ++x) row[x] |= 0xFF000000u;
+        }
+        return;
+    }
+
+    const double s2 = static_cast<double>(sigma) * static_cast<double>(sigma);
+    const double wIdeal = std::sqrt((12.0 * s2 / 3.0) + 1.0);
+    int wl = static_cast<int>(std::floor(wIdeal));
+    if ((wl & 1) == 0) --wl;
+    if (wl < 1) wl = 1;
+    const int wu = wl + 2;
+    const double mIdeal = (12.0 * s2 - 3.0 * wl * wl - 12.0 * wl - 9.0) / (-4.0 * wl - 4.0);
+    const int m = std::clamp(static_cast<int>(std::lround(mIdeal)), 0, 3);
+    const int radii[3] = {
+        (m >= 1 ? wl : wu) / 2,
+        (m >= 2 ? wl : wu) / 2,
+        (m >= 3 ? wl : wu) / 2,
+    };
+
+    const size_t total = static_cast<size_t>(bw) * static_cast<size_t>(bh);
+    if (blurScratchA_.size() < total) blurScratchA_.resize(total);
+    if (blurScratchB_.size() < total) blurScratchB_.resize(total);
+    std::vector<uint32_t>& bufA = blurScratchA_;
+    std::vector<uint32_t>& bufB = blurScratchB_;
+    for (int y = 0; y < bh; ++y) {
+        const uint32_t* srcRow = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
+        uint32_t* dstRow = bufA.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
+        for (int x = 0; x < bw; ++x) {
+            dstRow[x] = srcRow[x] | 0xFF000000u;
+        }
+    }
+
+    for (int pass = 0; pass < 3; ++pass) {
+        const int r = radii[pass];
+        if (r <= 0) continue;
+        const int diam = r * 2 + 1;
+        const int half = diam / 2;
+
+        // Horizontal pass: bufA -> bufB
+        for (int y = 0; y < bh; ++y) {
+            const uint32_t* srcRow = bufA.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
+            uint32_t* dstRow = bufB.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
+            const uint32_t first = srcRow[0];
+            int sumB = static_cast<int>(first & 0xFFu) * (r + 1);
+            int sumG = static_cast<int>((first >> 8) & 0xFFu) * (r + 1);
+            int sumR = static_cast<int>((first >> 16) & 0xFFu) * (r + 1);
+            for (int i = 1; i <= r; ++i) {
+                const uint32_t px = srcRow[std::min(i, bw - 1)];
+                sumB += static_cast<int>(px & 0xFFu);
+                sumG += static_cast<int>((px >> 8) & 0xFFu);
+                sumR += static_cast<int>((px >> 16) & 0xFFu);
+            }
+            for (int x = 0; x < bw; ++x) {
+                const uint32_t b = static_cast<uint32_t>((sumB + half) / diam);
+                const uint32_t g = static_cast<uint32_t>((sumG + half) / diam);
+                const uint32_t rv = static_cast<uint32_t>((sumR + half) / diam);
+                dstRow[x] = 0xFF000000u | (rv << 16) | (g << 8) | b;
+
+                const uint32_t outPx = srcRow[std::clamp(x - r, 0, bw - 1)];
+                const uint32_t inPx = srcRow[std::clamp(x + 1 + r, 0, bw - 1)];
+                sumB += static_cast<int>(inPx & 0xFFu) - static_cast<int>(outPx & 0xFFu);
+                sumG += static_cast<int>((inPx >> 8) & 0xFFu) - static_cast<int>((outPx >> 8) & 0xFFu);
+                sumR += static_cast<int>((inPx >> 16) & 0xFFu) - static_cast<int>((outPx >> 16) & 0xFFu);
+            }
+        }
+
+        // Vertical pass: bufB -> bufA
+        for (int x = 0; x < bw; ++x) {
+            const uint32_t first = bufB[static_cast<size_t>(x)];
+            int sumB = static_cast<int>(first & 0xFFu) * (r + 1);
+            int sumG = static_cast<int>((first >> 8) & 0xFFu) * (r + 1);
+            int sumR = static_cast<int>((first >> 16) & 0xFFu) * (r + 1);
+            for (int i = 1; i <= r; ++i) {
+                const uint32_t px = bufB[static_cast<size_t>(std::min(i, bh - 1)) * static_cast<size_t>(bw) + static_cast<size_t>(x)];
+                sumB += static_cast<int>(px & 0xFFu);
+                sumG += static_cast<int>((px >> 8) & 0xFFu);
+                sumR += static_cast<int>((px >> 16) & 0xFFu);
+            }
+            for (int y = 0; y < bh; ++y) {
+                const uint32_t b = static_cast<uint32_t>((sumB + half) / diam);
+                const uint32_t g = static_cast<uint32_t>((sumG + half) / diam);
+                const uint32_t rv = static_cast<uint32_t>((sumR + half) / diam);
+                bufA[static_cast<size_t>(y) * static_cast<size_t>(bw) + static_cast<size_t>(x)] =
+                    0xFF000000u | (rv << 16) | (g << 8) | b;
+
+                const uint32_t outPx = bufB[static_cast<size_t>(std::clamp(y - r, 0, bh - 1)) * static_cast<size_t>(bw) + static_cast<size_t>(x)];
+                const uint32_t inPx = bufB[static_cast<size_t>(std::clamp(y + 1 + r, 0, bh - 1)) * static_cast<size_t>(bw) + static_cast<size_t>(x)];
+                sumB += static_cast<int>(inPx & 0xFFu) - static_cast<int>(outPx & 0xFFu);
+                sumG += static_cast<int>((inPx >> 8) & 0xFFu) - static_cast<int>((outPx >> 8) & 0xFFu);
+                sumR += static_cast<int>((inPx >> 16) & 0xFFu) - static_cast<int>((outPx >> 16) & 0xFFu);
+            }
+        }
+    }
+
+    const bool boostSat = std::abs(vibrancy - 1.0f) > 0.01f;
+    for (int y = 0; y < bh; ++y) {
+        const uint32_t* srcRow = bufA.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
+        uint32_t* dstRow = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
+        if (!boostSat) {
+            for (int x = 0; x < bw; ++x) dstRow[x] = srcRow[x];
+        } else {
+            for (int x = 0; x < bw; ++x) {
+                const uint32_t px = srcRow[x];
+                const float b = static_cast<float>(px & 0xFFu);
+                const float g = static_cast<float>((px >> 8) & 0xFFu);
+                const float r = static_cast<float>((px >> 16) & 0xFFu);
+                const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+                const uint32_t nr = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(luma + (r - luma) * vibrancy)), 0, 255));
+                const uint32_t ng = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(luma + (g - luma) * vibrancy)), 0, 255));
+                const uint32_t nb = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(luma + (b - luma) * vibrancy)), 0, 255));
+                dstRow[x] = 0xFF000000u | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+}
+
+bool CachedBuffer::presentLayered(HWND hwnd, POINT screenPos, SIZE size, BYTE opacity) {
+    finish();
+    if (!hwnd || !memDc_ || !bitmap_ || size.cx <= 0 || size.cy <= 0) return false;
+    SelectClipRgn(memDc_, nullptr);
+    POINT srcPt{0, 0};
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = opacity;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    return UpdateLayeredWindow(hwnd, nullptr, &screenPos, &size, memDc_, &srcPt, 0, &bf, ULW_ALPHA) != FALSE;
+}
+
 // 结束离屏绘制并将脏矩形 BitBlt 上屏；forceOpaqueTopRow 用于修复 DWM 顶部 1px 透明边缘
 void CachedBuffer::present(HDC targetDc, const RECT& dirtyRect, bool forceOpaqueTopRow) {
-    if (memDc_ && t_activeDc == memDc_) {
-        t_activeDc = nullptr;
-        t_activeGraphics = nullptr;
-        t_activeAlphaAware = false;
-    }
+    deactivateContext();
     if (!memDc_ || !bitmap_) return;
     const int x = std::max(0, static_cast<int>(dirtyRect.left));
     const int y = std::max(0, static_cast<int>(dirtyRect.top));
@@ -695,6 +1174,7 @@ ScopedClip::ScopedClip(HDC dc, const RECT& rect) : dc_(dc) {
         savedDc_ = SaveDC(dc_);
         IntersectClipRect(dc_, rect.left, rect.top, rect.right, rect.bottom);
         if (dc_ == t_activeDc && t_activeGraphics) {
+            ++t_activeClipDepth;
             gdipGraphics_ = t_activeGraphics;
             gdipState_ = static_cast<unsigned int>(t_activeGraphics->Save());
             t_activeGraphics->SetClip(
@@ -709,6 +1189,7 @@ ScopedClip::ScopedClip(HDC dc, const RECT& rect) : dc_(dc) {
 ScopedClip::~ScopedClip() {
     if (gdipGraphics_) {
         static_cast<Gdiplus::Graphics*>(gdipGraphics_)->Restore(static_cast<Gdiplus::GraphicsState>(gdipState_));
+        if (t_activeClipDepth > 0) --t_activeClipDepth;
     }
     if (dc_ && savedDc_ != 0) {
         RestoreDC(dc_, savedDc_);
@@ -793,24 +1274,30 @@ int scaleFor(HWND hwnd, int value) {
 // 基础几何填充/描边与卡片/浮层表面绘制
 // ----------------------------------------------------------------------------
 
-// 在 Alpha 感知表面上使用 SourceCopy 模式将区域清零为全透明 (0,0,0,0)
+// 在 Alpha 感知表面上将区域清零为全透明 (0,0,0,0)；无复杂裁剪时走直接内存清零快路径
 void clearTransparent(HDC dc, const RECT& r) {
     const int w = static_cast<int>(r.right - r.left);
     const int h = static_cast<int>(r.bottom - r.top);
     if (w <= 0 || h <= 0) return;
-    if (dc && dc == t_activeDc && t_activeGraphics && t_activeAlphaAware) {
-        Gdiplus::Graphics& g = *t_activeGraphics;
-        const auto oldSmooth = g.GetSmoothingMode();
-        const auto oldOffset = g.GetPixelOffsetMode();
-        const auto oldComp = g.GetCompositingMode();
-        g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeNone);
-        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-        Gdiplus::SolidBrush zeroBrush(Gdiplus::Color(0, 0, 0, 0));
-        g.FillRectangle(&zeroBrush, static_cast<int>(r.left), static_cast<int>(r.top), w, h);
-        g.SetCompositingMode(oldComp);
-        g.SetPixelOffsetMode(oldOffset);
-        g.SetSmoothingMode(oldSmooth);
+    if (dc && dc == t_activeDc && t_activeAlphaAware) {
+        if (t_activeBuffer && t_activeClipDepth == 0 && t_activeBuffer->canDirectPixelWrite()) {
+            t_activeBuffer->clearTransparentFast(r);
+            return;
+        }
+        if (t_activeGraphics) {
+            Gdiplus::Graphics& g = *t_activeGraphics;
+            const auto oldSmooth = g.GetSmoothingMode();
+            const auto oldOffset = g.GetPixelOffsetMode();
+            const auto oldComp = g.GetCompositingMode();
+            g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeNone);
+            g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+            Gdiplus::SolidBrush zeroBrush(Gdiplus::Color(0, 0, 0, 0));
+            g.FillRectangle(&zeroBrush, static_cast<int>(r.left), static_cast<int>(r.top), w, h);
+            g.SetCompositingMode(oldComp);
+            g.SetPixelOffsetMode(oldOffset);
+            g.SetSmoothingMode(oldSmooth);
+        }
     }
 }
 
@@ -870,6 +1357,24 @@ void fillRoundRectAlpha(HDC dc, const RECT& r, float radius, COLORREF fill, BYTE
     g.FillPath(&brush, &path);
 }
 
+void fillRoundRectRadiiF(HDC dc, float x, float y, float w, float h,
+    float rTL, float rTR, float rBR, float rBL, COLORREF fill, BYTE fillAlpha) {
+    if (fillAlpha == 0 || w <= 0.0f || h <= 0.0f) return;
+    ScopedGraphics sg(dc);
+    Gdiplus::Graphics& g = sg.get();
+    Gdiplus::GraphicsPath path;
+    buildRoundRectRadiiPath(path, x, y, w, h, rTL, rTR, rBR, rBL);
+    Gdiplus::SolidBrush brush(toGdip(fill, fillAlpha));
+    g.FillPath(&brush, &path);
+}
+
+void fillRoundRectRadii(HDC dc, const RECT& r, float rTL, float rTR, float rBR, float rBL,
+    COLORREF fill, BYTE fillAlpha) {
+    fillRoundRectRadiiF(dc, static_cast<float>(r.left), static_cast<float>(r.top),
+        static_cast<float>(r.right - r.left), static_cast<float>(r.bottom - r.top),
+        rTL, rTR, rBR, rBL, fill, fillAlpha);
+}
+
 void strokeRoundRect(HDC dc, const RECT& r, float radius, COLORREF stroke, float strokeWidth) {
     const float w = static_cast<float>(r.right - r.left);
     const float h = static_cast<float>(r.bottom - r.top);
@@ -910,10 +1415,14 @@ void fillStrokeRoundRectAlpha(HDC dc, const RECT& r, float radius, COLORREF fill
 }
 
 void fillCircle(HDC dc, float cx, float cy, float radius, COLORREF fill) {
-    if (radius <= 0.0f) return;
+    fillCircleAlpha(dc, cx, cy, radius, fill, 255);
+}
+
+void fillCircleAlpha(HDC dc, float cx, float cy, float radius, COLORREF fill, BYTE fillAlpha) {
+    if (radius <= 0.0f || fillAlpha == 0) return;
     ScopedGraphics sg(dc);
     Gdiplus::Graphics& g = sg.get();
-    Gdiplus::SolidBrush brush(toGdip(fill));
+    Gdiplus::SolidBrush brush(toGdip(fill, fillAlpha));
     g.FillEllipse(&brush, cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
 }
 
@@ -923,6 +1432,115 @@ void strokeCircle(HDC dc, float cx, float cy, float radius, COLORREF stroke, flo
     Gdiplus::Graphics& g = sg.get();
     Gdiplus::Pen pen(toGdip(stroke), strokeWidth);
     g.DrawEllipse(&pen, cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
+}
+
+// 绘制现代浏览器贴底标签页（Apple 连续曲率顶部凸圆角 + 底部左右外扩连续曲率凹弧角，
+// 可选向下延伸以无缝衔接工作区顶边，支持透明度淡入淡出）
+void drawBrowserTab(HDC dc, const RECT& r, float topRadius, float footRadius,
+    COLORREF fill, COLORREF stroke, BYTE strokeAlpha, float strokeWidth,
+    float bottomOverlapPx, BYTE fillAlpha) {
+    if (fillAlpha == 0) return;
+    const float w = static_cast<float>(r.right - r.left);
+    const float h = static_cast<float>(r.bottom - r.top);
+    if (w <= 4.0f || h <= 4.0f) return;
+
+    const float x0 = static_cast<float>(r.left) + 0.5f;
+    const float x1 = static_cast<float>(r.right) - 0.5f;
+    const float y0 = static_cast<float>(r.top) + 0.5f;
+    // When bridging into a workspace card whose top rim sits at r.bottom + 0.5f,
+    // align the concave foot baseline to that exact Y so the card rim flows seamlessly up the tab.
+    const float y1 = static_cast<float>(r.bottom) + (bottomOverlapPx > 0.0f ? 0.5f : -0.5f);
+    const float spanX = x1 - x0;
+    const float spanY = y1 - y0;
+    if (spanX <= 2.0f || spanY <= 2.0f) return;
+
+    const apple::CornerSpec topCs = apple::computeCornerSpec(
+        topRadius, spanX * 0.5f, spanY * 0.56f, apple::kCornerSmoothing);
+    const float topReach = topCs.active ? topCs.reach : 0.0f;
+    const float remY = std::max(0.0f, spanY - topReach);
+    const float footMaxReach = std::min(remY, footRadius * (1.0f + apple::kCornerSmoothing));
+    const apple::CornerSpec footCs = (footRadius > 0.5f && footMaxReach > 0.5f)
+        ? apple::computeCornerSpec(footRadius, footMaxReach, remY, apple::kCornerSmoothing)
+        : apple::CornerSpec{};
+    const float footReach = footCs.active ? footCs.reach : 0.0f;
+
+    auto appendTabSilhouette = [&](Gdiplus::GraphicsPath& path) {
+        path.StartFigure();
+        Gdiplus::PointF cur(x0 - footReach, y1);
+
+        auto emitLine = [&](Gdiplus::PointF target) {
+            if (std::abs(target.X - cur.X) > 1e-4f || std::abs(target.Y - cur.Y) > 1e-4f) {
+                path.AddLine(cur, target);
+                cur = target;
+            }
+        };
+        auto emitCorner = [&](const apple::CornerSpec& cs, auto&& mapFn) {
+            if (!cs.active) return;
+            auto toPt = [&](apple::Point2F p) {
+                const apple::Point2F m = mapFn(p);
+                return Gdiplus::PointF(m.x, m.y);
+            };
+            if (cs.hasTransition) {
+                const auto& s0 = cs.segs[0];
+                const Gdiplus::PointF e0 = toPt(s0.end);
+                path.AddBezier(cur, toPt(s0.c1), toPt(s0.c2), e0);
+                cur = e0;
+            }
+            {
+                const auto& s1 = cs.segs[1];
+                const Gdiplus::PointF e1 = toPt(s1.end);
+                path.AddBezier(cur, toPt(s1.c1), toPt(s1.c2), e1);
+                cur = e1;
+            }
+            if (cs.hasTransition) {
+                const auto& s2 = cs.segs[2];
+                const Gdiplus::PointF e2 = toPt(s2.end);
+                path.AddBezier(cur, toPt(s2.c1), toPt(s2.c2), e2);
+                cur = e2;
+            }
+        };
+
+        // Left bottom concave Apple continuous curve: (x0 - footReach, y1) -> (x0, y1 - footReach)
+        emitCorner(footCs, [x0, y1](apple::Point2F pt) { return apple::Point2F{x0 - pt.x, y1 - pt.y}; });
+
+        // Left vertical edge -> top-left convex Apple continuous corner
+        emitLine(Gdiplus::PointF(x0, y0 + topReach));
+        emitCorner(topCs, [x0, y0](apple::Point2F pt) { return apple::Point2F{x0 + pt.y, y0 + pt.x}; });
+
+        // Top edge -> top-right convex Apple continuous corner
+        emitLine(Gdiplus::PointF(x1 - topReach, y0));
+        emitCorner(topCs, [x1, y0](apple::Point2F pt) { return apple::Point2F{x1 - pt.x, y0 + pt.y}; });
+
+        // Right vertical edge -> right bottom concave Apple continuous curve
+        emitLine(Gdiplus::PointF(x1, y1 - footReach));
+        emitCorner(footCs, [x1, y1](apple::Point2F pt) { return apple::Point2F{x1 + pt.y, y1 - pt.x}; });
+    };
+
+    ScopedGraphics sg(dc);
+    Gdiplus::Graphics& g = sg.get();
+
+    Gdiplus::GraphicsPath fillPath;
+    appendTabSilhouette(fillPath);
+    if (bottomOverlapPx > 0.0f) {
+        const float bridgeY = y1 + bottomOverlapPx;
+        fillPath.AddLine(Gdiplus::PointF(x1 + footReach, y1), Gdiplus::PointF(x1 + footReach, bridgeY));
+        fillPath.AddLine(Gdiplus::PointF(x1 + footReach, bridgeY), Gdiplus::PointF(x0 - footReach, bridgeY));
+    }
+    fillPath.CloseFigure();
+
+    Gdiplus::SolidBrush fillBrush(toGdip(fill, fillAlpha));
+    g.FillPath(&fillBrush, &fillPath);
+
+    const BYTE effStrokeAlpha = static_cast<BYTE>((static_cast<int>(strokeAlpha) * static_cast<int>(fillAlpha) + 127) / 255);
+    if (strokeWidth > 0.0f && effStrokeAlpha > 0) {
+        Gdiplus::GraphicsPath outlinePath;
+        appendTabSilhouette(outlinePath);
+        Gdiplus::Pen rimPen(toGdip(stroke, effStrokeAlpha), strokeWidth);
+        rimPen.SetStartCap(Gdiplus::LineCapFlat);
+        rimPen.SetEndCap(Gdiplus::LineCapFlat);
+        rimPen.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPath(&rimPen, &outlinePath);
+    }
 }
 
 // 绘制主界面连续曲率圆角卡片：内部十字区使用高速 GDI 填充，仅四个圆角楔形走 GDI+ 抗锯齿，
@@ -1082,6 +1700,101 @@ void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COL
     g.DrawPath(&rimPen, &cardPath);
 }
 
+// 绘制应用内实时高斯模糊毛玻璃浮层：先绘多层柔和环境投影，再以 TextureBrush 按连续曲率圆角抗锯齿裁切模糊背板，
+// 叠加半透明毛玻璃色调、顶部镜面高光渐变、内圈亮边与外圈细描边；
+// glassMix 在收起态主色竖线（0）与展开态通透毛玻璃（1）之间平滑插值阴影、高光与内描边。
+void drawFrostedGlassSurface(HDC dc, const RECT& r, float radius,
+    const CachedBuffer& blurredBackdrop, float backdropOriginX, float backdropOriginY,
+    COLORREF tintColor, BYTE tintAlpha, COLORREF outline, bool dark, int dpi,
+    float glassMix, COLORREF shadowTint) {
+    const float w = static_cast<float>(r.right - r.left);
+    const float h = static_cast<float>(r.bottom - r.top);
+    if (w <= 2.0f || h <= 2.0f) return;
+
+    const float gMix = std::clamp(glassMix, 0.0f, 1.0f);
+    const float rad = std::min(radius, std::min(w, h) * 0.5f);
+    const float x = static_cast<float>(r.left);
+    const float y = static_cast<float>(r.top);
+    const float s = static_cast<float>(std::max(96, dpi)) / 96.0f;
+
+    ScopedGraphics sg(dc);
+    Gdiplus::Graphics& g = sg.get();
+
+    // Multi-layered soft floating drop shadow (blends from primary-tinted pill shadow to neutral glass ambient shadow)
+    const COLORREF baseShadow = dark ? RGB(0, 0, 0) : RGB(15, 23, 42);
+    const COLORREF effShadow = blendColor(shadowTint, baseShadow, gMix);
+    const float spreadScale = 0.55f + 0.45f * gMix;
+    const float offsetScale = 0.60f + 0.40f * gMix;
+    const struct ShadowLayer {
+        float offsetY;
+        float spread;
+        BYTE alpha;
+    } layers[] = {
+        {3.5f * s * offsetScale, 3.0f * s * spreadScale, static_cast<BYTE>(dark ? 26 : 12)},
+        {1.8f * s * offsetScale, 1.2f * s * spreadScale, static_cast<BYTE>(dark ? 36 : 18)},
+        {0.6f * s * offsetScale, 0.0f,                   static_cast<BYTE>(dark ? 44 : 22)},
+    };
+    for (const auto& ly : layers) {
+        Gdiplus::GraphicsPath sp;
+        buildRoundRectPath(sp, x - ly.spread, y + ly.offsetY - ly.spread * 0.4f,
+            w + ly.spread * 2.0f, h + ly.spread * 1.4f, rad + ly.spread);
+        Gdiplus::SolidBrush sb(toGdip(effShadow, ly.alpha));
+        g.FillPath(&sb, &sp);
+    }
+
+    const float cr = std::max(0.5f, rad - 0.5f);
+    Gdiplus::GraphicsPath cardPath;
+    buildRoundRectPath(cardPath, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, cr);
+
+    // 1. Clipped Gaussian-blurred underlying app content via anti-aliased TextureBrush
+    if (tintAlpha < 255) {
+        if (auto* bmp = static_cast<Gdiplus::Bitmap*>(blurredBackdrop.gdipBitmap())) {
+            Gdiplus::TextureBrush texBrush(bmp, Gdiplus::WrapModeClamp);
+            texBrush.TranslateTransform(backdropOriginX, backdropOriginY);
+            g.FillPath(&texBrush, &cardPath);
+        } else {
+            Gdiplus::SolidBrush fallbackBrush(toGdip(tintColor, 235));
+            g.FillPath(&fallbackBrush, &cardPath);
+        }
+    }
+
+    // 2. Translucent frosted glass tint (or rich solid primary fill when collapsed)
+    if (tintAlpha > 0) {
+        Gdiplus::SolidBrush tintBrush(toGdip(tintColor, tintAlpha));
+        g.FillPath(&tintBrush, &cardPath);
+    }
+
+    // 3. Subtle vertical top-down sheen highlight
+    {
+        const BYTE sheenTopA = static_cast<BYTE>(std::lround(
+            (dark ? (18.0f + 12.0f * gMix) : (32.0f + 32.0f * gMix))));
+        const BYTE sheenBotA = static_cast<BYTE>(std::lround(dark ? 0.0f : (4.0f * gMix)));
+        Gdiplus::LinearGradientBrush sheen(
+            Gdiplus::PointF(x, y),
+            Gdiplus::PointF(x, y + h),
+            Gdiplus::Color(sheenTopA, 255, 255, 255),
+            Gdiplus::Color(sheenBotA, 255, 255, 255));
+        g.FillPath(&sheen, &cardPath);
+    }
+
+    // 4. Inner luminous glass specular bevel (fades in as pill expands into frosted glass island)
+    if (w > 8.0f && h > 8.0f && gMix > 0.04f) {
+        const BYTE innerAlpha = static_cast<BYTE>(std::lround((dark ? 42.0f : 156.0f) * gMix));
+        if (innerAlpha > 0) {
+            Gdiplus::GraphicsPath innerRim;
+            buildRoundRectPath(innerRim, x + 1.5f, y + 1.5f, w - 3.0f, h - 3.0f, std::max(0.5f, cr - 1.0f));
+            Gdiplus::Pen innerPen(Gdiplus::Color(innerAlpha, 255, 255, 255), 1.0f);
+            g.DrawPath(&innerPen, &innerRim);
+        }
+    }
+
+    // 5. Crisp hairline outer border (harmonized with primary color when collapsed, frosted rim when expanded)
+    const BYTE rimAlpha = static_cast<BYTE>(std::lround((dark ? 118.0f : 128.0f) * (0.76f + 0.24f * gMix)));
+    const COLORREF rimCol = (dark && gMix > 0.01f) ? blendColor(outline, RGB(255, 255, 255), 0.24f * gMix) : outline;
+    Gdiplus::Pen rimPen(toGdip(rimCol, rimAlpha), 1.0f);
+    g.DrawPath(&rimPen, &cardPath);
+}
+
 // ----------------------------------------------------------------------------
 // 矢量图标绘制（基于 24x24 逻辑网格缩放）与文本渲染/测量
 // ----------------------------------------------------------------------------
@@ -1130,10 +1843,10 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
 
     switch (icon) {
     case Icon::Edit: {
-        // Material pencil + subtle baseline
-        Gdiplus::PointF p1[] = {pt(4, 20), pt(8.5f, 19), pt(19.2f, 8.3f), pt(15.7f, 4.8f), pt(5, 15.5f)};
+        // Material pencil centered optically at (12, 12) to match Settings & global 16dp icons
+        Gdiplus::PointF p1[] = {pt(4.2f, 19.8f), pt(8.6f, 18.8f), pt(19.6f, 7.8f), pt(16.2f, 4.4f), pt(5.2f, 15.4f)};
         g.DrawPolygon(&pen, p1, 5);
-        g.DrawLine(&pen, pt(13.8f, 6.7f), pt(17.3f, 10.2f));
+        g.DrawLine(&pen, pt(14.2f, 6.4f), pt(17.6f, 9.8f));
         break;
     }
     case Icon::Settings: {
@@ -1143,7 +1856,7 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         const float cx = ox + 12.0f * s;
         const float cy = oy + 12.0f * s;
 
-        const float rTip = 9.4f * s;
+        const float rTip = 8.9f * s;
         const float rVal = 0.665f * rTip;
         const float wFlat = 0.105f * rTip;
         const float rCorner = 0.070f * rTip;
@@ -1192,7 +1905,7 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         }
         gear.CloseFigure();
 
-        Gdiplus::Pen gearPen(toGdip(color), std::max(1.1f, strokeWidth * 0.76f * s));
+        Gdiplus::Pen gearPen(toGdip(color, alpha), std::max(1.1f, strokeWidth * 0.76f * s));
         gearPen.SetLineJoin(Gdiplus::LineJoinRound);
         g.DrawPath(&gearPen, &gear);
 
@@ -1211,7 +1924,7 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
     }
     case Icon::FolderOpen: {
         auto [crispSw, snap] = makeCrispMetrics();
-        Gdiplus::Pen crispPen(toGdip(color), crispSw);
+        Gdiplus::Pen crispPen(toGdip(color, alpha), crispSw);
         crispPen.SetStartCap(Gdiplus::LineCapFlat);
         crispPen.SetEndCap(Gdiplus::LineCapFlat);
         crispPen.SetLineJoin(Gdiplus::LineJoinMiter);
@@ -1253,7 +1966,7 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
     }
     case Icon::Save: {
         auto [crispSw, snap] = makeCrispMetrics();
-        Gdiplus::Pen crispPen(toGdip(color), crispSw);
+        Gdiplus::Pen crispPen(toGdip(color, alpha), crispSw);
         crispPen.SetStartCap(Gdiplus::LineCapFlat);
         crispPen.SetEndCap(Gdiplus::LineCapFlat);
         crispPen.SetLineJoin(Gdiplus::LineJoinMiter);
@@ -1304,7 +2017,7 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
     }
     case Icon::SaveAs: {
         auto [crispSw, snap] = makeCrispMetrics();
-        Gdiplus::Pen crispPen(toGdip(color), crispSw);
+        Gdiplus::Pen crispPen(toGdip(color, alpha), crispSw);
         crispPen.SetStartCap(Gdiplus::LineCapFlat);
         crispPen.SetEndCap(Gdiplus::LineCapFlat);
         crispPen.SetLineJoin(Gdiplus::LineJoinMiter);
@@ -1422,64 +2135,94 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         g.DrawLine(&pen, pt(cx + diag, cy + diag), pt(19.5f, 19.5f));
         break;
     }
+    case Icon::Heading1: {
+        // Optically calibrated H1 vector glyph (y=6.0..18.0, centered at 12,12)
+        g.DrawLine(&pen, pt(3.6f, 6.0f), pt(3.6f, 18.0f));
+        g.DrawLine(&pen, pt(11.4f, 6.0f), pt(11.4f, 18.0f));
+        g.DrawLine(&pen, pt(3.6f, 12.0f), pt(11.4f, 12.0f));
+        g.DrawLine(&pen, pt(15.6f, 8.2f), pt(18.2f, 6.0f));
+        g.DrawLine(&pen, pt(18.2f, 6.0f), pt(18.2f, 18.0f));
+        g.DrawLine(&pen, pt(15.8f, 18.0f), pt(20.4f, 18.0f));
+        break;
+    }
+    case Icon::Heading2: {
+        // Optically calibrated H2 vector glyph (y=6.0..18.0, centered at 12,12)
+        g.DrawLine(&pen, pt(3.4f, 6.0f), pt(3.4f, 18.0f));
+        g.DrawLine(&pen, pt(11.0f, 6.0f), pt(11.0f, 18.0f));
+        g.DrawLine(&pen, pt(3.4f, 12.0f), pt(11.0f, 12.0f));
+        Gdiplus::GraphicsPath digit2;
+        digit2.AddArc(ox + 14.4f * s, oy + 6.0f * s, 6.0f * s, 5.8f * s, 195.0f, 200.0f);
+        digit2.AddLine(pt(14.4f, 18.0f), pt(20.6f, 18.0f));
+        g.DrawPath(&pen, &digit2);
+        break;
+    }
     case Icon::Bold: {
-        Gdiplus::Pen thickPen(toGdip(color), std::max(1.5f, (strokeWidth + 0.45f) * s));
+        Gdiplus::Pen thickPen(toGdip(color, alpha), std::max(1.35f, (strokeWidth + 0.35f) * s));
         thickPen.SetStartCap(Gdiplus::LineCapRound);
         thickPen.SetEndCap(Gdiplus::LineCapRound);
         thickPen.SetLineJoin(Gdiplus::LineJoinRound);
-        g.DrawLine(&thickPen, pt(7, 5.5f), pt(7, 18.5f));
-        g.DrawLine(&thickPen, pt(7, 5.5f), pt(13, 5.5f));
-        g.DrawArc(&thickPen, ox + 10.0f * s, oy + 5.5f * s, 6.2f * s, 6.2f * s, 270.0f, 180.0f);
-        g.DrawLine(&thickPen, pt(7, 11.7f), pt(13.8f, 11.7f));
-        g.DrawArc(&thickPen, ox + 10.4f * s, oy + 11.7f * s, 6.8f * s, 6.8f * s, 270.0f, 180.0f);
-        g.DrawLine(&thickPen, pt(7, 18.5f), pt(13.8f, 18.5f));
+        g.DrawLine(&thickPen, pt(7.2f, 6.0f), pt(7.2f, 18.0f));
+        g.DrawLine(&thickPen, pt(7.2f, 6.0f), pt(13.0f, 6.0f));
+        g.DrawArc(&thickPen, ox + 10.1f * s, oy + 6.0f * s, 5.8f * s, 5.8f * s, 270.0f, 180.0f);
+        g.DrawLine(&thickPen, pt(7.2f, 11.8f), pt(13.6f, 11.8f));
+        g.DrawArc(&thickPen, ox + 10.5f * s, oy + 11.8f * s, 6.2f * s, 6.2f * s, 270.0f, 180.0f);
+        g.DrawLine(&thickPen, pt(7.2f, 18.0f), pt(13.6f, 18.0f));
         break;
     }
     case Icon::Italic: {
-        g.DrawLine(&pen, pt(10.5f, 5.5f), pt(16.5f, 5.5f));
-        g.DrawLine(&pen, pt(7.5f, 18.5f), pt(13.5f, 18.5f));
-        g.DrawLine(&pen, pt(13.5f, 5.5f), pt(10.5f, 18.5f));
+        g.DrawLine(&pen, pt(10.2f, 6.0f), pt(16.6f, 6.0f));
+        g.DrawLine(&pen, pt(7.4f, 18.0f), pt(13.8f, 18.0f));
+        g.DrawLine(&pen, pt(13.4f, 6.0f), pt(10.6f, 18.0f));
         break;
     }
     case Icon::Code: {
-        Gdiplus::PointF left[] = {pt(8.5f, 7.5f), pt(4, 12), pt(8.5f, 16.5f)};
-        Gdiplus::PointF right[] = {pt(15.5f, 7.5f), pt(20, 12), pt(15.5f, 16.5f)};
+        Gdiplus::PointF left[] = {pt(8.4f, 7.2f), pt(4.0f, 12.0f), pt(8.4f, 16.8f)};
+        Gdiplus::PointF right[] = {pt(15.6f, 7.2f), pt(20.0f, 12.0f), pt(15.6f, 16.8f)};
         g.DrawLines(&pen, left, 3);
         g.DrawLines(&pen, right, 3);
-        g.DrawLine(&pen, pt(13.2f, 6.5f), pt(10.8f, 17.5f));
+        g.DrawLine(&pen, pt(13.4f, 6.2f), pt(10.6f, 17.8f));
         break;
     }
     case Icon::Quote: {
         Gdiplus::GraphicsPath q1, q2;
-        buildRoundRectPath(q1, ox + 5.0f * s, oy + 7.5f * s, 5.2f * s, 5.2f * s, 1.5f * s);
-        buildRoundRectPath(q2, ox + 13.8f * s, oy + 7.5f * s, 5.2f * s, 5.2f * s, 1.5f * s);
+        buildRoundRectPath(q1, ox + 4.6f * s, oy + 6.4f * s, 5.4f * s, 5.4f * s, 1.6f * s);
+        buildRoundRectPath(q2, ox + 14.0f * s, oy + 6.4f * s, 5.4f * s, 5.4f * s, 1.6f * s);
         g.DrawPath(&pen, &q1);
         g.DrawPath(&pen, &q2);
-        g.DrawLine(&pen, pt(10.0f, 12.7f), pt(8.2f, 16.8f));
-        g.DrawLine(&pen, pt(18.8f, 12.7f), pt(17.0f, 16.8f));
+        g.DrawLine(&pen, pt(9.8f, 11.8f), pt(7.8f, 17.4f));
+        g.DrawLine(&pen, pt(19.2f, 11.8f), pt(17.2f, 17.4f));
         break;
     }
     case Icon::List: {
-        const float r = 1.4f * s;
-        const float ys[] = {7.0f, 12.0f, 17.0f};
+        const float r = 1.35f * s;
+        const float ys[] = {6.8f, 12.0f, 17.2f};
         for (float y : ys) {
-            g.FillEllipse(&brush, ox + 4.8f * s - r, oy + y * s - r, r * 2.0f, r * 2.0f);
-            g.DrawLine(&pen, pt(9.0f, y), pt(19.5f, y));
+            g.FillEllipse(&brush, ox + 5.0f * s - r, oy + y * s - r, r * 2.0f, r * 2.0f);
+            g.DrawLine(&pen, pt(9.2f, y), pt(19.6f, y));
         }
         break;
     }
     case Icon::Link: {
-        g.DrawArc(&pen, ox + 3.5f * s, oy + 8.0f * s, 7.5f * s, 8.0f * s, 90.0f, 180.0f);
-        g.DrawLine(&pen, pt(7.2f, 8.0f), pt(10.2f, 8.0f));
-        g.DrawLine(&pen, pt(7.2f, 16.0f), pt(10.2f, 16.0f));
-        g.DrawArc(&pen, ox + 13.0f * s, oy + 8.0f * s, 7.5f * s, 8.0f * s, 270.0f, 180.0f);
-        g.DrawLine(&pen, pt(13.8f, 8.0f), pt(16.8f, 8.0f));
-        g.DrawLine(&pen, pt(13.8f, 16.0f), pt(16.8f, 16.0f));
-        g.DrawLine(&pen, pt(8.5f, 12.0f), pt(15.5f, 12.0f));
+        g.DrawArc(&pen, ox + 3.5f * s, oy + 7.2f * s, 8.0f * s, 9.6f * s, 90.0f, 180.0f);
+        g.DrawLine(&pen, pt(7.5f, 7.2f), pt(10.2f, 7.2f));
+        g.DrawLine(&pen, pt(7.5f, 16.8f), pt(10.2f, 16.8f));
+        g.DrawArc(&pen, ox + 12.5f * s, oy + 7.2f * s, 8.0f * s, 9.6f * s, 270.0f, 180.0f);
+        g.DrawLine(&pen, pt(13.8f, 7.2f), pt(16.5f, 7.2f));
+        g.DrawLine(&pen, pt(13.8f, 16.8f), pt(16.5f, 16.8f));
+        g.DrawLine(&pen, pt(8.6f, 12.0f), pt(15.4f, 12.0f));
         break;
     }
     case Icon::Hr: {
-        g.DrawLine(&pen, pt(4.5f, 12.0f), pt(19.5f, 12.0f));
+        // Horizontal rule framed by subtle paragraph lines so optical height matches sibling syntax icons
+        const BYTE hintAlpha = static_cast<BYTE>((static_cast<int>(alpha) * 42) / 100);
+        if (hintAlpha > 0) {
+            Gdiplus::Pen hintPen(toGdip(color, hintAlpha), std::max(1.0f, strokeWidth * 0.78f * s));
+            hintPen.SetStartCap(Gdiplus::LineCapRound);
+            hintPen.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawLine(&hintPen, pt(7.0f, 7.2f), pt(17.0f, 7.2f));
+            g.DrawLine(&hintPen, pt(7.0f, 16.8f), pt(17.0f, 16.8f));
+        }
+        g.DrawLine(&pen, pt(4.0f, 12.0f), pt(20.0f, 12.0f));
         break;
     }
     case Icon::Check: {
@@ -1593,6 +2336,24 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         g.DrawLines(&pen, chev, 3);
         break;
     }
+    case Icon::ChevronDown: {
+        Gdiplus::PointF chev[] = {pt(6.5f, 9.2f), pt(12.0f, 14.8f), pt(17.5f, 9.2f)};
+        g.DrawLines(&pen, chev, 3);
+        break;
+    }
+    case Icon::ChevronUp: {
+        Gdiplus::PointF chev[] = {pt(6.5f, 14.8f), pt(12.0f, 9.2f), pt(17.5f, 14.8f)};
+        g.DrawLines(&pen, chev, 3);
+        break;
+    }
+    case Icon::MoreHoriz: {
+        const float r = 1.55f * s;
+        const float xs[] = {6.0f, 12.0f, 18.0f};
+        for (float x : xs) {
+            g.FillEllipse(&brush, ox + x * s - r, oy + 12.0f * s - r, r * 2.0f, r * 2.0f);
+        }
+        break;
+    }
     case Icon::Reset: {
         // Counterclockwise circular reset arrow (Material Symbols Rounded)
         g.DrawArc(&pen, ox + 5.2f * s, oy + 5.2f * s, 13.6f * s, 13.6f * s, -155.0f, 300.0f);
@@ -1616,8 +2377,13 @@ void drawIcon(HDC dc, const RECT& bounds, Icon icon, COLORREF color, float strok
 // 绘制 UI 文本：在 Alpha 感知缓冲上借由 TextAlphaScratch 提取灰度作为预乘 Alpha 进行 GdiAlphaBlend，
 // 防止 GDI 渲染破坏目标像素 Alpha 通道；普通不透明 DC 则直接调用 drawTextInternal
 void drawText(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, HFONT font, UINT format, bool useUiMixedFonts) {
-    if (text.empty()) return;
-    if (dc && dc == t_activeDc && t_activeAlphaAware) {
+    drawTextAlpha(dc, r, text, color, 255, font, format, useUiMixedFonts);
+}
+
+void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, BYTE alpha, HFONT font,
+    UINT format, bool useUiMixedFonts) {
+    if (text.empty() || alpha == 0) return;
+    if (alpha < 255 || (dc && dc == t_activeDc && t_activeAlphaAware)) {
         const int rw = static_cast<int>(r.right - r.left);
         const int rh = static_cast<int>(r.bottom - r.top);
         if (rw <= 0 || rh <= 0) return;
@@ -1677,7 +2443,7 @@ void drawText(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, HFO
             BLENDFUNCTION bf{};
             bf.BlendOp = AC_SRC_OVER;
             bf.BlendFlags = 0;
-            bf.SourceConstantAlpha = 255;
+            bf.SourceConstantAlpha = alpha;
             bf.AlphaFormat = AC_SRC_ALPHA;
             GdiAlphaBlend(dc, r.left, r.top, rw, rh, sdc, 0, 0, rw, rh, bf);
             GdiFlush();
@@ -2111,7 +2877,9 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
             if (tw > 1.0f && th > 1.0f) {
                 Gdiplus::GraphicsPath shPath;
                 buildRoundRectPath(shPath, tx0, ty0 + 1.0f, tw, th, thumbR);
-                Gdiplus::SolidBrush shBrush(Gdiplus::Color(p.dark ? 60 : 24, 15, 23, 42));
+                Gdiplus::SolidBrush shBrush(p.dark
+                    ? Gdiplus::Color(60, 0, 0, 0)
+                    : Gdiplus::Color(24, 15, 23, 42));
                 g.FillPath(&shBrush, &shPath);
 
                 COLORREF fill = p.secondaryContainer;

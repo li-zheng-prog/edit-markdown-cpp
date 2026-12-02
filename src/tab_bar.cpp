@@ -51,19 +51,45 @@ TabBarLayout computeTabBarLayout(
     const int availW = std::max(0, static_cast<int>(metrics.bounds.right - metrics.bounds.left));
     const int top = static_cast<int>(metrics.bounds.top);
     const int bottom = static_cast<int>(metrics.bounds.bottom);
+    const int barH = bottom - top;
     const int n = static_cast<int>(naturalWidths.size());
-    if (availW <= 0 || bottom <= top) return out;
+    if (availW <= 0 || barH <= 0) return out;
 
     const int gap = std::max(0, metrics.tabGap);
     const int minW = std::max(36, metrics.minTabWidth);
     const int maxW = std::max(minW, metrics.maxTabWidth);
-    const int newSz = std::min(std::max(16, metrics.newBtnSize), availW);
     const int scrollW = std::max(16, metrics.scrollBtnWidth);
     const int scrollGap = std::max(0, metrics.scrollBtnGap);
 
+    // 可选的最左侧下拉按钮（支持指定顶边内缩或默认垂直居中于标签条高度）
+    int tabsAreaLeft = static_cast<int>(metrics.bounds.left);
+    if (metrics.dropdownBtnSize > 0) {
+        const int ddW = std::min(metrics.dropdownBtnSize, availW);
+        const int ddH = std::min(ddW, barH);
+        const int ddTop = (metrics.buttonTopInset >= 0)
+            ? std::clamp(top + metrics.buttonTopInset, top, bottom - ddH)
+            : (top + (barH - ddH) / 2);
+        out.dropdownBtnRect = RECT{metrics.bounds.left, ddTop, metrics.bounds.left + ddW, ddTop + ddH};
+        tabsAreaLeft = std::min(static_cast<int>(metrics.bounds.right),
+            static_cast<int>(out.dropdownBtnRect.right) + std::max(0, metrics.dropdownBtnGap));
+    }
+
+    const int tabsAvailW = std::max(0, static_cast<int>(metrics.bounds.right) - tabsAreaLeft);
+    const int newSz = std::min(std::max(16, metrics.newBtnSize), tabsAvailW);
+    const int newH = std::min(newSz, barH);
+    const int newTop = (metrics.buttonTopInset >= 0)
+        ? std::clamp(top + metrics.buttonTopInset, top, bottom - newH)
+        : (top + (barH - newH) / 2);
+    const int newGap = (metrics.newBtnGap >= 0) ? metrics.newBtnGap : gap;
+
     if (n == 0) {
-        out.newBtnRect = RECT{metrics.bounds.left, top, metrics.bounds.left + newSz, bottom};
-        out.stripRect = out.newBtnRect;
+        if (newSz > 0) {
+            out.newBtnRect = RECT{tabsAreaLeft, newTop, tabsAreaLeft + newSz, newTop + newH};
+        }
+        const int stripRight = (out.newBtnRect.right > out.newBtnRect.left)
+            ? static_cast<int>(out.newBtnRect.right)
+            : static_cast<int>(out.dropdownBtnRect.right);
+        out.stripRect = RECT{metrics.bounds.left, top, stripRight, bottom};
         return out;
     }
 
@@ -75,7 +101,7 @@ TabBarLayout computeTabBarLayout(
         totalNatural += w;
     }
 
-    const int maxTabsNoArrows = std::max(0, availW - gap - newSz);
+    const int maxTabsNoArrows = std::max(0, tabsAvailW - newGap - newSz);
     const int64_t totalMin = static_cast<int64_t>(n) * minW + static_cast<int64_t>(n - 1) * gap;
 
     std::vector<int> widths(static_cast<size_t>(n), minW);
@@ -83,8 +109,8 @@ TabBarLayout computeTabBarLayout(
         out.overflowing = false;
         widths = clampedNatural;
         const int usedW = static_cast<int>(totalNatural);
-        out.viewportRect = RECT{metrics.bounds.left, top, metrics.bounds.left + usedW, bottom};
-        out.newBtnRect = RECT{out.viewportRect.right + gap, top, out.viewportRect.right + gap + newSz, bottom};
+        out.viewportRect = RECT{tabsAreaLeft, top, tabsAreaLeft + usedW, bottom};
+        out.newBtnRect = RECT{out.viewportRect.right + newGap, newTop, out.viewportRect.right + newGap + newSz, newTop + newH};
         out.stripRect = RECT{metrics.bounds.left, top, out.newBtnRect.right, bottom};
         out.totalContentWidth = usedW;
         out.scrollX = 0;
@@ -116,8 +142,8 @@ TabBarLayout computeTabBarLayout(
         }
         int usedW = (n - 1) * gap;
         for (int w : widths) usedW += w;
-        out.viewportRect = RECT{metrics.bounds.left, top, metrics.bounds.left + usedW, bottom};
-        out.newBtnRect = RECT{out.viewportRect.right + gap, top, out.viewportRect.right + gap + newSz, bottom};
+        out.viewportRect = RECT{tabsAreaLeft, top, tabsAreaLeft + usedW, bottom};
+        out.newBtnRect = RECT{out.viewportRect.right + newGap, newTop, out.viewportRect.right + newGap + newSz, newTop + newH};
         out.stripRect = RECT{metrics.bounds.left, top, out.newBtnRect.right, bottom};
         out.totalContentWidth = usedW;
         out.scrollX = 0;
@@ -126,26 +152,29 @@ TabBarLayout computeTabBarLayout(
         // Overflow mode: keep tabs at minW and show left/right scroll buttons when viewport fits.
         // 溢出滚动模式：固定右侧新建按钮；若剩余视口足够宽则展示左右滚动按钮，否则回退为无箭头布局以最大化标签可视区。
         const int newLeft = metrics.bounds.right - newSz;
-        const int rightArrowRight = newLeft - gap;
+        const int outerCtrlGap = (metrics.overflowControlGap >= 0) ? metrics.overflowControlGap : std::max(gap, scrollGap);
+        const int rightArrowRight = newLeft - outerCtrlGap;
         const int rightArrowLeft = rightArrowRight - scrollW;
-        const int leftArrowLeft = metrics.bounds.left;
+        const int leftArrowLeft = (metrics.overflowControlGap >= 0 && out.dropdownBtnRect.right > out.dropdownBtnRect.left)
+            ? std::min(static_cast<int>(metrics.bounds.right), static_cast<int>(out.dropdownBtnRect.right) + metrics.overflowControlGap)
+            : tabsAreaLeft;
         const int leftArrowRight = leftArrowLeft + scrollW;
         const int vpLeft = leftArrowRight + scrollGap;
         const int vpRight = rightArrowLeft - scrollGap;
 
         if (vpRight - vpLeft >= std::max(44, minW / 2)) {
             out.overflowing = true;
-            out.scrollLeftRect = RECT{leftArrowLeft, top, leftArrowRight, bottom};
-            out.scrollRightRect = RECT{rightArrowLeft, top, rightArrowRight, bottom};
+            out.scrollLeftRect = RECT{leftArrowLeft, newTop, leftArrowRight, newTop + newH};
+            out.scrollRightRect = RECT{rightArrowLeft, newTop, rightArrowRight, newTop + newH};
             out.viewportRect = RECT{vpLeft, top, vpRight, bottom};
-            out.newBtnRect = RECT{newLeft, top, metrics.bounds.right, bottom};
+            out.newBtnRect = RECT{newLeft, newTop, metrics.bounds.right, newTop + newH};
             out.stripRect = RECT{metrics.bounds.left, top, metrics.bounds.right, bottom};
         } else {
             // Ultra-narrow window fallback: omit scroll buttons to maximize visible tab area
             out.overflowing = (n > 1);
-            const int fallbackVpRight = std::max(static_cast<int>(metrics.bounds.left), newLeft - gap);
-            out.viewportRect = RECT{metrics.bounds.left, top, fallbackVpRight, bottom};
-            out.newBtnRect = RECT{newLeft, top, metrics.bounds.right, bottom};
+            const int fallbackVpRight = std::max(tabsAreaLeft, newLeft - newGap);
+            out.viewportRect = RECT{tabsAreaLeft, top, fallbackVpRight, bottom};
+            out.newBtnRect = RECT{newLeft, newTop, metrics.bounds.right, newTop + newH};
             out.stripRect = RECT{metrics.bounds.left, top, metrics.bounds.right, bottom};
         }
 
@@ -159,9 +188,10 @@ TabBarLayout computeTabBarLayout(
 
     // 按内容坐标 contentX 与滚动偏移 scrollX 生成每个标签的屏幕矩形；仅宽度足够时保留右侧关闭按钮区域。
     out.tabs.resize(static_cast<size_t>(n));
-    const int cy = (top + bottom) / 2;
+    const int contentBottom = std::max(top + 1, bottom - std::max(0, metrics.contentBottomInset));
     const int closeSz = std::max(12, metrics.closeBtnSize);
     const int closePad = std::max(2, metrics.closeRightPad);
+    const int ct = top + (contentBottom - top - closeSz) / 2;
     int contentX = 0;
     for (int i = 0; i < n; ++i) {
         const int w = widths[static_cast<size_t>(i)];
@@ -173,7 +203,6 @@ TabBarLayout computeTabBarLayout(
         slot.rect = RECT{x0, top, x1, bottom};
         const int cr = x1 - closePad;
         const int cl = cr - closeSz;
-        const int ct = cy - closeSz / 2;
         if (cl > x0 + closePad) {
             slot.closeRect = RECT{cl, ct, cr, ct + closeSz};
         }
@@ -202,9 +231,12 @@ int ensureTabVisibleScrollX(const TabBarLayout& layout, int tabIndex) {
     return std::clamp(scroll, 0, layout.maxScrollX);
 }
 
-// 按交互优先级执行命中测试（滚动按钮 > 新建按钮 > 视口内关闭按钮 > 标签主体），
+// 按交互优先级执行命中测试（下拉按钮 > 滚动按钮 > 新建按钮 > 视口内关闭按钮 > 标签主体），
 // 且仅在 viewportRect 内检测标签，避免命中被水平滚动裁切到视口外的槽位。
 TabHit hitTestTabBarLayout(const TabBarLayout& layout, int x, int y) {
+    if (layout.dropdownBtnRect.right > layout.dropdownBtnRect.left && ptInRect(layout.dropdownBtnRect, x, y)) {
+        return {TabHitPart::DropdownButton, -1};
+    }
     if (layout.scrollLeftRect.right > layout.scrollLeftRect.left && ptInRect(layout.scrollLeftRect, x, y)) {
         return {TabHitPart::ScrollLeftButton, -1};
     }

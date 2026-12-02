@@ -1,20 +1,38 @@
-# 更新日志
+# Changelog
 
-本项目的所有重要变更都会记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+All notable changes to **Edit Markdown** are documented in this file.  
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2.0.0] - 2026-12-02
+
+### Added
+- **Browser-Style Multi-Tab Bar & Quick Control Panel (`∨`)**: Attached squircle tabs with spring open/close/reorder animations, tab recovery (`Ctrl+Shift+T`), plus a floating panel for file actions, view modes (Code / Split / Preview), and font-size slider.
+- **Hover-Expandable Frosted-Glass Rail**: Collapses to a slim edge strip and expands on hover with real-time Gaussian blur for switching between Editor and Settings.
+- **Readable Line Width**: Centered `740 dp` column enabled by default in editor and preview (toggleable in Settings or via shortcut).
+- **Single-Instance & Windows Shell Integration**: Opening Markdown files routes into existing window tabs (`--new-window` supported); per-user (`HKCU`) NSIS installer adds optional Explorer context menu and **Open With** registration with full cleanup on uninstall.
+- **4-Category Font System**: Independent Chinese, English, Code, and OpenType Math font selection with live preview.
+- **Frameless Overlay Scrollbar**: Single auto-fading proportional scrollbar along the workspace edge.
+
+### Changed
+- **Unified Workspace Card**: Combined editor and preview into one continuous-corner card with a clean hairline split.
+- **Pure-Neutral Dark Mode + Acrylic**: Removed theme-hue tint from all dark-mode surfaces (`R == G == B`) while preserving Windows 11 DWM Acrylic translucency and keeping Material You accents on interactive controls.
+- **Cold-Start Blank Document**: Opens directly to an empty untitled document instead of preloading welcome text.
+- **Unified Syntax Bar Drawer**: Redesigned collapse/expand into a single continuous sliding-and-fading drawer with symmetric spring physics and narrow-pane overflow menu (`…`).
+- **High-Refresh-Rate Motion**: Display-refresh-aware spring animations (60–240 Hz) across pages, tabs, switches, and overlays.
+
+### Fixed
+- Hardened Scintilla Direct2D/DirectWrite render-target recovery on resize and DPI changes.
+- Prevented hidden native scrollbar flicker and layered child-window alpha artifacts over Acrylic backdrops.
+
+---
 
 ## [1.0.0] - 2026-11-27
 
-### 新增
+### Added
+- Initial **1.0.0** release of **Edit Markdown** (C++17, Win32, Direct2D, DirectWrite, GDI+, Scintilla, MD4C).
+- Material You (OKLCH) dynamic palette engine with Windows accent support and 6 presets.
+- Live Markdown preview with bidirectional scroll sync, LaTeX math, mind maps, and Mermaid flowcharts.
+- A4 vector PDF export (`*.pdf`) via Save As, atomic UTF-8 I/O, and NSIS installer.
 
-- 应用正式定名为 **Edit Markdown**，发布 `1.0.0` 版本。
-- 「另存为」对话框新增 **PDF 文档 (`*.pdf`)** 导出选项，采用 A4 竖向浅色白底打印排版与智能分页（优先 Direct2D 矢量 PDF 导出，内置无依赖高分辨率 PDF 1.4 回退）。
-- 按 Google Pixel UI（Material You / Material 3 Expressive）风格打造一体化无边框桌面界面与动态配色引擎。
-- Pixel 风格设置页，设置项持久化到 `HKCU\Software\Edit Markdown`（兼容迁移旧配置）。
-- 基于 Scintilla 的源码编辑区和基于 MD4C + Direct2D / DirectWrite 的实时预览，支持同步滚动、LaTeX 公式、思维导图与流程图。
-- UTF-8/BOM 原子读写，支持命令行打开和拖拽打开 `.md` 文件。
-- NSIS 安装程序脚本。
-
-### 优化与修复
-
-- 文档存在未保存改动时，侧栏「保存」按钮不再显示高饱和强调色底纹。
-- 修复关闭未保存文档确认弹窗周围出现浅色/白色非客户区边框的问题。
+### Fixed
+- Removed saturated Save button fill on unsaved changes and fixed dialog non-client border artifacts.

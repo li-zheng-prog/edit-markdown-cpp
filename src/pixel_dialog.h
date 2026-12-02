@@ -35,6 +35,7 @@ struct PixelMenuItem {
     std::wstring_view label;
     std::wstring_view shortcut;
     bool enabled = true;
+    px::Icon icon = px::Icon::None;
 };
 
 // 在指定屏幕坐标处显示连续圆角上下文菜单，返回选中的条目 ID（取消则返回 0）

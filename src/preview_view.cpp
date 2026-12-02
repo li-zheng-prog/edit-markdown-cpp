@@ -337,6 +337,9 @@ public:
 
     void* bits() const { return bits_; }
     int strideBytes() const { return capW_ * 4; }
+    HDC dc() const { return memDc_; }
+    int capW() const { return capW_; }
+    int capH() const { return capH_; }
 
 private:
     HDC memDc_ = nullptr;
@@ -1933,9 +1936,12 @@ struct MarkdownPreview::Impl {
     int baseFontPt = 12;
     ResolvedFonts fonts{};
     bool englishUi = false;
+    bool limitLineWidth = true;
     std::string sourceUtf8;
+    bool hasParsedSource = false;
     ParsedDocument parsed;
     std::function<void()> scrollCallback;
+    std::function<void(bool)> scrollMetricsCallback;
     std::function<void(int)> sourceLineCallback;
 
     ComPtr<ID2D1Factory> d2dFactory;
@@ -1950,6 +1956,10 @@ struct MarkdownPreview::Impl {
     ComPtr<ID2D1StrokeStyle> dashedStrokeStyle;
     ComPtr<D2DTextRenderer> textRenderer;
     DibBackbuffer backbuffer;
+    bool backbufferValid = false;
+    int backbufferW = 0;
+    int backbufferH = 0;
+    float backbufferScrollY = -1.0f;
 
     // Cached formats rebuilt only when font size or DPI changes
     ComPtr<IDWriteTextFormat> listNumFmt;
@@ -2104,7 +2114,7 @@ struct MarkdownPreview::Impl {
         return fonts.zh.empty() ? px::systemDefaultFontFamily() : fonts.zh.c_str();
     }
     const wchar_t* monoCodeFont() const {
-        return fonts.code.empty() ? px::systemDefaultFontFamily() : fonts.code.c_str();
+        return fonts.code.empty() ? defaultCodeFontFamily() : fonts.code.c_str();
     }
 
     ComPtr<IDWriteTextFormat> createTextFormat(
@@ -2470,6 +2480,14 @@ struct MarkdownPreview::Impl {
         preparedBlocks.clear();
         visuals.clear();
         copyButtons.clear();
+
+        if (parsed.blocks.empty()) {
+            builtDpi = currentDpi();
+            mindmapStates.clear();
+            flowchartStates.clear();
+            activeMindmapBlock = -1;
+            return;
+        }
 
         if (!initFactories()) return;
 
@@ -3433,11 +3451,20 @@ struct MarkdownPreview::Impl {
         const int dpi = currentDpi();
         const float s = dpi / 96.0f;
         const float viewW = static_cast<float>(layoutWidthPx);
-        const float padLeft = printMode ? 0.0f : std::round(8.0f * s);
-        const float padRight = printMode ? 0.0f : std::round(18.0f * s);
+        const float basePadLeft = printMode ? 0.0f : std::round(20.0f * s);
+        const float basePadRight = printMode ? 0.0f : std::round(18.0f * s);
         const float padTop = printMode ? 0.0f : std::round(8.0f * s);
         const float padBottom = printMode ? 0.0f : std::round(24.0f * s);
-        const float contentW = std::max(100.0f * s, viewW - padLeft - padRight);
+        const float availW = std::max(100.0f * s, viewW - basePadLeft - basePadRight);
+        float padLeft = basePadLeft;
+        float contentW = availW;
+        if (!printMode && limitLineWidth) {
+            const float maxLineW = std::round(static_cast<float>(kReadableLineWidthDp) * s);
+            if (availW > maxLineW) {
+                contentW = maxLineW;
+                padLeft = std::max(basePadLeft, std::round((viewW - contentW) * 0.5f));
+            }
+        }
 
         const float baseFontPx = std::clamp(baseFontPt, 9, 22) * (dpi / 72.0f);
         const float bodyLineSpacing = std::ceil(baseFontPx * 1.72f);
@@ -4019,27 +4046,20 @@ struct MarkdownPreview::Impl {
         }
     }
 
-    void updateScrollBar() {
+    void updateScrollBar(bool userActivity = false) {
         if (!hwnd) return;
         const int totalPx = static_cast<int>(std::ceil(contentHeightPx));
         const int pagePx = std::max(1, viewHeightPx);
         const int posPx = std::clamp(static_cast<int>(std::lround(scrollYPx)), 0, std::max(0, totalPx - pagePx));
         const int maxVal = std::max(0, totalPx - 1);
-        if (maxVal == lastSbMax && pagePx == lastSbPage && posPx == lastSbPos) {
-            return;
-        }
+        const bool changed = (maxVal != lastSbMax || pagePx != lastSbPage || posPx != lastSbPos);
         lastSbMax = maxVal;
         lastSbPage = pagePx;
         lastSbPos = posPx;
-
-        SCROLLINFO si{};
-        si.cbSize = sizeof(si);
-        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-        si.nMin = 0;
-        si.nMax = maxVal;
-        si.nPage = static_cast<UINT>(pagePx);
-        si.nPos = posPx;
-        SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+        // Native Win32 WS_VSCROLL is intentionally omitted; parent renders the single frameless overlay scrollbar.
+        if ((changed || userActivity) && scrollMetricsCallback) {
+            scrollMetricsCallback(userActivity);
+        }
     }
 
     // 同步客户端尺寸、重排布局与垂直滚动条；若滚动条显隐导致客户区宽度变化则执行二次重排确保贴合
@@ -4071,7 +4091,7 @@ struct MarkdownPreview::Impl {
         const int nextPixel = static_cast<int>(std::lround(clamped));
         scrollYPx = clamped;
         if (nextPixel == prevPixel) return;
-        updateScrollBar();
+        updateScrollBar(notify && !suppressScrollCb);
         if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
         if (notify && !suppressScrollCb && scrollCallback) {
             scrollCallback();
@@ -5442,6 +5462,18 @@ struct MarkdownPreview::Impl {
         HDC memDc = backbuffer.ensure(targetDc, curW, curH);
         if (!memDc) return;
 
+        // 空白文档无需提前初始化 Direct2D DCRenderTarget，直接纯色填充后备缓冲并上屏
+        if (visuals.empty()) {
+            px::fillSolid(memDc, RECT{0, 0, curW, curH}, palette.cardBg);
+            if (ensureOpaqueAlpha) backbuffer.makeOpaque(curW, curH);
+            backbufferValid = true;
+            backbufferW = curW;
+            backbufferH = curH;
+            backbufferScrollY = scrollYPx;
+            BitBlt(targetDc, 0, 0, curW, curH, memDc, 0, 0, SRCCOPY);
+            return;
+        }
+
         if (!ensureDeviceResources()) {
             px::fillSolid(memDc, RECT{0, 0, curW, curH}, palette.cardBg);
             if (ensureOpaqueAlpha) backbuffer.makeOpaque(curW, curH);
@@ -5479,6 +5511,10 @@ struct MarkdownPreview::Impl {
         }
 
         if (ensureOpaqueAlpha) backbuffer.makeOpaque(curW, curH);
+        backbufferValid = true;
+        backbufferW = curW;
+        backbufferH = curH;
+        backbufferScrollY = scrollYPx;
         BitBlt(targetDc, 0, 0, curW, curH, memDc, 0, 0, SRCCOPY);
     }
 
@@ -5572,6 +5608,9 @@ struct MarkdownPreview::Impl {
                 const double deltaPx = -(static_cast<double>(rawDelta) / static_cast<double>(WHEEL_DELTA)) *
                                        static_cast<double>(wheelStepPx());
                 smoothScrollBy(deltaPx, touchpadLike);
+                if (maxScrollPx() > 0.5f && scrollMetricsCallback) {
+                    scrollMetricsCallback(true);
+                }
             }
             return 0;
         }
@@ -6072,6 +6111,11 @@ struct MarkdownPreview::Impl {
             backbuffer.reset();
             return 0;
 
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(wnd, GWLP_USERDATA, 0);
+            hwnd = nullptr;
+            return DefWindowProcW(wnd, msg, wParam, lParam);
+
         default:
             return DefWindowProcW(wnd, msg, wParam, lParam);
         }
@@ -6106,7 +6150,6 @@ bool MarkdownPreview::create(HWND parent, HINSTANCE instance, int controlId, con
     impl_->palette = palette;
     impl_->baseFontPt = std::clamp(baseFontPt, 9, 22);
     impl_->fonts = resolveFontConfig(FontConfig{});
-    impl_->initFactories();
 
     static bool registered = false;
     if (!registered) {
@@ -6125,7 +6168,7 @@ bool MarkdownPreview::create(HWND parent, HINSTANCE instance, int controlId, con
         0,
         kPreviewClass,
         nullptr,
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         0, 0, 1, 1,
         parent,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(controlId)),
@@ -6144,6 +6187,15 @@ HWND MarkdownPreview::hwnd() const {
 
 void MarkdownPreview::setMarkdown(std::string_view utf8) {
     if (!impl_) return;
+    if (impl_->hasParsedSource && impl_->sourceUtf8 == utf8) {
+        if (impl_->hwnd && (impl_->blocksDirty || impl_->reflowDirty)) {
+            impl_->backbufferValid = false;
+            impl_->syncLayoutAndScrollBar();
+            InvalidateRect(impl_->hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+    impl_->hasParsedSource = true;
     impl_->sourceUtf8.assign(utf8.data(), utf8.size());
     impl_->parsed = parseMarkdownDoc(impl_->sourceUtf8, impl_->englishUi);
     impl_->selAnchor = {};
@@ -6157,6 +6209,7 @@ void MarkdownPreview::setMarkdown(std::string_view utf8) {
     impl_->hoveredFlowchartIdx = -1;
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
+    impl_->backbufferValid = false;
     if (impl_->hwnd) {
         impl_->syncLayoutAndScrollBar();
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -6168,6 +6221,7 @@ void MarkdownPreview::setTheme(const MaterialPalette& palette) {
     impl_->palette = palette;
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
+    impl_->backbufferValid = false;
     if (impl_->hwnd) {
         SetWindowTheme(impl_->hwnd, palette.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         impl_->syncLayoutAndScrollBar();
@@ -6181,6 +6235,18 @@ void MarkdownPreview::setEnglishUi(bool english) {
     impl_->parsed = parseMarkdownDoc(impl_->sourceUtf8, impl_->englishUi);
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
+    impl_->backbufferValid = false;
+    if (impl_->hwnd) {
+        impl_->syncLayoutAndScrollBar();
+        InvalidateRect(impl_->hwnd, nullptr, FALSE);
+    }
+}
+
+void MarkdownPreview::setLimitLineWidth(bool limit) {
+    if (!impl_ || impl_->limitLineWidth == limit) return;
+    impl_->limitLineWidth = limit;
+    impl_->reflowDirty = true;
+    impl_->backbufferValid = false;
     if (impl_->hwnd) {
         impl_->syncLayoutAndScrollBar();
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -6194,6 +6260,7 @@ void MarkdownPreview::setFontSizePt(int pt) {
     impl_->baseFontPt = clamped;
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
+    impl_->backbufferValid = false;
     if (impl_->hwnd) {
         impl_->syncLayoutAndScrollBar();
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -6205,6 +6272,7 @@ void MarkdownPreview::setFonts(const ResolvedFonts& fonts) {
     impl_->fonts = fonts;
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
+    impl_->backbufferValid = false;
     if (impl_->hwnd) {
         impl_->syncLayoutAndScrollBar();
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -6213,6 +6281,10 @@ void MarkdownPreview::setFonts(const ResolvedFonts& fonts) {
 
 void MarkdownPreview::setScrollCallback(std::function<void()> cb) {
     if (impl_) impl_->scrollCallback = std::move(cb);
+}
+
+void MarkdownPreview::setScrollMetricsCallback(std::function<void(bool userActivity)> cb) {
+    if (impl_) impl_->scrollMetricsCallback = std::move(cb);
 }
 
 void MarkdownPreview::setSourceLineCallback(std::function<void(int)> cb) {
@@ -6226,11 +6298,30 @@ double MarkdownPreview::scrollRatio() const {
     return std::clamp(static_cast<double>(impl_->scrollYPx / maxS), 0.0, 1.0);
 }
 
+float MarkdownPreview::scrollYPx() const {
+    return impl_ ? impl_->scrollYPx : 0.0f;
+}
+
+float MarkdownPreview::maxScrollPx() const {
+    return impl_ ? impl_->maxScrollPx() : 0.0f;
+}
+
+float MarkdownPreview::contentHeightPx() const {
+    return impl_ ? impl_->contentHeightPx : 0.0f;
+}
+
+float MarkdownPreview::viewportHeightPx() const {
+    return impl_ ? static_cast<float>(impl_->viewHeightPx) : 1.0f;
+}
+
 void MarkdownPreview::setScrollRatio(double ratio, bool animate) {
     if (!impl_) return;
     impl_->syncLayoutAndScrollBar();
     const float maxS = impl_->maxScrollPx();
     const double target = std::clamp(ratio, 0.0, 1.0) * static_cast<double>(maxS);
+    if (!animate && !impl_->smoothActive && std::abs(target - static_cast<double>(impl_->scrollYPx)) <= 0.5) {
+        return;
+    }
     if (animate) {
         impl_->smoothScrollTo(target, false, false);
         return;
@@ -6253,8 +6344,37 @@ void MarkdownPreview::onDpiChanged() {
     if (!impl_ || !impl_->hwnd) return;
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
+    impl_->backbufferValid = false;
     impl_->syncLayoutAndScrollBar();
     InvalidateRect(impl_->hwnd, nullptr, FALSE);
+}
+
+bool MarkdownPreview::blitBackbuffer(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const {
+    if (!impl_ || !impl_->hwnd || !destDc || w <= 0 || h <= 0) return false;
+    if (!impl_->backbufferValid || impl_->blocksDirty || impl_->reflowDirty) return false;
+    RECT rc{};
+    GetClientRect(impl_->hwnd, &rc);
+    const int curW = static_cast<int>(rc.right - rc.left);
+    const int curH = static_cast<int>(rc.bottom - rc.top);
+    if (curW <= 0 || curH <= 0 || impl_->backbufferW != curW || impl_->backbufferH != curH) return false;
+    if (std::abs(impl_->backbufferScrollY - impl_->scrollYPx) > 0.5f) return false;
+    HDC memDc = impl_->backbuffer.dc();
+    if (!memDc) return false;
+    if (srcX < 0) {
+        destX -= srcX;
+        w += srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        destY -= srcY;
+        h += srcY;
+        srcY = 0;
+    }
+    w = std::min(w, curW - srcX);
+    h = std::min(h, curH - srcY);
+    if (w <= 0 || h <= 0) return false;
+    GdiFlush();
+    return BitBlt(destDc, destX, destY, w, h, memDc, srcX, srcY, SRCCOPY) != FALSE;
 }
 
 // ---------------------------------------------------------------------------
@@ -6281,8 +6401,8 @@ public:
     }
 
     HANDLE eventHandle() const { return doneEvent_; }
-    PrintDocumentPackageCompletion completion() const { return completion_; }
-    HRESULT packageError() const { return packageError_; }
+    PrintDocumentPackageCompletion completion() const { return completion_.load(std::memory_order_acquire); }
+    HRESULT packageError() const { return packageError_.load(std::memory_order_acquire); }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -6326,8 +6446,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE PackageStatusUpdated(PrintDocumentPackageStatus* packageStatus) override {
         if (packageStatus) {
-            completion_ = packageStatus->Completion;
-            packageError_ = packageStatus->PackageStatus;
+            packageError_.store(packageStatus->PackageStatus, std::memory_order_release);
+            completion_.store(packageStatus->Completion, std::memory_order_release);
             if (packageStatus->Completion == PrintDocumentPackageCompletion_Completed ||
                 packageStatus->Completion == PrintDocumentPackageCompletion_Canceled ||
                 packageStatus->Completion == PrintDocumentPackageCompletion_Failed) {
@@ -6340,8 +6460,8 @@ public:
 private:
     std::atomic<ULONG> refs_{1};
     HANDLE doneEvent_ = nullptr;
-    PrintDocumentPackageCompletion completion_ = PrintDocumentPackageCompletion_InProgress;
-    HRESULT packageError_ = S_OK;
+    std::atomic<PrintDocumentPackageCompletion> completion_{PrintDocumentPackageCompletion_InProgress};
+    std::atomic<HRESULT> packageError_{S_OK};
 };
 
 std::wstring formatWin32ErrorMsg(DWORD code, bool english) {
@@ -6398,13 +6518,20 @@ bool validatePdfBuffer(const char* data, size_t size) {
 }
 
 bool replaceFileAtomically(const std::wstring& tempPath, const std::wstring& targetPath, bool english, std::wstring& errorOut) {
-    if (!MoveFileExW(tempPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD err = GetLastError();
-        DeleteFileW(tempPath.c_str());
-        errorOut = formatWin32ErrorMsg(err, english);
-        return false;
+    DWORD lastErr = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (MoveFileExW(tempPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        lastErr = GetLastError();
+        if (lastErr != ERROR_SHARING_VIOLATION && lastErr != ERROR_ACCESS_DENIED && lastErr != ERROR_LOCK_VIOLATION) {
+            break;
+        }
+        Sleep(static_cast<DWORD>(15 * (attempt + 1)));
     }
-    return true;
+    DeleteFileW(tempPath.c_str());
+    errorOut = formatWin32ErrorMsg(lastErr, english);
+    return false;
 }
 
 } // namespace
@@ -6554,12 +6681,30 @@ static std::vector<PdfPageSlice> computePdfPages(const MarkdownPreview::Impl& im
     return pages;
 }
 
+template <typename Fn>
+static Fn loadSystemProc(HMODULE mod, const char* name) {
+    if (!mod) return nullptr;
+    const FARPROC raw = GetProcAddress(mod, name);
+    Fn fn = nullptr;
+    if (raw) {
+        std::memcpy(&fn, &raw, sizeof(fn));
+    }
+    return fn;
+}
+
 static bool hasMicrosoftPrintToPdfPrinter() {
+    static HMODULE winspool = LoadLibraryExW(L"winspool.drv", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using OpenPrinterWFn = BOOL(WINAPI*)(LPWSTR, LPHANDLE, LPPRINTER_DEFAULTSW);
+    using ClosePrinterFn = BOOL(WINAPI*)(HANDLE);
+    static const auto openPrinter = loadSystemProc<OpenPrinterWFn>(winspool, "OpenPrinterW");
+    static const auto closePrinter = loadSystemProc<ClosePrinterFn>(winspool, "ClosePrinter");
+    if (!openPrinter || !closePrinter) return false;
+
     HANDLE printer = nullptr;
-    if (!OpenPrinterW(const_cast<LPWSTR>(L"Microsoft Print to PDF"), &printer, nullptr) || !printer) {
+    if (!openPrinter(const_cast<LPWSTR>(L"Microsoft Print to PDF"), &printer, nullptr) || !printer) {
         return false;
     }
-    ClosePrinter(printer);
+    closePrinter(printer);
     return true;
 }
 
@@ -6621,13 +6766,17 @@ static bool exportPdfViaD2DPrintControl(
     constexpr float kPrintableW = kPageW - kMarginX * 2.0f;
     constexpr float kPrintableH = kPageH - kMarginTop - kMarginBottom;
 
+    static HMODULE d3d11Mod = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static const auto createD3D11Device = loadSystemProc<PFN_D3D11_CREATE_DEVICE>(d3d11Mod, "D3D11CreateDevice");
+    if (!createD3D11Device) return false;
+
     ComPtr<ID3D11Device> d3dDevice;
     const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
         D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
         D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_9_1,
     };
-    HRESULT hr = D3D11CreateDevice(
+    HRESULT hr = createD3D11Device(
         nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
         d3dDevice.put(), nullptr, nullptr);

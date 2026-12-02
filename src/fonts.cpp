@@ -5,9 +5,12 @@
 #include <dwrite_1.h>
 #include <dwrite_2.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cwctype>
 #include <initializer_list>
+#include <mutex>
+#include <thread>
 
 namespace moying {
 namespace {
@@ -52,6 +55,56 @@ bool iless(std::wstring_view a, std::wstring_view b) {
         if (ca != cb) return ca < cb;
     }
     return a.size() < b.size();
+}
+
+bool istartsWith(std::wstring_view s, std::wstring_view prefix) {
+    if (s.size() < prefix.size()) return false;
+    return iequals(s.substr(0, prefix.size()), prefix);
+}
+
+bool icontains(std::wstring_view haystack, std::wstring_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) return false;
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        if (iequals(haystack.substr(i, needle.size()), needle)) return true;
+    }
+    return false;
+}
+
+// 识别面向编程与代码排版的专用等宽字体（与宋体/仿宋/Courier New 等通用或传统等宽字体区分）。
+bool isDedicatedCodeFamily(std::wstring_view name) {
+    static constexpr const wchar_t* kExactOrPrefix[] = {
+        L"Consolas",
+        L"JetBrains Mono",
+        L"JetBrainsMono",
+        L"Cascadia Code",
+        L"Cascadia Mono",
+        L"Fira Code",
+        L"Fira Mono",
+        L"FiraCode",
+        L"Source Code Pro",
+        L"Maple Mono",
+        L"Sarasa Mono",
+        L"Sarasa Term",
+        L"Sarasa Fixed",
+        L"Hack",
+        L"Iosevka",
+        L"Menlo",
+        L"Monaco",
+        L"SF Mono",
+        L"Inconsolata",
+        L"Cousine",
+        L"Anonymous Pro",
+        L"Input Mono",
+        L"Meslo",
+        L"Monaspace",
+        L"0xProto",
+        L"JuliaMono",
+        L"Lilex",
+    };
+    for (const wchar_t* entry : kExactOrPrefix) {
+        if (iequals(name, entry) || istartsWith(name, entry)) return true;
+    }
+    return icontains(name, L" Mono") || icontains(name, L" Code") || icontains(name, L"Nerd Font");
 }
 
 std::wstring readLocalizedName(IDWriteLocalizedStrings* names, const wchar_t* locale) {
@@ -102,13 +155,15 @@ bool isKnownExcludedSymbolFamily(std::wstring_view name) {
     return false;
 }
 
-// 判断字体是否为等宽字体：优先读取 DirectWrite 标记，若未标记（如部分连字编程字体）
-// 则回退比对 6 个宽窄差异明显的 ASCII 采样字形的设计前进宽度（容差 ≤ 2 设计单位）。
-bool detectMonospace(IDWriteFont* font, IDWriteFontFace* face) {
+// 通过 DirectWrite 快速判断是否为等宽字体（先查轻量标记，仅必要时惰性创建 FontFace 比对字形前进宽度）。
+bool detectMonospaceLazy(IDWriteFont* font, LocalComPtr<IDWriteFontFace>& face) {
     if (!font) return false;
     LocalComPtr<IDWriteFont1> font1;
     if (SUCCEEDED(font->QueryInterface(__uuidof(IDWriteFont1), reinterpret_cast<void**>(font1.put()))) && font1) {
         if (font1->IsMonospacedFont()) return true;
+    }
+    if (!face) {
+        font->CreateFontFace(face.put());
     }
     if (!face) return false;
     // Fallback check for ligature coding fonts that omit the OpenType isFixedPitch bit.
@@ -127,6 +182,60 @@ bool detectMonospace(IDWriteFont* font, IDWriteFontFace* face) {
         if (diff > 2) return false;
     }
     return true;
+}
+
+// 读取单个 IDWriteFontFamily 的规范族名（优先 en-US，剔除 '@' 竖排别名）
+std::wstring extractCanonicalFamilyName(IDWriteFontFamily* family, std::wstring* outEn = nullptr, std::wstring* outZh = nullptr) {
+    if (!family) return {};
+    LocalComPtr<IDWriteLocalizedStrings> names;
+    if (FAILED(family->GetFamilyNames(names.put())) || !names || names->GetCount() == 0) return {};
+
+    std::wstring enName = readLocalizedName(names.get(), L"en-us");
+    if (enName.empty()) enName = readLocalizedName(names.get(), L"en-US");
+    std::wstring zhName;
+    if (outZh) {
+        zhName = readLocalizedName(names.get(), L"zh-cn");
+        if (zhName.empty()) zhName = readLocalizedName(names.get(), L"zh-CN");
+        if (zhName.empty()) zhName = readLocalizedName(names.get(), L"zh-hans");
+        if (zhName.empty()) zhName = readLocalizedName(names.get(), L"zh-tw");
+    }
+
+    std::wstring firstName = readLocalizedName(names.get(), nullptr);
+    std::wstring canonical = !enName.empty() ? enName : firstName;
+    if (canonical.empty() || canonical[0] == L'@') return {};
+    if (outEn) *outEn = !enName.empty() ? std::move(enName) : canonical;
+    if (outZh) *outZh = !zhName.empty() ? std::move(zhName) : canonical;
+    return canonical;
+}
+
+// 按族名在系统字体集合中 O(1)/轻量直查，避免冷启动时触发全量字体文件扫描。
+std::wstring resolveFamilyDirect(IDWriteFontCollection* collection, const std::wstring& requested) {
+    if (!collection || requested.empty()) return {};
+
+    UINT32 index = 0;
+    BOOL exists = FALSE;
+    if (SUCCEEDED(collection->FindFamilyName(requested.c_str(), &index, &exists)) && exists) {
+        LocalComPtr<IDWriteFontFamily> family;
+        if (SUCCEEDED(collection->GetFontFamily(index, family.put())) && family) {
+            std::wstring canonical = extractCanonicalFamilyName(family.get());
+            if (!canonical.empty()) return canonical;
+        }
+    }
+
+    // 仅在直查未命中时回退扫描族名元数据（不创建 FontFace、不查字形），兼容手动配置的别名/本地化名
+    const UINT32 familyCount = collection->GetFontFamilyCount();
+    for (UINT32 i = 0; i < familyCount; ++i) {
+        LocalComPtr<IDWriteFontFamily> family;
+        if (FAILED(collection->GetFontFamily(i, family.put())) || !family) continue;
+        std::wstring enName;
+        std::wstring zhName;
+        std::wstring canonical = extractCanonicalFamilyName(family.get(), &enName, &zhName);
+        if (canonical.empty()) continue;
+        if (iequals(canonical, requested) || iequals(enName, requested) || iequals(zhName, requested)) {
+            return canonical;
+        }
+    }
+    return {};
 }
 
 // 检测字体是否内置 OpenType MATH 表，用于识别专业数学排版字体。
@@ -200,6 +309,121 @@ uint32_t decodeUtf16(std::wstring_view text, size_t idx, size_t& step) {
 
 std::vector<InstalledFontInfo> g_fontCache;
 bool g_fontCacheReady = false;
+std::wstring g_cachedSysDefaultFont;
+bool g_sysDefaultFontCached = false;
+
+std::mutex g_prewarmMutex;
+std::vector<InstalledFontInfo> g_prewarmedCatalog;
+uint64_t g_catalogGen = 1;
+uint64_t g_prewarmGen = 0;
+bool g_prewarmReady = false;
+std::atomic<bool> g_prewarmRunning{false};
+std::atomic<bool> g_prewarmCancel{false};
+std::thread g_prewarmThread;
+
+const std::wstring& cachedSystemDefaultFontFamily() {
+    if (!g_sysDefaultFontCached) {
+        g_cachedSysDefaultFont = readSystemDefaultFontFamily();
+        g_sysDefaultFontCached = true;
+    }
+    return g_cachedSysDefaultFont;
+}
+
+std::vector<InstalledFontInfo> enumerateSystemFontsInternal(const std::atomic<bool>* cancelFlag) {
+    std::vector<InstalledFontInfo> result;
+    LocalComPtr<IDWriteFactory> factory;
+    if (FAILED(DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED,
+            __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(factory.put()))) || !factory) {
+        return result;
+    }
+
+    LocalComPtr<IDWriteFontCollection> collection;
+    if (FAILED(factory->GetSystemFontCollection(collection.put(), FALSE)) || !collection) {
+        return result;
+    }
+
+    const UINT32 familyCount = collection->GetFontFamilyCount();
+    result.reserve(familyCount);
+
+    for (UINT32 i = 0; i < familyCount; ++i) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            result.clear();
+            return result;
+        }
+        LocalComPtr<IDWriteFontFamily> family;
+        if (FAILED(collection->GetFontFamily(i, family.put())) || !family) continue;
+
+        std::wstring enName;
+        std::wstring zhName;
+        std::wstring canonical = extractCanonicalFamilyName(family.get(), &enName, &zhName);
+        if (canonical.empty()) continue;
+
+        LocalComPtr<IDWriteFont> font;
+        if (FAILED(family->GetFirstMatchingFont(
+                DWRITE_FONT_WEIGHT_REGULAR,
+                DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                font.put())) || !font) {
+            if (family->GetFontCount() == 0 || FAILED(family->GetFont(0, font.put())) || !font) {
+                continue;
+            }
+        }
+
+        InstalledFontInfo info{};
+        info.familyName = std::move(canonical);
+        info.displayEn = std::move(enName);
+        info.displayZh = std::move(zhName);
+        info.isSymbolOnly = (font->IsSymbolFont() != FALSE) || isKnownExcludedSymbolFamily(info.familyName);
+
+        if (info.isSymbolOnly) {
+            result.push_back(std::move(info));
+            continue;
+        }
+
+        // Check actual Unicode coverage directly via DirectWrite
+        info.supportsLatin = hasChar(font.get(), 'A') && hasChar(font.get(), 'g') && hasChar(font.get(), '0');
+        info.supportsCjk = hasChar(font.get(), 0x4E2D) && hasChar(font.get(), 0x6587) && hasChar(font.get(), 0x6C38); // 中文永
+
+        LocalComPtr<IDWriteFontFace> face;
+        if (info.supportsLatin && hasChar(font.get(), '{') && hasChar(font.get(), '_')) {
+            info.isMonospace = detectMonospaceLazy(font.get(), face);
+            info.isDedicatedCode = info.isMonospace && isDedicatedCodeFamily(info.familyName);
+        }
+
+        // Math symbol coverage check (Greek + standard operators); only open FontFace for MATH table if math glyphs exist
+        static constexpr uint32_t kMathProbes[] = {
+            0x03B1, // α
+            0x03C0, // π
+            0x2211, // ∑
+            0x222B, // ∫
+            0x221A, // √
+            0x221E, // ∞
+            0x2264, // ≤
+            0x2248, // ≈
+            0x2212, // −
+        };
+        int mathHits = 0;
+        for (uint32_t cp : kMathProbes) {
+            if (hasChar(font.get(), cp)) ++mathHits;
+        }
+        if (mathHits >= 2) {
+            if (!face) {
+                font->CreateFontFace(face.put());
+            }
+            info.isOpenTypeMath = detectOpenTypeMath(face.get());
+        }
+        info.supportsMathSymbols = info.isOpenTypeMath || (info.supportsLatin && mathHits >= 4);
+
+        result.push_back(std::move(info));
+    }
+
+    std::sort(result.begin(), result.end(), [](const InstalledFontInfo& a, const InstalledFontInfo& b) {
+        return iless(a.familyName, b.familyName);
+    });
+    return result;
+}
 
 std::string wideToUtf8Local(std::wstring_view w) {
     if (w.empty()) return {};
@@ -237,110 +461,29 @@ const wchar_t* fontCategoryLabel(FontCategory category, bool englishUi) {
 }
 
 // 通过 DirectWrite 枚举已安装系统字体：提取中英文族名、排除 '@' 竖排与纯符号字体，
-// 并实时探测拉丁/CJK 字形覆盖、等宽特性、OpenType MATH 表与常用数学符号支持情况。
+// 并按需惰性探测拉丁/CJK 字形覆盖、等宽特性、OpenType MATH 表与常用数学符号支持情况。
 std::vector<InstalledFontInfo> enumerateSystemFonts() {
-    std::vector<InstalledFontInfo> result;
-    LocalComPtr<IDWriteFactory> factory;
-    if (FAILED(DWriteCreateFactory(
-            DWRITE_FACTORY_TYPE_SHARED,
-            __uuidof(IDWriteFactory),
-            reinterpret_cast<IUnknown**>(factory.put()))) || !factory) {
-        return result;
-    }
-
-    LocalComPtr<IDWriteFontCollection> collection;
-    if (FAILED(factory->GetSystemFontCollection(collection.put(), FALSE)) || !collection) {
-        return result;
-    }
-
-    const UINT32 familyCount = collection->GetFontFamilyCount();
-    result.reserve(familyCount);
-
-    for (UINT32 i = 0; i < familyCount; ++i) {
-        LocalComPtr<IDWriteFontFamily> family;
-        if (FAILED(collection->GetFontFamily(i, family.put())) || !family) continue;
-
-        LocalComPtr<IDWriteLocalizedStrings> names;
-        if (FAILED(family->GetFamilyNames(names.put())) || !names || names->GetCount() == 0) continue;
-
-        std::wstring enName = readLocalizedName(names.get(), L"en-us");
-        if (enName.empty()) enName = readLocalizedName(names.get(), L"en-US");
-        std::wstring zhName = readLocalizedName(names.get(), L"zh-cn");
-        if (zhName.empty()) zhName = readLocalizedName(names.get(), L"zh-CN");
-        if (zhName.empty()) zhName = readLocalizedName(names.get(), L"zh-hans");
-        if (zhName.empty()) zhName = readLocalizedName(names.get(), L"zh-tw");
-
-        std::wstring firstName = readLocalizedName(names.get(), nullptr);
-        std::wstring canonical = !enName.empty() ? enName : firstName;
-        if (canonical.empty() || canonical[0] == L'@') continue;
-        if (enName.empty()) enName = canonical;
-        if (zhName.empty()) zhName = canonical;
-
-        LocalComPtr<IDWriteFont> font;
-        if (FAILED(family->GetFirstMatchingFont(
-                DWRITE_FONT_WEIGHT_REGULAR,
-                DWRITE_FONT_STRETCH_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                font.put())) || !font) {
-            if (family->GetFontCount() == 0 || FAILED(family->GetFont(0, font.put())) || !font) {
-                continue;
-            }
-        }
-
-        InstalledFontInfo info{};
-        info.familyName = std::move(canonical);
-        info.displayEn = std::move(enName);
-        info.displayZh = std::move(zhName);
-        info.isSymbolOnly = (font->IsSymbolFont() != FALSE) || isKnownExcludedSymbolFamily(info.familyName);
-
-        // Check actual Unicode coverage directly via DirectWrite
-        info.supportsLatin = !info.isSymbolOnly &&
-            hasChar(font.get(), 'A') && hasChar(font.get(), 'g') && hasChar(font.get(), '0');
-        info.supportsCjk = !info.isSymbolOnly &&
-            hasChar(font.get(), 0x4E2D) && hasChar(font.get(), 0x6587) && hasChar(font.get(), 0x6C38); // 中文永
-
-        LocalComPtr<IDWriteFontFace> face;
-        font->CreateFontFace(face.put());
-
-        info.isOpenTypeMath = detectOpenTypeMath(face.get());
-        if (info.supportsLatin && hasChar(font.get(), '{') && hasChar(font.get(), '_')) {
-            info.isMonospace = detectMonospace(font.get(), face.get());
-        }
-
-        // Math symbol coverage check (Greek + standard operators)
-        if (!info.isSymbolOnly) {
-            static constexpr uint32_t kMathProbes[] = {
-                0x03B1, // α
-                0x03C0, // π
-                0x2211, // ∑
-                0x222B, // ∫
-                0x221A, // √
-                0x221E, // ∞
-                0x2264, // ≤
-                0x2248, // ≈
-                0x2212, // −
-            };
-            int mathHits = 0;
-            for (uint32_t cp : kMathProbes) {
-                if (hasChar(font.get(), cp)) ++mathHits;
-            }
-            info.supportsMathSymbols = info.isOpenTypeMath || (info.supportsLatin && mathHits >= 4);
-        }
-
-        result.push_back(std::move(info));
-    }
-
-    std::sort(result.begin(), result.end(), [](const InstalledFontInfo& a, const InstalledFontInfo& b) {
-        return iless(a.familyName, b.familyName);
-    });
-    return result;
+    return enumerateSystemFontsInternal(nullptr);
 }
 
-// 进程级系统字体目录懒加载缓存，避免反复调用 DirectWrite 全量扫描。
+// 进程级系统字体目录懒加载缓存：若后台预热已完成则零耗时接管，否则同步扫描。
 const std::vector<InstalledFontInfo>& cachedSystemFonts() {
     if (!g_fontCacheReady) {
-        g_fontCache = enumerateSystemFonts();
-        g_fontCacheReady = true;
+        bool adopted = false;
+        {
+            std::lock_guard<std::mutex> lock(g_prewarmMutex);
+            if (g_prewarmReady && g_prewarmGen == g_catalogGen) {
+                g_fontCache = std::move(g_prewarmedCatalog);
+                g_prewarmedCatalog.clear();
+                g_prewarmReady = false;
+                g_fontCacheReady = true;
+                adopted = true;
+            }
+        }
+        if (!adopted) {
+            g_fontCache = enumerateSystemFontsInternal(nullptr);
+            g_fontCacheReady = true;
+        }
     }
     return g_fontCache;
 }
@@ -348,6 +491,52 @@ const std::vector<InstalledFontInfo>& cachedSystemFonts() {
 void invalidateSystemFontCache() {
     g_fontCache.clear();
     g_fontCacheReady = false;
+    g_cachedSysDefaultFont.clear();
+    g_sysDefaultFontCached = false;
+    std::lock_guard<std::mutex> lock(g_prewarmMutex);
+    ++g_catalogGen;
+    g_prewarmedCatalog.clear();
+    g_prewarmReady = false;
+}
+
+void prewarmSystemFontsAsync() {
+    if (g_fontCacheReady || g_prewarmRunning.load(std::memory_order_acquire)) return;
+    uint64_t targetGen = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_prewarmMutex);
+        if (g_prewarmReady && g_prewarmGen == g_catalogGen) return;
+        targetGen = g_catalogGen;
+    }
+    if (g_prewarmThread.joinable()) {
+        g_prewarmThread.join();
+    }
+    g_prewarmCancel.store(false, std::memory_order_release);
+    g_prewarmRunning.store(true, std::memory_order_release);
+    try {
+        g_prewarmThread = std::thread([targetGen]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            auto scanned = enumerateSystemFontsInternal(&g_prewarmCancel);
+            if (!g_prewarmCancel.load(std::memory_order_acquire) && !scanned.empty()) {
+                std::lock_guard<std::mutex> lock(g_prewarmMutex);
+                if (targetGen == g_catalogGen) {
+                    g_prewarmedCatalog = std::move(scanned);
+                    g_prewarmGen = targetGen;
+                    g_prewarmReady = true;
+                }
+            }
+            g_prewarmRunning.store(false, std::memory_order_release);
+        });
+    } catch (...) {
+        g_prewarmRunning.store(false, std::memory_order_release);
+    }
+}
+
+void shutdownSystemFontPrewarm() {
+    g_prewarmCancel.store(true, std::memory_order_release);
+    if (g_prewarmThread.joinable()) {
+        g_prewarmThread.join();
+    }
+    g_prewarmRunning.store(false, std::memory_order_release);
 }
 
 // 按用途类别（中文/英文/代码/数学）过滤可用字体并按内置推荐表排序：
@@ -413,11 +602,13 @@ std::vector<const InstalledFontInfo*> fontsForCategory(
     }
     case FontCategory::Code: {
         static constexpr std::initializer_list<const wchar_t*> kCodePref = {
-            L"JetBrains Mono", L"Cascadia Code", L"Cascadia Mono", L"Fira Code",
-            L"Consolas", L"Source Code Pro", L"Maple Mono", L"Sarasa Mono SC",
+            L"Consolas", L"JetBrains Mono", L"Cascadia Code", L"Cascadia Mono", L"Fira Code",
+            L"Source Code Pro", L"Maple Mono", L"Sarasa Mono SC", L"Menlo", L"Monaco",
             L"Hack", L"Iosevka", L"DejaVu Sans Mono", L"Ubuntu Mono", L"Courier New", L"Lucida Console",
         };
         std::sort(out.begin(), out.end(), [](const InstalledFontInfo* a, const InstalledFontInfo* b) {
+            // Dedicated coding fonts ALWAYS appear ahead of general/CJK monospace fonts
+            if (a->isDedicatedCode != b->isDedicatedCode) return a->isDedicatedCode;
             const int ra = rankInList(a->familyName, kCodePref);
             const int rb = rankInList(b->familyName, kCodePref);
             if (ra != rb) return ra < rb;
@@ -523,6 +714,27 @@ int matchFontPreset(const FontConfig& config, const std::vector<InstalledFontInf
     return -1;
 }
 
+// 探测系统默认代码字体：优先 Consolas，未安装时回退至 Courier New。
+const wchar_t* defaultCodeFontFamily() {
+    static const wchar_t* kDefaultCode = []() -> const wchar_t* {
+        HDC dc = GetDC(nullptr);
+        bool hasConsolas = false;
+        if (dc) {
+            LOGFONTW lf{};
+            lf.lfCharSet = DEFAULT_CHARSET;
+            wcsncpy_s(lf.lfFaceName, LF_FACESIZE, L"Consolas", _TRUNCATE);
+            auto proc = [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) -> int {
+                *reinterpret_cast<bool*>(lp) = true;
+                return 0;
+            };
+            EnumFontFamiliesExW(dc, &lf, proc, reinterpret_cast<LPARAM>(&hasConsolas), 0);
+            ReleaseDC(nullptr, dc);
+        }
+        return hasConsolas ? L"Consolas" : L"Courier New";
+    }();
+    return kDefaultCode;
+}
+
 // 探测系统默认数学字体：优先 Cambria Math，未安装时回退至 Segoe UI Symbol。
 const wchar_t* defaultMathFontFamily() {
     static const wchar_t* kDefaultMath = []() -> const wchar_t* {
@@ -546,7 +758,7 @@ const wchar_t* defaultMathFontFamily() {
 
 // 将用户字体配置解析为最终生效字体族；空配置或本机缺失的字体均安全回退到系统默认字体。
 ResolvedFonts resolveFontConfig(const FontConfig& config, const std::vector<InstalledFontInfo>& catalog) {
-    const std::wstring sysDefault = readSystemDefaultFontFamily();
+    const std::wstring& sysDefault = cachedSystemDefaultFontFamily();
     auto resolveOne = [&](const std::wstring& requested, const std::wstring& fallback) -> std::wstring {
         if (requested.empty()) return fallback;
         if (const auto* info = findInstalled(catalog, requested)) {
@@ -558,13 +770,46 @@ ResolvedFonts resolveFontConfig(const FontConfig& config, const std::vector<Inst
     ResolvedFonts out{};
     out.zh = resolveOne(config.zh, sysDefault);
     out.en = resolveOne(config.en, sysDefault);
-    out.code = resolveOne(config.code, sysDefault);
+    out.code = resolveOne(config.code, defaultCodeFontFamily());
     out.math = resolveOne(config.math, defaultMathFontFamily());
     return out;
 }
 
+// 快速解析字体配置：全默认时零 DirectWrite 扫描；有自定义字体时仅直查对应 1–4 个字体族，
+// 避免在冷启动路径触发全系统字体文件枚举。
 ResolvedFonts resolveFontConfig(const FontConfig& config) {
-    return resolveFontConfig(config, cachedSystemFonts());
+    const std::wstring& sysDefault = cachedSystemDefaultFontFamily();
+    const wchar_t* defCode = defaultCodeFontFamily();
+    const wchar_t* defMath = defaultMathFontFamily();
+
+    if (config.isAllDefault()) {
+        return ResolvedFonts{sysDefault, sysDefault, defCode, defMath};
+    }
+    if (g_fontCacheReady) {
+        return resolveFontConfig(config, g_fontCache);
+    }
+
+    LocalComPtr<IDWriteFactory> factory;
+    LocalComPtr<IDWriteFontCollection> collection;
+    if (SUCCEEDED(DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED,
+            __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(factory.put()))) && factory) {
+        factory->GetSystemFontCollection(collection.put(), FALSE);
+    }
+
+    auto resolveDirect = [&](const std::wstring& requested, const std::wstring& fallback) -> std::wstring {
+        if (requested.empty() || !collection) return fallback;
+        std::wstring matched = resolveFamilyDirect(collection.get(), requested);
+        return matched.empty() ? fallback : matched;
+    };
+
+    ResolvedFonts out{};
+    out.zh = resolveDirect(config.zh, sysDefault);
+    out.en = resolveDirect(config.en, sysDefault);
+    out.code = resolveDirect(config.code, defCode);
+    out.math = resolveDirect(config.math, defMath);
+    return out;
 }
 
 // 生成 Scintilla 复合字体规格（"primary|cjk"），当主字体与中文字体相同时去重。

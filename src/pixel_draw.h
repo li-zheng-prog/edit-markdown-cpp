@@ -1,6 +1,7 @@
 #pragma once
 // Pixel / Material You 抗锯齿 UI 绘制库：封装 GDI+ 离屏缓存、同心连续圆角控件、矢量图标与混排文字渲染。
 #include <windows.h>
+#include <cstdint>
 #include <string_view>
 #include <vector>
 #include "apple_corners.h"
@@ -55,11 +56,21 @@ public:
         int srcW, int srcH, BYTE opacity) const;
     void compositeSubRectOnto(HDC destDc, const RECT& clipDest, int destX, int destY,
         int srcX, int srcY, int srcW, int srcH, BYTE opacity) const;
+    void drawScaledFrom(const CachedBuffer& src, int srcW, int srcH,
+        float dstX, float dstY, float dstW, float dstH);
+    bool blitSubRectTo(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const;
+    void applyGaussianBlur(int w, int h, float sigma, float vibrancy = 1.0f);
+    void* gdipBitmap() const { return gdipBitmap_; }
+    bool presentLayered(HWND hwnd, POINT screenPos, SIZE size, BYTE opacity = 255);
     void present(HDC targetDc, const RECT& dirtyRect, bool forceOpaqueTopRow = false);
     void reset();
     bool hasContent() const { return memDc_ != nullptr && bitmap_ != nullptr; }
+    bool canDirectPixelWrite() const { return bits_ != nullptr && fastPixelDirect_; }
+    void clearTransparentFast(const RECT& r);
 
 private:
+    void deactivateContext();
+
     HDC memDc_ = nullptr;
     HBITMAP bitmap_ = nullptr;
     HBITMAP oldBitmap_ = nullptr;
@@ -69,6 +80,15 @@ private:
     int capW_ = 0;
     int capH_ = 0;
     bool alphaAware_ = false;
+    bool fastPixelDirect_ = false;
+    RECT activeDirtyRect_{};
+    HDC prevActiveDc_ = nullptr;
+    void* prevActiveGraphics_ = nullptr;
+    bool prevActiveAlphaAware_ = false;
+    CachedBuffer* prevActiveBuffer_ = nullptr;
+    bool savedPrevActive_ = false;
+    std::vector<uint32_t> blurScratchA_;
+    std::vector<uint32_t> blurScratchB_;
 };
 
 class ScopedClip {
@@ -96,6 +116,8 @@ enum class Icon {
     ViewSplit,
     ViewEditor,
     ViewPreview,
+    Heading1,
+    Heading2,
     Bold,
     Italic,
     Code,
@@ -119,6 +141,9 @@ enum class Icon {
     Minus,
     ChevronLeft,
     ChevronRight,
+    ChevronDown,
+    ChevronUp,
+    MoreHoriz,
     Reset,
 };
 
@@ -156,12 +181,23 @@ void fillSolid(HDC dc, const RECT& r, COLORREF color);
 void fillSolidAlpha(HDC dc, const RECT& r, COLORREF color, BYTE alpha);
 void fillRoundRect(HDC dc, const RECT& r, float radius, COLORREF fill);
 void fillRoundRectAlpha(HDC dc, const RECT& r, float radius, COLORREF fill, BYTE fillAlpha);
+void fillRoundRectRadii(HDC dc, const RECT& r, float rTL, float rTR, float rBR, float rBL,
+    COLORREF fill, BYTE fillAlpha = 255);
+void fillRoundRectRadiiF(HDC dc, float x, float y, float w, float h,
+    float rTL, float rTR, float rBR, float rBL, COLORREF fill, BYTE fillAlpha = 255);
 void strokeRoundRect(HDC dc, const RECT& r, float radius, COLORREF stroke, float strokeWidth = 1.0f);
 void fillStrokeRoundRect(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF stroke, float strokeWidth = 1.0f);
 void fillStrokeRoundRectAlpha(HDC dc, const RECT& r, float radius, COLORREF fill, BYTE fillAlpha,
     COLORREF stroke, BYTE strokeAlpha, float strokeWidth = 1.0f);
 void fillCircle(HDC dc, float cx, float cy, float radius, COLORREF fill);
+void fillCircleAlpha(HDC dc, float cx, float cy, float radius, COLORREF fill, BYTE fillAlpha);
 void strokeCircle(HDC dc, float cx, float cy, float radius, COLORREF stroke, float strokeWidth = 1.5f);
+
+// Chrome / modern browser attached tab shape: Apple continuous squircle top corners + concave outward bottom feet.
+// Pass bottomOverlapPx > 0 to bridge seamlessly over a workspace card's top rim below `r.bottom`.
+void drawBrowserTab(HDC dc, const RECT& r, float topRadius, float footRadius,
+    COLORREF fill, COLORREF stroke, BYTE strokeAlpha, float strokeWidth = 1.0f,
+    float bottomOverlapPx = 0.0f, BYTE fillAlpha = 255);
 
 // Apple Continuous-Corner Tonal Card with smooth squircle rim
 void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outline, bool dark);
@@ -169,11 +205,20 @@ void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outli
 // Apple Elevated Floating Surface (multi-layer soft ambient shadow + continuous-corner card + crisp rim)
 void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outline, bool dark, int dpi);
 
+// Apple Frosted Glass Floating Surface (soft shadow + anti-aliased Gaussian-blurred backdrop + glass tint & specular rim)
+// glassMix: 0 = collapsed solid primary pill, 1 = full frosted glass island (smoothly interpolates shadow, sheen & bevel).
+void drawFrostedGlassSurface(HDC dc, const RECT& r, float radius,
+    const CachedBuffer& blurredBackdrop, float backdropOriginX, float backdropOriginY,
+    COLORREF tintColor, BYTE tintAlpha, COLORREF outline, bool dark, int dpi,
+    float glassMix = 1.0f, COLORREF shadowTint = RGB(15, 23, 42));
+
 // Material Symbols Rounded vector icon rendered in anti-aliased GDI+
 void drawIcon(HDC dc, const RECT& bounds, Icon icon, COLORREF color, float strokeWidth = 1.75f, BYTE alpha = 255);
 
 // Crisp ClearType text rendering on double-buffered HDC
 void drawText(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, HFONT font,
+    UINT format = DT_SINGLELINE | DT_VCENTER | DT_LEFT, bool useUiMixedFonts = true);
+void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, BYTE alpha, HFONT font,
     UINT format = DT_SINGLELINE | DT_VCENTER | DT_LEFT, bool useUiMixedFonts = true);
 int measureTextWidth(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts = true);
 

@@ -51,6 +51,7 @@ enum class HotkeyAction : int {
     ToggleTheme,
     ToggleWordWrap,
     ToggleSyncScroll,
+    ToggleLineWidth,
     // Editing
     Redo,
     PastePlain,

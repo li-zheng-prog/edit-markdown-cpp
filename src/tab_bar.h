@@ -10,6 +10,7 @@ namespace moying {
 // 标签栏交互命中区域类型
 enum class TabHitPart {
     None,
+    DropdownButton,
     TabBody,
     TabClose,
     NewTabButton,
@@ -37,8 +38,14 @@ struct TabBarMetrics {
     int minTabWidth = 120;
     int maxTabWidth = 216;
     int newBtnSize = 34;
+    int newBtnGap = -1;      // < 0 defaults to tabGap
+    int dropdownBtnSize = 0; // 0 disables the leading dropdown button
+    int dropdownBtnGap = 0;
     int scrollBtnWidth = 26;
     int scrollBtnGap = 4;
+    int overflowControlGap = -1; // < 0 preserves legacy dropdownBtnGap / max(tabGap, scrollBtnGap) in overflow mode
+    int buttonTopInset = -1;     // < 0 centers buttons vertically in bounds; >= 0 aligns buttons at bounds.top + buttonTopInset
+    int contentBottomInset = 0;  // Bottom attachment skirt height excluded when vertically centering tab content / close button
     int closeBtnSize = 20;
     int closeRightPad = 7;
 };
@@ -53,11 +60,12 @@ struct TabSlotLayout {
 
 // 标签栏整体布局计算结果
 struct TabBarLayout {
+    RECT dropdownBtnRect{};
     RECT viewportRect{};
     RECT scrollLeftRect{};
     RECT scrollRightRect{};
     RECT newBtnRect{};
-    RECT stripRect{}; // Occupied interactive span (scroll arrows + viewport + '+' button)
+    RECT stripRect{}; // Occupied interactive span (dropdown + scroll arrows + viewport + '+' button)
     std::vector<TabSlotLayout> tabs;
     bool overflowing = false;
     int totalContentWidth = 0;

@@ -28,18 +28,27 @@ public:
     void setMarkdown(std::string_view utf8);
     void setTheme(const MaterialPalette& palette);
     void setEnglishUi(bool english);
+    void setLimitLineWidth(bool limit);
     void setFontSizePt(int pt);
     void setFonts(const ResolvedFonts& fonts);
     void setScrollCallback(std::function<void()> cb);
+    void setScrollMetricsCallback(std::function<void(bool userActivity)> cb);
     void setSourceLineCallback(std::function<void(int)> cb);
 
     // Normalized vertical scroll position in [0.0, 1.0].
     double scrollRatio() const;
+    float scrollYPx() const;
+    float maxScrollPx() const;
+    float contentHeightPx() const;
+    float viewportHeightPx() const;
     void setScrollRatio(double ratio, bool animate = false);
     void resetScroll();
 
     // Notify after Per-Monitor DPI changes so Direct2D target & layout rescale cleanly.
     void onDpiChanged();
+
+    // Fast copy from the already-rendered preview backbuffer (returns false if uninitialized/dirty).
+    bool blitBackbuffer(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const;
 
 private:
     struct Impl;

@@ -978,6 +978,7 @@ HRESULT ScintillaWin::CreateSwapChain(HWND hwnd) {
 }
 
 void ScintillaWin::EnsureRenderTarget(HDC hdc) {
+	bool created = false;
 	if (!targets.valid) {
 		DropRenderTarget();
 		targets.valid = true;
@@ -987,11 +988,20 @@ void ScintillaWin::EnsureRenderTarget(HDC hdc) {
 		// Pixmaps were created to be compatible with previous render target so
 		// need to be recreated.
 		DropGraphics();
+		created = true;
 	}
 
 	if ((technology == Technology::DirectWriteDC) && targets.pDCRT) {	// DC RenderTarget needs binding
 		const RECT rcWindow = GetClientRect(MainHWND());
-		const HRESULT hr = targets.pDCRT->BindDC(hdc, &rcWindow);
+		HRESULT hr = targets.pDCRT->BindDC(hdc, &rcWindow);
+		if (FAILED(hr) && !created) {
+			DropRenderTarget();
+			CreateRenderTarget();
+			DropGraphics();
+			if (targets.pDCRT) {
+				hr = targets.pDCRT->BindDC(hdc, &rcWindow);
+			}
+		}
 		if (FAILED(hr)) {
 			Platform::DebugPrintf("BindDC failed 0x%lx\n", hr);
 			DropRenderTarget();
@@ -1251,27 +1261,37 @@ bool ScintillaWin::PaintDC(HDC hdc) {
 		// with committed resources by refreshing the style data first.
 		RefreshStyleData();
 
+		if (technology == Technology::DirectWriteDC) {
+			const RECT rcWindow = GetClientRect(MainHWND());
+			if ((rcWindow.right <= rcWindow.left) || (rcWindow.bottom <= rcWindow.top)) {
+				return true;
+			}
+		}
+
 		EnsureRenderTarget(hdc);
-		if (ID2D1RenderTarget *pRenderTarget = targets.RenderTarget()) {
-			AutoSurface surfaceWindow(pRenderTarget, this);
-			if (surfaceWindow) {
-				SetRenderingParams(surfaceWindow);
-				pRenderTarget->BeginDraw();
-				Paint(surfaceWindow, rcPaint);
-				surfaceWindow->Release();
-				const HRESULT hr = pRenderTarget->EndDraw();
-				if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-					DropRenderTarget();
-					return false;
-				}
-				if ((technology == Technology::DirectWrite1) && pDXGISwapChain) {
-					const DXGI_PRESENT_PARAMETERS parameters{};
-					const HRESULT hrPresent = pDXGISwapChain->Present1(1, 0, &parameters);
-					if (FAILED(hrPresent)) {
-						DropRenderTarget();
-						return false;
-					}
-				}
+		ID2D1RenderTarget *pRenderTarget = targets.RenderTarget();
+		if (!pRenderTarget) {
+			return false;
+		}
+		AutoSurface surfaceWindow(pRenderTarget, this);
+		if (!surfaceWindow) {
+			return false;
+		}
+		SetRenderingParams(surfaceWindow);
+		pRenderTarget->BeginDraw();
+		Paint(surfaceWindow, rcPaint);
+		surfaceWindow->Release();
+		const HRESULT hr = pRenderTarget->EndDraw();
+		if (FAILED(hr)) {
+			DropRenderTarget();
+			return false;
+		}
+		if ((technology == Technology::DirectWrite1) && pDXGISwapChain) {
+			const DXGI_PRESENT_PARAMETERS parameters{};
+			const HRESULT hrPresent = pDXGISwapChain->Present1(1, 0, &parameters);
+			if (FAILED(hrPresent)) {
+				DropRenderTarget();
+				return false;
 			}
 		}
 #endif
@@ -2851,6 +2871,9 @@ void ScintillaWin::ChangeScrollPos(int barType, Sci::Position pos) {
 }
 
 void ScintillaWin::SetVerticalScrollPos() {
+	if (!verticalScrollBarVisible) {
+		return;
+	}
 	ChangeScrollPos(SB_VERT, CurrentScrollPixelPos());
 }
 
@@ -2901,9 +2924,13 @@ bool ScintillaWin::ModifyScrollBars(Sci::Line /* nMax */, Sci::Line nPage) {
 		std::min<Sci::Position>(std::max<Sci::Position>(0, totalPx64 - 1), INT_MAX - 1));
 	unsigned int vertPagePx = static_cast<unsigned int>(pagePx);
 	if (!verticalScrollBarVisible) {
-		vertPagePx = static_cast<unsigned int>(vertEndPreferredPx + 1);
-	}
-	if (ChangeScrollRange(SB_VERT, 0, vertEndPreferredPx, vertPagePx)) {
+		if ((::GetWindowLongPtr(MainHWND(), GWL_STYLE) & WS_VSCROLL) != 0) {
+			vertPagePx = static_cast<unsigned int>(vertEndPreferredPx + 1);
+			if (ChangeScrollRange(SB_VERT, 0, vertEndPreferredPx, vertPagePx)) {
+				modified = true;
+			}
+		}
+	} else if (ChangeScrollRange(SB_VERT, 0, vertEndPreferredPx, vertPagePx)) {
 		modified = true;
 	}
 	const HorizontalScrollRange range = GetHorizontalScrollRange();

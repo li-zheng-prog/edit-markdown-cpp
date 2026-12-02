@@ -1,5 +1,5 @@
 #pragma once
-// 主应用窗口与核心控制器：统筹无边框 Pixel 顶栏、多标签管理、双栏卡片（左预览/右语法）、设置页、动画与快捷键调度。
+// 主应用窗口与核心控制器：统筹无边框一体化顶栏（多标签与窗口控制）、双栏卡片（左预览/右语法）、设置页、动画与快捷键调度。
 #include <windows.h>
 #include <cstdint>
 #include <memory>
@@ -12,6 +12,7 @@
 #include "markdown.h"
 #include "pixel_draw.h"
 #include "preview_view.h"
+#include "single_instance.h"
 #include "tab_bar.h"
 #include "theme.h"
 
@@ -23,7 +24,7 @@ public:
     explicit Application(HINSTANCE instance);
     ~Application();
     // 注册窗口类、创建主窗口、加载初始文档并进入 Win32 消息循环
-    int run(int show, const std::vector<std::wstring>& initialFiles = {});
+    int run(int show, const std::vector<std::wstring>& initialFiles = {}, SingleInstanceLock startupLock = {});
 
 private:
     // 单个已打开标签页的文档与视图状态快照
@@ -44,6 +45,32 @@ private:
         std::wstring cachedLabel;
         int cachedDpi = 0;
         int cachedLabelW = 0;
+        // Bidirectional smooth tab open/resize animation state
+        double animScale = 1.0;
+        double animScaleVel = 0.0;
+        double animWidth = -1.0;
+        double animWidthVel = 0.0;
+    };
+
+    // 正在关闭中的幽灵标签动画槽位（文档已立即释放，仅视觉平滑收窄淡出）
+    struct ClosingTabAnim {
+        uint64_t beforeTabId = 0;
+        std::wstring label;
+        bool wasActive = false;
+        bool dirty = false;
+        double startWidth = 0.0;
+        double animScale = 1.0;
+        double animVel = 0.0;
+        RECT rect{};
+        RECT closeRect{};
+    };
+
+    // 顶部下拉控制面板内的操作按钮磁贴布局项
+    struct DropdownTileItem {
+        UINT id = 0;
+        RECT rect{};
+        px::Icon icon = px::Icon::None;
+        bool primaryTone = false;
     };
 
     // 已关闭标签页的恢复记录（支持 Ctrl+Shift+T 撤销关闭）
@@ -97,6 +124,7 @@ private:
         std::wstring displayName; // localized label
         std::wstring subLabel;    // optional secondary label
         bool isOpenTypeMath = false;
+        bool isDedicatedCode = false;
         bool selected = false;
         UINT id = 0;
         RECT rowRect{};
@@ -114,15 +142,39 @@ private:
         int group = 0; // 0 = rail file action, 1 = format, 2 = window ctrl, 3 = status chip, 4 = font stepper
     };
 
+    // RAII 运行时守卫：作为首个成员构造（早于 graphics_ / previewView_ / fontPreviewSurface_），
+    // 确保所有 COM/D2D/GDI+ 对象均在 Scintilla_ReleaseResources 与 CoUninitialize 之前安全销毁。
+    struct RuntimeGuard {
+        explicit RuntimeGuard(HINSTANCE instance);
+        ~RuntimeGuard();
+        RuntimeGuard(const RuntimeGuard&) = delete;
+        RuntimeGuard& operator=(const RuntimeGuard&) = delete;
+        bool comInitialized = false;
+    };
+
+    using SciDirectFn = intptr_t (*)(intptr_t, unsigned int, uintptr_t, intptr_t);
+
+    RuntimeGuard runtime_;
     px::GraphicsSession graphics_;
     HINSTANCE instance_;
 
     HWND window_ = nullptr;
     HWND editor_ = nullptr;
+    SciDirectFn sciFn_ = nullptr;
+    intptr_t sciPtr_ = 0;
     HWND preview_ = nullptr;
     MarkdownPreview previewView_;
     HWND settingsPage_ = nullptr;
     HWND toast_ = nullptr;
+    HWND fontPopover_ = nullptr;
+    HWND tabDropdown_ = nullptr;
+    HWND railOverlay_ = nullptr;
+    HWND tooltip_ = nullptr;
+    bool settingsClassReg_ = false;
+    bool toastClassReg_ = false;
+    bool fontPopoverClassReg_ = false;
+    bool tabDropdownClassReg_ = false;
+    bool tooltipClassReg_ = false;
 
     HFONT displayFont_ = nullptr;
     HFONT titleFont_ = nullptr;
@@ -131,9 +183,12 @@ private:
     HFONT uiSmallFont_ = nullptr;
     HFONT uiSmallBoldFont_ = nullptr;
     HFONT uiCaptionFont_ = nullptr;
+    HFONT uiMicroFont_ = nullptr;
 
     HICON iconLarge_ = nullptr;
     HICON iconSmall_ = nullptr;
+    UINT loadedIconDpi_ = 0;
+    mutable UINT cachedAnimIntervalMs_ = 0;
 
     std::vector<TabState> tabs_;
     std::vector<ClosedTabRecord> closedTabs_;
@@ -141,26 +196,34 @@ private:
     uint64_t nextTabId_ = 1;
 
     AppSettings settings_;
+    ResolvedFonts resolvedFonts_;
     MaterialPalette palette_;
+    MaterialPalette sysAccentPreview_{};
+    bool sysAccentPreviewValid_ = false;
     HotkeyManager hotkeys_;
     std::wstring hotkeysPath_;
     ViewMode lastEditViewMode_ = ViewMode::Split;
 
     bool settingsPageVisible_ = false;
     bool initializing_ = false;
+    bool initialLayoutDone_ = false;
+    bool previewPendingSync_ = false;
+    bool themeRefreshPosted_ = false;
+    bool exportingPdf_ = false;
     bool syncingScroll_ = false;
     bool forwardingWheel_ = false;
-    bool extendedTopFrame_ = false;
     bool acrylicBackdrop_ = false;
     bool inSizeMove_ = false;
+    bool wasMinimized_ = false;
     bool compactRail_ = false;
-    bool compactRailHeight_ = false;
-    bool ncTracking_ = false;
     double splitRatio_ = 0.5;
 
     // Reusable offscreen DIB backbuffers to avoid per-frame bitmap churn
     px::CachedBuffer mainBuffer_;
     px::CachedBuffer settingsBuffer_;
+    int settingsBufW_ = 0;
+    int settingsBufH_ = 0;
+    bool settingsBufClean_ = false;
 
     // Cached child window geometry to skip redundant DeferWindowPos / EM_SETRECTNP calls
     RECT lastEditorRect_{};
@@ -168,31 +231,118 @@ private:
     RECT lastSettingsRect_{};
 
     // Layout geometry cached for hit testing & double-buffered painting
+    // Floating right frosted-glass capsule (collapses into a thick vertical bar when unused; expands on hover)
+    bool railExpanded_ = false;
+    bool railOverlayShown_ = false;
+    bool railHovered_ = false;
+    bool railBackdropDirty_ = true;
+    bool railBlurScheduled_ = false;
+    double railExpandAnimPos_ = 0.0;
+    double railExpandAnimTarget_ = 0.0;
+    double railExpandAnimVel_ = 0.0;
+    bool railExpandAnimActive_ = false;
+    LONGLONG railExpandAnimLastQpc_ = 0;
+    LONGLONG railLastBlurQpc_ = 0;
+    int railOverlayHoverId_ = 0;
+    int railOverlayPressId_ = 0;
+    int railOverlayW_ = 0;
+    int railOverlayH_ = 0;
+    int railOverlayShadowL_ = 0;
+    int railOverlayShadowT_ = 0;
+    int railOverlayShadowR_ = 0;
+    int railOverlayShadowB_ = 0;
+    POINT railOverlayClientPos_{};
+    POINT railOverlayScreenPos_{};
+    RECT railCollapsedRect_{};
+    RECT railExpandedRect_{};
+    RECT railHitZoneRect_{};
+    RECT railCurCardRect_{};
+    RECT railBackdropCapRect_{};
+    px::CachedBuffer railBackdropBuf_;
+    px::CachedBuffer railOverlayBuf_;
+    px::CachedBuffer railChildScratchBuf_;
+    int cachedRailLabelDpi_ = 0;
+    bool cachedRailLabelEng_ = false;
+    int cachedRailLabelW_ = 0;
     RECT railRect_{};
-    RECT railFileCardRect_{};
-    RECT railViewCardRect_{};
-    RECT railNavCardRect_{};
+    RECT railIslandRect_{};
+    RECT railClipRect_{};
+    std::vector<int> railDividerYs_;
+    int railScrollY_ = 0;
+    int railMaxScrollY_ = 0;
+    int railContentH_ = 0;
     RECT fabRect_{};
+    RECT fontBtnRect_{};
     RECT navEditRect_{};
     RECT navSettingsRect_{};
+    RECT railToggleRect_{};
+
+    // Full-width spacious Markdown syntax toolbar inside editor header (auto-hidden in Preview-only mode)
+    bool syntaxBarExpanded_ = true;
+    bool syntaxOverflowMenuOpen_ = false;
+    int cachedSyntaxToggleDpi_ = 0;
+    bool cachedSyntaxToggleEng_ = false;
+    int cachedSyntaxToggleTextW_ = 0;
+    double syntaxBarAnimPos_ = 1.0;
+    double syntaxBarAnimTarget_ = 1.0;
+    double syntaxBarAnimVel_ = 0.0;
+    bool syntaxBarAnimActive_ = false;
+    LONGLONG syntaxBarAnimLastQpc_ = 0;
+    RECT syntaxHeaderRect_{};
+    RECT syntaxToggleRect_{};
+    RECT syntaxCollapsedToggleRect_{};
+    RECT syntaxExpandedToggleRect_{};
+    RECT syntaxExpandedStripRect_{};
+    RECT syntaxOverflowRect_{};
+    std::vector<int> syntaxGroupDividerXs_;
+    std::vector<size_t> syntaxOverflowIndices_;
+    std::vector<HitItem> syntaxHitItems_;
 
     RECT topBarRect_{};
     RECT tabBarBounds_{};
+    RECT winMinRect_{};
+    RECT winMaxRect_{};
+    RECT winCloseRect_{};
+    bool windowActive_ = true;
     TabBarLayout tabBarLayout_{};
     int tabScrollX_ = 0;
     bool ultraCompactTopBar_ = false;
-    RECT maxButtonRect_{};
     std::vector<RECT> viewSegItemRects_;
 
-    RECT formatBarRect_{};
+    RECT workspaceCardRect_{};
     RECT editorCardRect_{};
     RECT previewCardRect_{};
+    RECT splitDividerRect_{};
     RECT splitHandleRect_{};
     int workLeft_ = 0;
     int workRight_ = 0;
     int cardsTop_ = 0;
     int bodyBottom_ = 0;
     std::vector<HitItem> hitItems_;
+    std::vector<HitItem> railHitItems_;
+
+    // Single frameless auto-fading proportional overlay scrollbar at right edge of workspace card
+    enum class ScrollDriver : int {
+        Auto = 0,
+        Editor = 1,
+        Preview = 2,
+        Thumb = 3,
+    };
+    RECT wsScrollTrackRect_{};
+    RECT wsScrollThumbRect_{};
+    bool wsScrollCanScroll_ = false;
+    bool wsScrollHovered_ = false;
+    bool wsScrollThumbHovered_ = false;
+    bool draggingWsScroll_ = false;
+    int wsScrollDragOffset_ = 0;
+    ScrollDriver wsScrollDriver_ = ScrollDriver::Auto;
+    double wsScrollRatio_ = 0.0;
+    double wsScrollThumbFrac_ = 1.0;
+    float wsScrollAlpha_ = 0.0f;
+    float wsScrollHoverT_ = 0.0f;
+    LONGLONG wsScrollHoldUntilQpc_ = 0;
+    LONGLONG wsScrollAnimLastQpc_ = 0;
+    bool wsScrollAnimActive_ = false;
 
     // Interactive state on main window
     int hoveredId_ = 0;
@@ -204,7 +354,7 @@ private:
     int pendingSplitPct_ = 50;
     LONGLONG lastSplitDragQpc_ = 0;
 
-    // Top tab bar interactive state
+    // Top tab bar interactive & animation state
     TabHit hoveredTabHit_{};
     TabHit pressedTabHit_{};
     int middlePressTabIndex_ = -1;
@@ -214,6 +364,13 @@ private:
     int dragStartX_ = 0;
     int dragCurrentX_ = 0;
     int dragGrabOffset_ = 0;
+    std::vector<ClosingTabAnim> closingTabs_;
+    bool tabAnimActive_ = false;
+    LONGLONG tabAnimLastQpc_ = 0;
+    double tabScrollAnimCur_ = 0.0;
+    double tabScrollAnimTarget_ = 0.0;
+    double tabScrollAnimVel_ = 0.0;
+    bool tabScrollAnimActive_ = false;
 
     // Floating sidebar navigation indicator transition (0.0 = Edit, 1.0 = Settings)
     double navAnimPos_ = 0.0;
@@ -228,9 +385,14 @@ private:
     double pageAnimVel_ = 0.0;
     bool pageAnimActive_ = false;
     bool capturingPageSnap_ = false;
+    bool deferChildHideForTransition_ = false;
+    bool inMainPaint_ = false;
     LONGLONG pageAnimLastQpc_ = 0;
     px::CachedBuffer pageEditSnap_;
     px::CachedBuffer pageSettingsSnap_;
+    px::CachedBuffer pageChildScratchBuf_;
+    bool pageEditSnapValid_ = false;
+    bool pageSettingsSnapValid_ = false;
     int pageSnapClientW_ = 0;
     int pageSnapClientH_ = 0;
     RECT pageSnapRect_{};
@@ -297,7 +459,7 @@ private:
     int settingsSnapW_ = 0;
     int settingsSnapH_ = 0;
 
-    // Settings page toggle switch spring animations (Word Wrap & Sync Scroll)
+    // Settings page toggle switch spring animations (Word Wrap, Sync Scroll & Limit Line Width)
     struct SwitchAnimState {
         double pos = 0.0;
         double target = 0.0;
@@ -308,6 +470,7 @@ private:
     };
     SwitchAnimState wrapSwitchAnim_{};
     SwitchAnimState syncSwitchAnim_{};
+    SwitchAnimState lineWidthSwitchAnim_{};
     bool switchAnimActive_ = false;
     LONGLONG switchAnimLastQpc_ = 0;
 
@@ -355,6 +518,8 @@ private:
     RECT settingsWrapSwitchRect_{};
     RECT settingsSyncRowRect_{};
     RECT settingsSyncSwitchRect_{};
+    RECT settingsLineWidthRowRect_{};
+    RECT settingsLineWidthSwitchRect_{};
     RECT settingsHotkeysEntryRowRect_{};
     RECT settingsHotkeysEntryBadgeRect_{};
     RECT settingsSubBackRect_{};
@@ -396,34 +561,175 @@ private:
     int toastW_ = 0;
     int toastH_ = 0;
 
-    // Cached editor line count & style buffer
+    // Floating Font-Size Popover (anchored left of rail font button)
+    bool fontPopoverVisible_ = false;
+    bool fontPopoverUsesDwmRound_ = false;
+    int fontPopoverW_ = 0;
+    int fontPopoverH_ = 0;
+    RECT fontPopoverDecRect_{};
+    RECT fontPopoverIncRect_{};
+    int fontPopoverHoverId_ = 0;
+    int fontPopoverPressId_ = 0;
+
+    // Floating Tab Dropdown Control Panel (anchored below leading 'v' button)
+    bool tabDropdownVisible_ = false;
+    bool tabDropdownWindowShown_ = false;
+    int tabDropdownW_ = 0;
+    int tabDropdownH_ = 0;
+    int tabDropdownShadowL_ = 0;
+    int tabDropdownShadowT_ = 0;
+    int tabDropdownShadowR_ = 0;
+    int tabDropdownShadowB_ = 0;
+    POINT tabDropdownScreenPos_{};
+    RECT tabDropdownCardRect_{};
+    std::vector<DropdownTileItem> tabDropdownFileTiles_;
+    RECT tabDropdownViewTrackRect_{};
+    std::vector<RECT> tabDropdownViewItems_;
+    RECT tabDropdownFontHeaderRect_{};
+    RECT tabDropdownSliderRect_{};
+    int tabDropdownHoverId_ = 0;
+    int tabDropdownPressId_ = 0;
+    bool tabDropdownSliderHovered_ = false;
+    bool tabDropdownSliderDragging_ = false;
+    double fontSliderVisualT_ = 0.2;
+    double fontSliderTargetT_ = 0.2;
+    double fontSliderVel_ = 0.0;
+    double tabDropdownAnimPos_ = 0.0;
+    double tabDropdownAnimTarget_ = 0.0;
+    double tabDropdownAnimVel_ = 0.0;
+    bool tabDropdownAnimActive_ = false;
+    bool tabDropdownContentDirty_ = true;
+    LONGLONG tabDropdownAnimLastQpc_ = 0;
+    px::CachedBuffer tabDropdownContentBuf_;
+    px::CachedBuffer tabDropdownFrameBuf_;
+
+    // Floating Hover Tooltip for icon-only right rail
+    std::wstring tooltipText_;
+    int tooltipTargetId_ = 0;
+    int tooltipPendingId_ = 0;
+    bool tooltipVisible_ = false;
+    bool tooltipUsesDwmRound_ = false;
+    int tooltipW_ = 0;
+    int tooltipH_ = 0;
+
+    // Cached editor line count, margin widths & style buffer
     int lineCount_ = 1;
+    int lastEdMargin0_ = -1;
+    int lastEdMargin1_ = -1;
+    int lastEdMarginLeft_ = -1;
+    int lastEdMarginRight_ = -1;
     std::vector<unsigned char> styles_;
+
+    // 单实例跨进程打开文件队列与状态
+    std::vector<std::wstring> pendingExternalFiles_;
+    bool pendingExternalActivate_ = false;
+    bool externalOpenReady_ = false;
+    bool windowClosing_ = false;
 
     // --- Win32 窗口回调与消息分发 ---
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK settingsProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK toastProc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK fontPopoverProc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK tabDropdownProc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK railOverlayProc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK tooltipProc(HWND, UINT, WPARAM, LPARAM);
 
     LRESULT handle(HWND, UINT, WPARAM, LPARAM);
     LRESULT handleSettings(HWND, UINT, WPARAM, LPARAM);
     LRESULT handleToast(HWND, UINT, WPARAM, LPARAM);
+    LRESULT handleFontPopover(HWND, UINT, WPARAM, LPARAM);
+    LRESULT handleTabDropdown(HWND, UINT, WPARAM, LPARAM);
+    LRESULT handleRailOverlay(HWND, UINT, WPARAM, LPARAM);
+    LRESULT handleTooltip(HWND, UINT, WPARAM, LPARAM);
 
     // --- 字体/图标初始化、主窗口布局与分区域双缓冲绘制 ---
+    void updateResolvedFonts();
     void createFonts(int dpi);
     void loadAppIcons(UINT dpi);
     void createControls();
+    void ensureSettingsPageWindow();
+    void ensureToastWindow();
+    void ensureFontPopoverWindow();
+    void ensureTabDropdownWindow();
+    void ensureTooltipWindow();
+    LRESULT sciSend(UINT msg, WPARAM wParam = 0, LPARAM lParam = 0) const;
     int panelGapPx(int dpi) const;
+    int rightRailGutterPx(int dpi) const;
+    int topBarBtnSizePx(int dpi, bool ultraCompact) const;
+    int topBarTabTopPx(int dpi) const;
+    int topBarTabInsetVPx(int dpi, bool ultraCompact) const;
+    int topBarHeightPx(int dpi, bool ultraCompact) const;
+    UINT animationIntervalMs() const;
+    bool isRailVisuallyExpanded() const { return railExpanded_ || railExpandAnimPos_ > 0.01; }
+    void invalidateTopBar();
+    void paintWindowBackdrop(HDC dc, const RECT& rect);
+    bool canDragSplit() const;
     void layout();
+    void layoutRail(int W, int H, int th, int gap, int dpi);
+    void repositionRailOverlay(bool refreshBlur = false);
+    void moveRailOverlayOnly();
+    void refreshRailBlurBackdrop();
+    void scheduleRailBlurRefresh(bool immediate = false);
+    void renderRailOverlay(bool forceBlurRefresh = false);
+    void setRailHoverExpanded(bool expanded);
+    int hitTestRailOverlay(int x, int y) const;
+    void ensureRailAnimTimer();
+    void startRailExpandAnimation(double targetPos);
+    void stepRailAnimations();
+    void stopRailExpandAnimation(bool snapToTarget = true);
+    void layoutSyntaxBar(int dpi);
+    void paintSyntaxBar(HDC dc, int dpi);
+    void toggleSyntaxBarExpanded();
+    void showSyntaxOverflowMenu();
+    std::wstring formatItemLabel(UINT id) const;
+    void startSyntaxBarAnimation(double targetPos);
+    void stepSyntaxBarAnimation();
+    void stopSyntaxBarAnimation(bool snapToTarget = true);
+    void invalidateSyntaxHeader();
     void layoutWorkspacePanes(bool invalidateOnlyWorkspace = false);
     void flushPendingSplitDrag();
     void paintMain(HDC dc, const RECT& client, const RECT& dirty);
-    void paintRail(HDC dc, int dpi);
+    void paintTopTabStrip(HDC dc, int dpi);
+    void paintWindowControls(HDC dc, int dpi);
     void paintTopBar(HDC dc, int dpi);
+    RECT windowControlHitRect(UINT id) const;
     void paintSingleTab(HDC dc, int index, const RECT& rect, const RECT& closeRect,
-        bool isActive, bool isDragged, int dpi);
-    void paintFormatBar(HDC dc, int dpi);
+        bool isActive, bool isDragged, int dpi, float openProgress = 1.0f);
+    void paintClosingTab(HDC dc, const ClosingTabAnim& anim, int dpi);
     void paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty);
+    void paintWorkspaceScrollbar(HDC dc, int dpi);
+
+    // Font-size popover, tab dropdown control panel & icon-rail hover tooltip
+    void showFontPopover();
+    void hideFontPopover();
+    void toggleFontPopover();
+    void repositionFontPopover();
+    void layoutTabDropdown(int dpi);
+    void paintTabDropdownContent(HDC dc, int dpi);
+    void renderTabDropdownFrame();
+    void startTabDropdownAnimation(double targetPos);
+    void stepTabDropdownAnimation();
+    void stopTabDropdownAnimation(bool snapToTarget = true);
+    void showTabDropdown();
+    void hideTabDropdown(bool animate = true);
+    void toggleTabDropdown();
+    void repositionTabDropdown();
+    int hitTestTabDropdown(int x, int y) const;
+    void applyFontSizePt(int nextPt, bool saveNow);
+    void applyFontSizeFromSliderX(int x, bool saveNow);
+    void updateTooltipForHover(int nextHoverId);
+    void showTooltipForId(int id);
+    void hideTooltip();
+    std::wstring tooltipLabelForId(int id) const;
+
+    // Single frameless auto-fading proportional workspace scrollbar
+    void updateWorkspaceScrollbar(bool wake = false, ScrollDriver driver = ScrollDriver::Auto);
+    void applyWorkspaceScrollRatio(double ratio);
+    void wakeWorkspaceScrollbar(bool extendHold);
+    void stepWorkspaceScrollAnim();
+    void stopWorkspaceScrollAnim();
+    void invalidateWorkspaceScrollbar();
 
     // Multi-tab management & layout helpers
     TabState* activeTabPtr();
@@ -435,8 +741,12 @@ private:
     void saveActiveTabViewState();
     void bindTabToEditor(int index);
     void refreshTabLabels();
+    TabBarMetrics buildTabBarMetrics(int dpi) const;
     void layoutTabBar(bool invalidate = false);
-    void ensureActiveTabVisible();
+    void startTabBarAnimation();
+    void stepTabBarAnimation();
+    void stopTabBarAnimation(bool snapToTarget = true);
+    void ensureActiveTabVisible(bool animateScroll = false);
     void scrollTabBarBy(int deltaPx);
     int findTabByPath(std::wstring_view path) const;
     int findTabById(uint64_t id) const;
@@ -475,10 +785,14 @@ private:
     const wchar_t* tr(const wchar_t* zh, const wchar_t* en) const { return isEnglishUi() ? en : zh; }
     void refreshLanguage();
     void refreshTheme(bool showFeedback = false);
+    void handleSystemThemeRefresh();
     void applyEditorTheme();
     void restyleEditor();
     void updateLineNumberMargin();
+    void updateEditorMargins();
     void refreshPreview();
+    void schedulePreviewRefresh();
+    void flushPendingPreview();
     void updateTitle();
     void updateMetrics();
     void handleCommand(UINT id);
@@ -496,8 +810,10 @@ private:
     void stopNavAnimation();
     void captureChildIntoDc(HWND child, HDC refDc, HDC targetDc, const RECT& childRect, COLORREF fallbackBg);
     bool captureEditPageSnapshot(HDC refDc, const RECT& client, const RECT& pageRect);
-    bool captureSettingsPageSnapshot(HDC refDc, const RECT& settingsRect);
+    bool captureSettingsPageSnapshot(HDC refDc, const RECT& settingsRect, bool reuseExistingBuffer = false);
     bool capturePageTransitionSnapshots(const RECT& client, bool toSettings);
+    void presentMainFrameUnclipped(const RECT& client);
+    void hideTransitionChildrenAtomically();
     void startPageAnimation(double targetPos);
     void stepPageAnimation();
     void stopPageAnimation(bool snapToTarget = true, bool restoreVisibility = true);
@@ -536,9 +852,10 @@ private:
     void hideToast();
     void repositionToast(bool updateSizeAndRegion = true);
     void moveToastOnly();
-    void showSystemMenu(int screenX, int screenY);
 
     // --- 文档打开/保存与 PDF 导出 ---
+    void activateWindowFromExternalRequest();
+    void processPendingExternalFiles();
     bool save(bool saveAs, std::wstring* exportedPdfName = nullptr);
     bool open();
     bool openFile(const std::wstring& selectedPath, bool* switchedExisting = nullptr);

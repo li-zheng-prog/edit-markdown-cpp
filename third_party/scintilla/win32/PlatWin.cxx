@@ -88,6 +88,8 @@ HMODULE hDLLDWrite{};
 
 PFN_D3D11_CREATE_DEVICE fnDCD {};
 
+DWORD g_d2dLoadLibraryFlags = 0;
+
 void LoadD2DOnce() noexcept {
 	DWORD loadLibraryFlags = 0;
 	HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
@@ -99,6 +101,7 @@ void LoadD2DOnce() noexcept {
 			loadLibraryFlags = LOAD_LIBRARY_SEARCH_SYSTEM32;
 		}
 	}
+	g_d2dLoadLibraryFlags = loadLibraryFlags;
 
 	typedef HRESULT (WINAPI *D2D1CFSig)(D2D1_FACTORY_TYPE factoryType, REFIID riid,
 		CONST D2D1_FACTORY_OPTIONS *pFactoryOptions, IUnknown **factory);
@@ -133,8 +136,10 @@ void LoadD2DOnce() noexcept {
 				reinterpret_cast<IUnknown**>(&pIDWriteFactory));
 		}
 	}
+}
 
-	hDLLD3D = ::LoadLibraryEx(TEXT("D3D11.DLL"), {}, loadLibraryFlags);
+void LoadD3DOnce() noexcept {
+	hDLLD3D = ::LoadLibraryEx(TEXT("D3D11.DLL"), {}, g_d2dLoadLibraryFlags);
 	if (!hDLLD3D) {
 		Platform::DebugPrintf("Direct3D not loaded\n");
 	}
@@ -148,6 +153,12 @@ void LoadD2DOnce() noexcept {
 
 HRESULT CreateD3D(D3D11Device &device) noexcept {
 	device = nullptr;
+	static std::once_flag onceD3D;
+	try {
+		std::call_once(onceD3D, LoadD3DOnce);
+	} catch (...) {
+		// ignore
+	}
 	if (!fnDCD) {
 		return E_FAIL;
 	}

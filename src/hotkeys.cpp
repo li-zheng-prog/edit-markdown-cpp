@@ -449,6 +449,8 @@ const std::vector<HotkeySpec>& HotkeyManager::specs() {
             L"\u5207\u6362\u81EA\u52A8\u6362\u884C", L"Toggle word wrap", KeyChord{}, false, false},
         {HotkeyAction::ToggleSyncScroll, HotkeyCategory::ViewAndApp, "view.toggle_sync_scroll",
             L"\u5207\u6362\u53CC\u680F\u540C\u6B65\u6EDA\u52A8", L"Toggle sync scroll", KeyChord{}, false, false},
+        {HotkeyAction::ToggleLineWidth, HotkeyCategory::ViewAndApp, "view.toggle_line_width",
+            L"\u5207\u6362\u9650\u5236\u884C\u5BBD", L"Toggle line width limit", KeyChord{}, false, false},
 
         // --- Editing ---
         {HotkeyAction::Redo, HotkeyCategory::Editing, "editor.redo",

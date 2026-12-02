@@ -20,9 +20,14 @@ constexpr float kCornerSmoothing = 0.6f; // Apple CALayerCornerCurve.continuous 
 // Top-level & container radii (dp)
 constexpr float kWin11DwmRadiusDp = 8.0f;       // Native Windows 11 DWMWCP_ROUND
 constexpr float kSettingsCardRadiusDp = 16.0f;  // macOS Settings grouped card
+constexpr float kDropdownCardRadiusDp = 18.0f;  // Tab dropdown floating control panel (18 - 8 = 10dp inner)
 constexpr float kWorkspaceCardRadiusDp = 14.0f; // Editor / Preview pane card
 constexpr float kRailIslandRadiusDp = 12.0f;    // Floating sidebar island card (unified 12dp - 4dp = 8dp inner)
 constexpr float kPreviewCardRadiusDp = 12.0f;   // Markdown preview block cards (code/quote/table/math)
+constexpr float kTabRadiusDp = 11.0f;           // Top browser tab continuous top corner (11 - 3 = 8dp pill/btns, 11 - 7 = 4dp close)
+constexpr float kTabCompactRadiusDp = 9.0f;     // Compact top tab continuous top corner (9 - 2 = 7dp pill/btns, 9 - 6 = 3dp close)
+constexpr float kTabFootRadiusDp = 5.0f;        // Active tab concave continuous foot corner (reach = 8.0dp for exact uniform top-bar spacing)
+constexpr float kTabCompactFootRadiusDp = 4.0f;
 constexpr float kToolbarRadiusDp = 10.0f;       // Formatting toolbar container
 constexpr float kSegmentedRadiusDp = 9.0f;      // Apple segmented control outer track
 constexpr float kSegmentedCompactRadiusDp = 8.0f;
@@ -38,6 +43,11 @@ constexpr float kMinControlRadiusDp = 3.0f;     // Minimum radius floor for tiny
 // Uniform concentric paddings (dp)
 constexpr int kFormatBarPadDp = 4;      // 10 - 4 = 6dp buttons inside format bar
 constexpr int kRailIslandPadDp = 4;     // 12 - 4 = 8dp items inside floating island (matches all 8dp buttons!)
+constexpr int kDropdownCardPadDp = 8;   // 18 - 8 = 10dp tiles/controls inside tab dropdown panel
+constexpr int kTabInsetPadDp = 3;       // 11 - 3 = 8dp hover pill & tab bar icon buttons
+constexpr int kTabCompactInsetPadDp = 2;// 9 - 2 = 7dp compact hover pill & tab bar icon buttons
+constexpr int kTabClosePadDp = 7;       // 11 - 7 = 4dp concentric close button inside tab (and 8 - 4 = 4dp inside hover pill)
+constexpr int kTabCompactClosePadDp = 6;// 9 - 6 = 3dp compact close button inside tab
 constexpr int kCardHeaderPadDp = 8;     // 14 - 8 = 6dp badge inside workspace card header
 constexpr int kSettingsRowInsetDp = 8;  // 16 - 8 = 8dp switch hover row inside settings card
 constexpr int kSegmentedPadDp = 3;      // 9 - 3 = 6dp active thumb inside segmented track
@@ -234,6 +244,97 @@ void emitContinuousRoundRect(
     emitCorner(bl, [x0, y1](Point2F pt) { return Point2F{x0 + pt.x, y1 - pt.y}; });
 
     // Left edge -> TL corner (enters vertically from (x0, y0 + p) to (x0 + p, y0): maps (u, v) -> (x0 + v, y0 + u))
+    emitLine(Point2F{x0, y0 + tl.reach});
+    emitCorner(tl, [x0, y0](Point2F pt) { return Point2F{x0 + pt.y, y0 + pt.x}; });
+
+    closePath();
+}
+
+// Emits a closed clockwise Apple continuous rounded rectangle with independent per-corner radii
+// (e.g. Android 16 Material 3 Expressive asymmetric slider segments: large outer corners + small inner corners).
+template <typename BeginFn, typename LineFn, typename CubicFn, typename CloseFn>
+void emitContinuousRoundRectRadii(
+    float x, float y, float w, float h,
+    float rTL, float rTR, float rBR, float rBL,
+    BeginFn&& beginAt, LineFn&& lineTo, CubicFn&& cubicTo, CloseFn&& closePath,
+    float smoothing = kCornerSmoothing) {
+    if (w <= 0.0f || h <= 0.0f) return;
+
+    const float x0 = x;
+    const float y0 = y;
+    const float x1 = x + w;
+    const float y1 = y + h;
+
+    rTL = std::max(0.0f, rTL);
+    rTR = std::max(0.0f, rTR);
+    rBR = std::max(0.0f, rBR);
+    rBL = std::max(0.0f, rBL);
+
+    if (rTL <= 0.5f && rTR <= 0.5f && rBR <= 0.5f && rBL <= 0.5f) {
+        beginAt(Point2F{x0, y0});
+        lineTo(Point2F{x1, y0});
+        lineTo(Point2F{x1, y1});
+        lineTo(Point2F{x0, y1});
+        closePath();
+        return;
+    }
+
+    // Proportional reach budget per shared edge so asymmetric corners never overlap or self-intersect.
+    auto edgeShare = [](float a, float b, float len) -> float {
+        if (a <= 0.5f) return 0.0f;
+        if (b <= 0.5f) return len;
+        return len * (a / (a + b));
+    };
+
+    const CornerSpec tl = (rTL > 0.5f)
+        ? computeCornerSpec(rTL, edgeShare(rTL, rTR, w), edgeShare(rTL, rBL, h), smoothing)
+        : CornerSpec{};
+    const CornerSpec tr = (rTR > 0.5f)
+        ? computeCornerSpec(rTR, edgeShare(rTR, rTL, w), edgeShare(rTR, rBR, h), smoothing)
+        : CornerSpec{};
+    const CornerSpec br = (rBR > 0.5f)
+        ? computeCornerSpec(rBR, edgeShare(rBR, rBL, w), edgeShare(rBR, rTR, h), smoothing)
+        : CornerSpec{};
+    const CornerSpec bl = (rBL > 0.5f)
+        ? computeCornerSpec(rBL, edgeShare(rBL, rBR, w), edgeShare(rBL, rTL, h), smoothing)
+        : CornerSpec{};
+
+    Point2F cur{x0 + tl.reach, y0};
+    beginAt(cur);
+
+    auto emitLine = [&](Point2F target) {
+        if (std::abs(target.x - cur.x) > 1e-4f || std::abs(target.y - cur.y) > 1e-4f) {
+            lineTo(target);
+            cur = target;
+        }
+    };
+
+    auto emitCorner = [&](const CornerSpec& cs, auto&& mapFn) {
+        if (!cs.active) return;
+        if (cs.hasTransition) {
+            const auto& s0 = cs.segs[0];
+            cubicTo(mapFn(s0.c1), mapFn(s0.c2), mapFn(s0.end));
+            cur = mapFn(s0.end);
+        }
+        const auto& s1 = cs.segs[1];
+        cubicTo(mapFn(s1.c1), mapFn(s1.c2), mapFn(s1.end));
+        cur = mapFn(s1.end);
+        if (cs.hasTransition) {
+            const auto& s2 = cs.segs[2];
+            cubicTo(mapFn(s2.c1), mapFn(s2.c2), mapFn(s2.end));
+            cur = mapFn(s2.end);
+        }
+    };
+
+    emitLine(Point2F{x1 - tr.reach, y0});
+    emitCorner(tr, [x1, y0](Point2F pt) { return Point2F{x1 - pt.x, y0 + pt.y}; });
+
+    emitLine(Point2F{x1, y1 - br.reach});
+    emitCorner(br, [x1, y1](Point2F pt) { return Point2F{x1 - pt.y, y1 - pt.x}; });
+
+    emitLine(Point2F{x0 + bl.reach, y1});
+    emitCorner(bl, [x0, y1](Point2F pt) { return Point2F{x0 + pt.x, y1 - pt.y}; });
+
     emitLine(Point2F{x0, y0 + tl.reach});
     emitCorner(tl, [x0, y0](Point2F pt) { return Point2F{x0 + pt.y, y0 + pt.x}; });
 

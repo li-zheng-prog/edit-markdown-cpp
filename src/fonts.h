@@ -25,7 +25,7 @@ inline constexpr size_t kFontCategoryCount = 4;
 struct FontConfig {
     std::wstring zh;   // empty = Follow System
     std::wstring en;   // empty = Follow System
-    std::wstring code; // empty = Follow System
+    std::wstring code; // empty = Follow System (Consolas / Courier New)
     std::wstring math; // empty = Follow System (Cambria Math / Segoe UI Symbol)
 
     std::wstring& at(FontCategory cat) {
@@ -77,6 +77,7 @@ struct InstalledFontInfo {
     bool supportsCjk = false;
     bool supportsLatin = false;
     bool isMonospace = false;
+    bool isDedicatedCode = false;
     bool isOpenTypeMath = false;
     bool supportsMathSymbols = false;
     bool isSymbolOnly = false;
@@ -100,6 +101,10 @@ std::vector<InstalledFontInfo> enumerateSystemFonts();
 // Process-wide cached system font catalog (invalidate on WM_FONTCHANGE).
 const std::vector<InstalledFontInfo>& cachedSystemFonts();
 void invalidateSystemFontCache();
+// Starts low-priority background prewarm of the system font catalog (safe to call after window is shown).
+void prewarmSystemFontsAsync();
+// Cancels and joins any in-flight background font prewarm thread before process exit.
+void shutdownSystemFontPrewarm();
 
 // Filtered, ranked list of installed fonts suitable for a given category.
 std::vector<const InstalledFontInfo*> fontsForCategory(
@@ -120,6 +125,9 @@ int matchFontPreset(const FontConfig& config, const std::vector<InstalledFontInf
 // Resolves empty / uninstalled entries in FontConfig to guaranteed-available system font families.
 ResolvedFonts resolveFontConfig(const FontConfig& config, const std::vector<InstalledFontInfo>& catalog);
 ResolvedFonts resolveFontConfig(const FontConfig& config);
+
+// Preferred default Windows code font ("Consolas" with fallback to "Courier New").
+const wchar_t* defaultCodeFontFamily();
 
 // Preferred default Windows math font ("Cambria Math" with fallback to "Segoe UI Symbol").
 const wchar_t* defaultMathFontFamily();
