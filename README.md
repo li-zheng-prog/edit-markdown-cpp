@@ -189,7 +189,6 @@ The generated installer is written to `dist\EditMarkdown-2.0.0-win64-setup.exe`.
 ├── CMakeLists.txt                        # CMake build and CTest configuration
 ├── LICENSE                               # GNU General Public License v3.0
 ├── README.md                             # Project documentation
-├── dist/                                 # Built Windows x64 binaries & installers
 ├── icon/                                 # Application icon assets & generator script
 ├── installer/
 │   └── Moying.nsi                        # Per-user NSIS installer & clean uninstaller
