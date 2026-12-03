@@ -54,9 +54,16 @@ inline constexpr int kSyntaxStyleCount = 27;
 inline constexpr int kFirstMathTokenStyle = MathDelim;
 inline constexpr int kLastMathTokenStyle = MathComment;
 
+// 预处理阶段用于向 md4c 传递块间额外空行数的内部围栏语言哨兵（类似 kMathBlockFenceLang）
+inline constexpr std::string_view kBlankSpacerFenceLang = "__moying_blank_spacer__";
+
 inline constexpr bool isMathSyntax(unsigned char st) {
     return st == Math || (st >= MathDelim && st <= MathComment);
 }
+
+// 保留块间超过 1 行的连续空行（k >= 2 个连续空行 -> 额外保留 k - 1 行空白），
+// 同时严格保持标准 Markdown 单换行与单空行分段语义，并避开围栏/缩进代码块。
+std::string preserveExtraBlankLines(std::string_view markdown);
 
 // 对 UTF-8 Markdown 源码逐字节生成 Scintilla 语法样式数组
 std::vector<unsigned char> highlight(std::string_view source);

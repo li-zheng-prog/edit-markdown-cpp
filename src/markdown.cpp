@@ -679,6 +679,356 @@ std::vector<unsigned char> highlight(std::string_view source) {
 }
 
 // ---------------------------------------------------------------------------
+// 连续多余空行预处理：严格保持标准 Markdown 单换行与单空行分段语义，
+// 并将块间超过 1 行的连续空行（k >= 2）编码为内部哨兵围栏块（携带额外空行数 k - 1）
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool detectListItemMarker(std::string_view body, size_t& markerWidth, size_t& markerBytes, char& markerKind) {
+    if (body.empty() || isHrLine(body, 0)) return false;
+    const char c = body[0];
+    if (c == '-' || c == '*' || c == '+') {
+        if (body.size() == 1) {
+            markerKind = c;
+            markerWidth = 2;
+            markerBytes = 1;
+            return true;
+        }
+        if (space(body[1])) {
+            size_t spCols = 0;
+            size_t p = 1;
+            while (p < body.size() && space(body[p])) {
+                spCols += (body[p] == '\t') ? 4 : 1;
+                ++p;
+            }
+            if (p == body.size() || spCols >= 5) spCols = 1;
+            markerKind = c;
+            markerWidth = 1 + spCols;
+            markerBytes = p;
+            return true;
+        }
+        return false;
+    }
+    if (digit(c)) {
+        size_t d = 0;
+        while (d < body.size() && d < 9 && digit(body[d])) ++d;
+        if (d > 0 && d < body.size() && (body[d] == '.' || body[d] == ')')) {
+            if (d + 1 == body.size()) {
+                markerKind = body[d];
+                markerWidth = d + 2;
+                markerBytes = d + 1;
+                return true;
+            }
+            if (space(body[d + 1])) {
+                size_t spCols = 0;
+                size_t p = d + 1;
+                while (p < body.size() && space(body[p])) {
+                    spCols += (body[p] == '\t') ? 4 : 1;
+                    ++p;
+                }
+                if (p == body.size() || spCols >= 5) spCols = 1;
+                markerKind = body[d];
+                markerWidth = d + 1 + spCols;
+                markerBytes = p;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool isFenceOpener(std::string_view s, size_t& widthOut, char& charOut) {
+    if (s.empty()) return false;
+    const char fc = s[0];
+    if (fc != '`' && fc != '~') return false;
+    const size_t rep = run(s, 0, fc);
+    if (rep < 3) return false;
+    if (fc == '`' && s.find('`', rep) != std::string_view::npos) return false;
+    widthOut = rep;
+    charOut = fc;
+    return true;
+}
+
+std::string makeQuotePrefix(int depth, bool trailingSpace) {
+    std::string out;
+    if (depth <= 0) return out;
+    out.reserve(static_cast<size_t>(depth) * 2);
+    for (int i = 0; i < depth; ++i) {
+        if (i > 0) out.push_back(' ');
+        out.push_back('>');
+    }
+    if (trailingSpace) out.push_back(' ');
+    return out;
+}
+
+} // namespace
+
+std::string preserveExtraBlankLines(std::string_view markdown) {
+    if (markdown.empty()) return {};
+
+    struct ParsedLine {
+        std::string_view text;
+        bool hadNewline = false;
+        int quoteDepth = 0;
+        size_t indent = 0;
+        std::string_view body;
+        bool isBlank = false;
+    };
+
+    std::vector<ParsedLine> lines;
+    for (size_t pos = 0; pos < markdown.size();) {
+        const size_t nl = markdown.find('\n', pos);
+        std::string_view raw;
+        bool hadNl = false;
+        if (nl == std::string_view::npos) {
+            raw = markdown.substr(pos);
+            pos = markdown.size();
+        } else {
+            raw = markdown.substr(pos, nl - pos);
+            hadNl = true;
+            pos = nl + 1;
+        }
+        if (!raw.empty() && raw.back() == '\r') raw.remove_suffix(1);
+        const auto q = scanQuotePrefix(raw);
+        ParsedLine pl{};
+        pl.text = raw;
+        pl.hadNewline = hadNl;
+        pl.quoteDepth = q.depth;
+        pl.indent = q.indent;
+        pl.body = raw.substr(q.firstNonSpace);
+        pl.isBlank = pl.body.empty();
+        lines.push_back(pl);
+    }
+
+    struct OpenList {
+        int quoteDepth = 0;
+        size_t markerIndent = 0;
+        size_t contentCol = 0;
+        char markerKind = 0;
+    };
+    std::vector<OpenList> listStack;
+
+    size_t fenceWidth = 0;
+    char fenceChar = 0;
+    int fenceQuoteDepth = 0;
+    size_t fenceBaseIndent = 0;
+
+    bool seenContent = false;
+    int lastContentQuoteDepth = 0;
+    bool prevWasBlankOrIndented = true;
+    bool inIndentedCode = false;
+    int indentedCodeQuoteDepth = 0;
+    size_t indentedCodeBaseIndent = 0;
+
+    std::string out;
+    out.reserve(markdown.size() + 64);
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const auto& li = lines[i];
+
+        // 1. Inside an open fenced code block (including __moying_math_block__): pass through verbatim
+        if (fenceWidth > 0) {
+            out.append(li.text);
+            if (li.hadNewline) out.push_back('\n');
+
+            if (li.quoteDepth < fenceQuoteDepth) {
+                fenceWidth = 0;
+            } else if (!li.isBlank && li.quoteDepth == fenceQuoteDepth &&
+                       li.indent >= fenceBaseIndent && li.indent <= fenceBaseIndent + 3 &&
+                       li.body[0] == fenceChar) {
+                const size_t rep = run(li.body, 0, fenceChar);
+                if (rep >= fenceWidth && li.body.find_first_not_of(" \t", rep) == std::string_view::npos) {
+                    fenceWidth = 0;
+                }
+            }
+            seenContent = true;
+            lastContentQuoteDepth = fenceQuoteDepth;
+            prevWasBlankOrIndented = false;
+            inIndentedCode = false;
+            continue;
+        }
+
+        // 2. Run of consecutive blank lines at the same blockquote depth
+        if (li.isBlank) {
+            const int bq = li.quoteDepth;
+            size_t j = i + 1;
+            while (j < lines.size() && lines[j].isBlank && lines[j].quoteDepth == bq) ++j;
+            const size_t runLen = j - i;
+
+            int minInterQ = bq;
+            size_t nextIdx = j;
+            while (nextIdx < lines.size() && lines[nextIdx].isBlank) {
+                minInterQ = std::min(minInterQ, lines[nextIdx].quoteDepth);
+                ++nextIdx;
+            }
+
+            bool emitSpacer = (runLen >= 2) &&
+                              seenContent && lastContentQuoteDepth >= bq &&
+                              nextIdx < lines.size() && lines[nextIdx].quoteDepth >= bq && minInterQ >= bq;
+
+            // Never split an indented code block across blank lines
+            if (emitSpacer && inIndentedCode && indentedCodeQuoteDepth == bq &&
+                lines[nextIdx].quoteDepth == bq && lines[nextIdx].indent >= indentedCodeBaseIndent + 4) {
+                emitSpacer = false;
+            }
+
+            if (emitSpacer) {
+                size_t spacerIndent = 0;
+                const auto& nextLi = lines[nextIdx];
+                size_t nextMarkerW = 0;
+                size_t nextMarkerB = 0;
+                char nextMarkerKind = 0;
+                const bool nextIsList = (nextLi.quoteDepth == bq) &&
+                                        detectListItemMarker(nextLi.body, nextMarkerW, nextMarkerB, nextMarkerKind);
+
+                for (size_t s = listStack.size(); s-- > 0;) {
+                    if (listStack[s].quoteDepth != bq) continue;
+                    const auto& lv = listStack[s];
+                    if (nextLi.quoteDepth > bq) {
+                        size_t firstQuoteCol = 0;
+                        for (char ch : nextLi.text) {
+                            if (ch == ' ') ++firstQuoteCol;
+                            else if (ch == '\t') firstQuoteCol += 4;
+                            else break;
+                        }
+                        if (firstQuoteCol >= lv.contentCol) {
+                            spacerIndent = lv.contentCol;
+                            break;
+                        }
+                    } else {
+                        if (nextLi.indent >= lv.contentCol) {
+                            spacerIndent = lv.contentCol;
+                            break;
+                        }
+                        if (nextIsList && nextLi.indent >= lv.markerIndent &&
+                            nextLi.indent < lv.contentCol && nextMarkerKind == lv.markerKind) {
+                            spacerIndent = lv.contentCol;
+                            break;
+                        }
+                    }
+                }
+
+                const std::string blankSep = makeQuotePrefix(bq, false);
+                const std::string qPrefix = makeQuotePrefix(bq, true);
+
+                out.append(blankSep);
+                out.push_back('\n');
+
+                out.append(qPrefix);
+                out.append(spacerIndent, ' ');
+                out.append("```");
+                out.append(kBlankSpacerFenceLang);
+                out.push_back('\n');
+
+                out.append(qPrefix);
+                out.append(spacerIndent, ' ');
+                out.append(std::to_string(runLen - 1));
+                out.push_back('\n');
+
+                out.append(qPrefix);
+                out.append(spacerIndent, ' ');
+                out.append("```\n");
+
+                out.append(blankSep);
+                if (lines[j - 1].hadNewline) out.push_back('\n');
+
+                while (!listStack.empty() &&
+                       (listStack.back().quoteDepth > bq ||
+                        (listStack.back().quoteDepth == bq && listStack.back().contentCol > spacerIndent))) {
+                    listStack.pop_back();
+                }
+                prevWasBlankOrIndented = true;
+                inIndentedCode = false;
+            } else {
+                for (size_t k = i; k < j; ++k) {
+                    out.append(lines[k].text);
+                    if (lines[k].hadNewline) out.push_back('\n');
+                }
+                prevWasBlankOrIndented = true;
+                if (!inIndentedCode || indentedCodeQuoteDepth != bq) {
+                    inIndentedCode = false;
+                }
+            }
+
+            i = j - 1;
+            continue;
+        }
+
+        // 3. Non-blank line: update open list stack & detect indented/fenced code blocks
+        while (!listStack.empty() && listStack.back().quoteDepth > li.quoteDepth) {
+            listStack.pop_back();
+        }
+        size_t markerW = 0;
+        size_t markerB = 0;
+        char markerKind = 0;
+        const bool isList = detectListItemMarker(li.body, markerW, markerB, markerKind);
+        while (!listStack.empty() && listStack.back().quoteDepth == li.quoteDepth &&
+               li.indent < listStack.back().contentCol) {
+            if (isList && li.indent >= listStack.back().markerIndent && markerKind == listStack.back().markerKind) {
+                listStack.pop_back();
+                break;
+            }
+            if (prevWasBlankOrIndented) {
+                listStack.pop_back();
+            } else {
+                break;
+            }
+        }
+
+        size_t baseIndent = (!listStack.empty() && listStack.back().quoteDepth == li.quoteDepth)
+            ? listStack.back().contentCol
+            : 0;
+
+        if (prevWasBlankOrIndented && li.indent >= baseIndent + 4) {
+            inIndentedCode = true;
+            indentedCodeQuoteDepth = li.quoteDepth;
+            indentedCodeBaseIndent = baseIndent;
+            prevWasBlankOrIndented = true;
+            seenContent = true;
+            lastContentQuoteDepth = li.quoteDepth;
+            out.append(li.text);
+            if (li.hadNewline) out.push_back('\n');
+            continue;
+        }
+
+        inIndentedCode = false;
+
+        if (isList && li.indent <= baseIndent + 3) {
+            listStack.push_back({li.quoteDepth, li.indent, li.indent + markerW, markerKind});
+            baseIndent = listStack.back().contentCol;
+            if (markerB < li.body.size()) {
+                size_t fw = 0;
+                char fc = 0;
+                if (isFenceOpener(li.body.substr(markerB), fw, fc)) {
+                    fenceWidth = fw;
+                    fenceChar = fc;
+                    fenceQuoteDepth = li.quoteDepth;
+                    fenceBaseIndent = baseIndent;
+                }
+            }
+        } else if (li.indent <= baseIndent + 3) {
+            size_t fw = 0;
+            char fc = 0;
+            if (isFenceOpener(li.body, fw, fc)) {
+                fenceWidth = fw;
+                fenceChar = fc;
+                fenceQuoteDepth = li.quoteDepth;
+                fenceBaseIndent = baseIndent;
+            }
+        }
+
+        out.append(li.text);
+        if (li.hadNewline) out.push_back('\n');
+        seenContent = true;
+        lastContentQuoteDepth = li.quoteDepth;
+        prevWasBlankOrIndented = false;
+    }
+
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // Legacy RTF Markdown renderer (retained for core tests & compatibility)
 // 传统 RTF 渲染子系统：通过 md4c 解析回调流式输出 RTF 控制词，保留用于核心测试与兼容
 // ---------------------------------------------------------------------------
@@ -690,10 +1040,11 @@ struct Layout {
     int width;
     int baseHalfPt = 23;
     int quotes = 0, image = 0, tableColumns = 0, tableCell = 0;
-    bool tableHead = false, openPara = false, inCode = false;
+    bool tableHead = false, openPara = false, inCode = false, inBlankSpacer = false;
     struct List { bool ordered; unsigned index; };
     std::vector<List> lists;
     std::string prefix;
+    std::string blankSpacerBuf;
 
     // 将 Unicode 码点编码为 RTF \uN? 序列（BMP 之外码点拆分为 UTF-16 代理对）
     void unicode(unsigned cp) {
@@ -819,6 +1170,13 @@ int enterBlock(MD_BLOCKTYPE type, void* detail, void* data) {
             l.finish();
             break;
         case MD_BLOCK_CODE: {
+            const auto* cd = static_cast<const MD_BLOCK_CODE_DETAIL*>(detail);
+            if (cd && cd->lang.text && std::string_view(cd->lang.text, cd->lang.size) == kBlankSpacerFenceLang) {
+                l.finish();
+                l.inBlankSpacer = true;
+                l.blankSpacerBuf.clear();
+                break;
+            }
             l.finish();
             const int codeFs = std::max(18, l.baseHalfPt - 2);
             l.rtf += "\\trowd\\trgaph140\\trleft0\\clcbpat4\\clbrdrl\\brdrs\\brdrw42\\brdrcf2\\cellx" +
@@ -869,6 +1227,25 @@ int leaveBlock(MD_BLOCKTYPE type, void*, void* data) {
         case MD_BLOCK_P:
         case MD_BLOCK_H: l.finish(); break;
         case MD_BLOCK_CODE:
+            if (l.inBlankSpacer) {
+                l.inBlankSpacer = false;
+                int extraLines = 0;
+                const char* s = l.blankSpacerBuf.data();
+                const char* e = s + l.blankSpacerBuf.size();
+                while (s < e && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) ++s;
+                while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+                const auto res = std::from_chars(s, e, extraLines);
+                if (res.ec == std::errc{} && res.ptr == e && extraLines > 0) {
+                    extraLines = std::min(extraLines, 1000);
+                    for (int k = 0; k < extraLines; ++k) {
+                        l.paragraph(0, l.baseHalfPt, 0, 0);
+                        l.rtf += "\\~";
+                        l.finish();
+                    }
+                }
+                l.blankSpacerBuf.clear();
+                break;
+            }
             if (l.rtf.size() >= 6 && l.rtf.compare(l.rtf.size() - 6, 6, "\\line ") == 0)
                 l.rtf.resize(l.rtf.size() - 6);
             l.rtf += "\\cell }\\row\n{\\pard\\fs10 \\par}\n";
@@ -910,6 +1287,10 @@ int leaveSpan(MD_SPANTYPE type, void*, void* data) {
 
 int writeText(MD_TEXTTYPE type, const char* text, MD_SIZE count, void* data) {
     return safe(data, [&](Layout& l) {
+        if (l.inBlankSpacer) {
+            if (text && count > 0) l.blankSpacerBuf.append(text, count);
+            return;
+        }
         l.ensure();
         switch (type) {
         case MD_TEXT_NULLCHAR: l.unicode(0xfffd); break;
@@ -959,8 +1340,9 @@ std::string renderMarkdown(std::string_view source, const PreviewColors& colors,
     parser.enter_span = enterSpan;
     parser.leave_span = leaveSpan;
     parser.text = writeText;
-    if (source.size() > std::numeric_limits<MD_SIZE>::max() ||
-        md_parse(source.empty() ? "" : source.data(), static_cast<MD_SIZE>(source.size()), &parser, &layout)) return {};
+    const std::string processed = preserveExtraBlankLines(source);
+    if (processed.size() > std::numeric_limits<MD_SIZE>::max() ||
+        md_parse(processed.empty() ? "" : processed.data(), static_cast<MD_SIZE>(processed.size()), &parser, &layout)) return {};
     layout.finish();
     layout.rtf += '}';
     return layout.rtf;

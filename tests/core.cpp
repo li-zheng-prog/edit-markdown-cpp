@@ -419,6 +419,51 @@ int main() {
 
         const auto emptyRtf = renderMarkdown("", palette, 9000);
         assert(emptyRtf.rfind("{\\rtf1", 0) == 0);
+
+        // Strict Markdown line breaks + Obsidian-style extra blank lines (k >= 2 blank lines -> k - 1 extra blank lines)
+        const auto softRtf = renderMarkdown("Line 1\nLine 2\n", palette, 9000);
+        assert(softRtf.find("Line 1 Line 2") != std::string::npos);
+        assert(softRtf.find("Line 1\\line Line 2") == std::string::npos);
+        const auto hardRtf = renderMarkdown("Line 1  \nLine 2\n", palette, 9000);
+        assert(hardRtf.find("Line 1\\line Line 2") != std::string::npos);
+
+        // preserveExtraBlankLines: 0 or 1 blank line produces no spacer; 2 -> 1 extra; 3 -> 2 extra
+        assert(preserveExtraBlankLines("A\nB\n").find(kBlankSpacerFenceLang) == std::string::npos);
+        assert(preserveExtraBlankLines("A\n\nB\n").find(kBlankSpacerFenceLang) == std::string::npos);
+        assert(preserveExtraBlankLines("\n\n\nA\n\n\n").find(kBlankSpacerFenceLang) == std::string::npos);
+
+        const std::string sp1 = preserveExtraBlankLines("A\n\n\nB\n");
+        assert(sp1.find("```__moying_blank_spacer__\n1\n```") != std::string::npos);
+        const std::string spShot = preserveExtraBlankLines("测试\n\n测试\n\n\n\n测试");
+        assert(spShot.find("```__moying_blank_spacer__\n2\n```") != std::string::npos);
+        assert(spShot.find("```__moying_blank_spacer__\n1\n```") == std::string::npos);
+        const std::string spCrlfWs = preserveExtraBlankLines("A\r\n   \r\n\t\r\nB\r\n");
+        assert(spCrlfWs.find("```__moying_blank_spacer__\n1\n```") != std::string::npos);
+
+        // Fenced code blocks (``` / ~~~ / inside list), display math, and indented code blocks stay untouched inside
+        assert(preserveExtraBlankLines("```cpp\nint a;\n\n\nint b;\n```\n").find(kBlankSpacerFenceLang) == std::string::npos);
+        assert(preserveExtraBlankLines("~~~text\na\n\n\nb\n~~~\n").find(kBlankSpacerFenceLang) == std::string::npos);
+        assert(preserveExtraBlankLines("- item\n\n  ```cpp\n  a\n\n\n  b\n  ```\n").find(kBlankSpacerFenceLang) == std::string::npos);
+        assert(preserveExtraBlankLines("    code1\n\n\n    code2\n").find(kBlankSpacerFenceLang) == std::string::npos);
+        const auto mathThenBlank = extractMarkdownMath("$$\na = 1\n\n\nb = 2\n$$\n\n\nAfter\n");
+        const std::string mathSpaced = preserveExtraBlankLines(mathThenBlank.markdown);
+        assert(mathSpaced.find("```__moying_blank_spacer__\n1\n```") != std::string::npos);
+        assert(mathThenBlank.items.size() == 1 && mathThenBlank.items[0].latex.find("a = 1\n\n\nb = 2") != std::string::npos);
+
+        // Blockquotes & Callouts keep spacer inside the same '>' container; single empty '>' adds no spacer
+        assert(preserveExtraBlankLines("> a\n>\n> b\n").find(kBlankSpacerFenceLang) == std::string::npos);
+        const std::string quoteSp = preserveExtraBlankLines("> a\n>\n>\n> b\n");
+        assert(quoteSp.find("> ```__moying_blank_spacer__\n> 1\n> ```") != std::string::npos);
+        const std::string calloutSp = preserveExtraBlankLines("> [!NOTE]\n>\n>\n> body\n");
+        assert(calloutSp.find("> ```__moying_blank_spacer__\n> 1\n> ```") != std::string::npos);
+
+        // Lists indent the spacer to list content column so numbering & continuation stay intact
+        const std::string olSp = preserveExtraBlankLines("1. First\n\n\n1. Second\n");
+        assert(olSp.find("   ```__moying_blank_spacer__\n   1\n   ```") != std::string::npos);
+        const auto olRtf = renderMarkdown("1. First\n\n\n1. Second\n", palette, 9000);
+        assert(olRtf.find("1.") != std::string::npos && olRtf.find("2.") != std::string::npos);
+        const std::string ulContSp = preserveExtraBlankLines("- First\n\n\n  Second\n");
+        assert(ulContSp.find("  ```__moying_blank_spacer__\n  1\n  ```") != std::string::npos);
     }
 
     // 6. Material You palette generation tests

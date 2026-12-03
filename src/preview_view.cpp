@@ -17,6 +17,7 @@
 #include "preview_view.h"
 #include "document.h"
 #include "flowchart.h"
+#include "markdown.h"
 #include "math_ast.h"
 #include "math_render.h"
 #include "mindmap.h"
@@ -791,12 +792,14 @@ enum class BlockKind {
     MindmapBlock,
     FlowchartBlock,
     Hr,
+    BlankSpacer,
     Table,
 };
 
 struct BlockAst {
     BlockKind kind = BlockKind::Paragraph;
     int headingLevel = 1;
+    int blankLines = 0;
     int quoteDepth = 0;
     std::vector<uint32_t> quoteIds; // Active blockquote container IDs from outer to inner
     int listDepth = 0;
@@ -1063,12 +1066,26 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
         case MD_BLOCK_CODE: {
             st.closeParagraphIfOpen();
             const auto* d = static_cast<const MD_BLOCK_CODE_DETAIL*>(detail);
+            const bool isBlankSpacer = d && d->lang.text && d->lang.size > 0 &&
+                std::string_view(d->lang.text, d->lang.size) == kBlankSpacerFenceLang;
+            if (isBlankSpacer && st.pendingListMarker) {
+                st.ensureParagraphForInline();
+                st.closeParagraphIfOpen();
+            }
             BlockAst b{};
             b.kind = BlockKind::CodeBlock;
-            st.attachContext(b);
+            if (isBlankSpacer) {
+                b.quoteIds = st.activeQuoteIds;
+                b.quoteDepth = static_cast<int>(st.activeQuoteIds.size());
+                b.listDepth = static_cast<int>(st.lists.size());
+            } else {
+                st.attachContext(b);
+            }
             if (d && d->lang.text && d->lang.size > 0) {
                 b.codeLangUtf8.assign(d->lang.text, d->lang.size);
-                b.codeLangDisplay = displayCodeLang(b.codeLangUtf8);
+                if (!isBlankSpacer) {
+                    b.codeLangDisplay = displayCodeLang(b.codeLangUtf8);
+                }
             } else {
                 b.codeLangDisplay = L"Code";
             }
@@ -1188,6 +1205,23 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
                         b.mathLatex = toWide((*st.mathItems)[idx].latex);
                         b.codeText.clear();
                         b.codeUtf8.clear();
+                    }
+                } else if (b.codeLangUtf8 == kBlankSpacerFenceLang) {
+                    int extraLines = 0;
+                    const char* s = b.codeUtf8.data();
+                    const char* e = s + b.codeUtf8.size();
+                    while (s < e && (*s == ' ' || *s == '\t')) ++s;
+                    while (e > s && (e[-1] == ' ' || e[-1] == '\t')) --e;
+                    const auto res = std::from_chars(s, e, extraLines);
+                    if (res.ec == std::errc{} && res.ptr == e && extraLines > 0) {
+                        b.kind = BlockKind::BlankSpacer;
+                        b.blankLines = std::min(extraLines, 1000);
+                        b.codeText.clear();
+                        b.codeUtf8.clear();
+                        b.codeLangUtf8.clear();
+                        b.codeLangDisplay.clear();
+                    } else {
+                        st.doc.blocks.pop_back();
                     }
                 } else if (isMathFenceLang(b.codeLangUtf8)) {
                     // Advance fence cursor for explicit ```math / ```katex fenced blocks
@@ -1419,9 +1453,59 @@ void detectQuoteCallouts(ParsedDocument& doc) {
     }
 }
 
-// 解析完整 Markdown 文本：先抽取公式与代码块围栏行号，再运行 md4c 解析并识别 Callout
+// 规范化空行占位块：合并因不可见节点（如链接定义）而相邻的空行块，并剔除文档或引用容器首尾孤立空行
+void normalizeBlankSpacers(ParsedDocument& doc) {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i + 1 < doc.blocks.size();) {
+            auto& a = doc.blocks[i];
+            const auto& b = doc.blocks[i + 1];
+            if (a.kind == BlockKind::BlankSpacer && b.kind == BlockKind::BlankSpacer && a.quoteIds == b.quoteIds) {
+                a.blankLines = std::min(1000, a.blankLines + b.blankLines);
+                doc.blocks.erase(doc.blocks.begin() + static_cast<ptrdiff_t>(i + 1));
+                changed = true;
+            } else {
+                ++i;
+            }
+        }
+        auto hasQuoteId = [](const BlockAst& blk, uint32_t qid) {
+            return std::find(blk.quoteIds.begin(), blk.quoteIds.end(), qid) != blk.quoteIds.end();
+        };
+        for (size_t i = 0; i < doc.blocks.size();) {
+            const auto& b = doc.blocks[i];
+            if (b.kind != BlockKind::BlankSpacer) {
+                ++i;
+                continue;
+            }
+            bool remove = (b.blankLines <= 0);
+            if (!remove) {
+                if (b.quoteIds.empty()) {
+                    const bool hasPrev = (i > 0);
+                    const bool hasNext = (i + 1 < doc.blocks.size());
+                    if (!hasPrev || !hasNext) remove = true;
+                } else {
+                    const uint32_t qid = b.quoteIds.back();
+                    const bool isCallout = doc.quoteCallouts.find(qid) != doc.quoteCallouts.end();
+                    const bool hasPrev = isCallout || (i > 0 && hasQuoteId(doc.blocks[i - 1], qid));
+                    const bool hasNext = (i + 1 < doc.blocks.size() && hasQuoteId(doc.blocks[i + 1], qid));
+                    if (!hasPrev || !hasNext) remove = true;
+                }
+            }
+            if (remove) {
+                doc.blocks.erase(doc.blocks.begin() + static_cast<ptrdiff_t>(i));
+                changed = true;
+            } else {
+                ++i;
+            }
+        }
+    }
+}
+
+// 解析完整 Markdown 文本：先抽取公式与代码块围栏行号、保留连续多余空行，再运行 md4c 解析并识别 Callout
 ParsedDocument parseMarkdownDoc(std::string_view utf8, bool englishUi = false) {
     const MathPreprocessResult pre = extractMarkdownMath(utf8);
+    const std::string withSpacers = preserveExtraBlankLines(pre.markdown);
     const std::vector<ScannedFenceBlock> scannedFences = scanFencedCodeBlocks(utf8);
     ParseState st{};
     st.mathItems = &pre.items;
@@ -1435,10 +1519,11 @@ ParsedDocument parseMarkdownDoc(std::string_view utf8, bool englishUi = false) {
     parser.enter_span = mdEnterSpan;
     parser.leave_span = mdLeaveSpan;
     parser.text = mdText;
-    if (pre.markdown.size() <= std::numeric_limits<MD_SIZE>::max()) {
-        md_parse(pre.markdown.empty() ? "" : pre.markdown.data(), static_cast<MD_SIZE>(pre.markdown.size()), &parser, &st);
+    if (withSpacers.size() <= std::numeric_limits<MD_SIZE>::max()) {
+        md_parse(withSpacers.empty() ? "" : withSpacers.data(), static_cast<MD_SIZE>(withSpacers.size()), &parser, &st);
     }
     detectQuoteCallouts(st.doc);
+    normalizeBlankSpacers(st.doc);
     return std::move(st.doc);
 }
 
@@ -1575,6 +1660,7 @@ struct PreparedTableRow {
 struct PreparedBlock {
     BlockKind kind = BlockKind::Paragraph;
     int headingLevel = 1;
+    int blankLines = 0;
     int quoteDepth = 0;
     std::vector<uint32_t> quoteIds;
     int listDepth = 0;
@@ -2567,6 +2653,7 @@ struct MarkdownPreview::Impl {
             PreparedBlock pb{};
             pb.kind = b.kind;
             pb.headingLevel = b.headingLevel;
+            pb.blankLines = b.blankLines;
             pb.quoteDepth = b.quoteDepth;
             pb.quoteIds = b.quoteIds;
             pb.listDepth = b.listDepth;
@@ -2752,6 +2839,7 @@ struct MarkdownPreview::Impl {
                 break;
             }
             case BlockKind::Hr:
+            case BlockKind::BlankSpacer:
                 break;
 
             case BlockKind::Table: {
@@ -3913,6 +4001,13 @@ struct MarkdownPreview::Impl {
                 visuals.push_back(VisualItem::make(VisualItem::Kind::HrLine,
                     makeRectF(blockLeft, y, blockLeft + blockW, y + hh), hh * 0.5f, 0));
                 y += isLastInInnerQuote ? std::round(4.0f * s) : std::round(16.0f * s);
+                break;
+            }
+
+            case BlockKind::BlankSpacer: {
+                if (b.blankLines > 0) {
+                    y += static_cast<float>(b.blankLines) * bodyLineSpacing;
+                }
                 break;
             }
 
