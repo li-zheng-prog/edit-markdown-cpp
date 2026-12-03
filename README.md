@@ -60,7 +60,7 @@ Get the latest Windows x64 builds from [**GitHub Releases**](https://github.com/
 
 - **Browser-Style Multi-Tab Bar & Quick Control Panel (`∨`):** Attached squircle tabs with drag-to-reorder, automatic duplicate-filename disambiguation (showing parent folder names), closed-tab recovery (`Ctrl+Shift+T`), and a floating quick panel for file actions, view modes (*Editor / Split / Preview*), and font size.
 - **Unified Workspace Card:** Editor and live preview live inside a single continuous-corner card separated by a clean hairline split, paired with a frameless auto-fading overlay scrollbar along the workspace edge.
-- **Hover-Expandable Frosted-Glass Rail:** Collapses into a slim edge strip to maximize writing space and expands on hover with real-time Gaussian blur to switch between Editor and Settings.
+- **Hover-Expandable Navigation Rail:** Collapses into a slim edge strip to maximize writing space and expands on hover into a solid floating surface to switch between Editor and Settings.
 - **Material You (OKLCH) Dynamic Colors:** Perceptually uniform OKLCH tonal palette generation with smooth sRGB gamut clamping. Follow the Windows system accent color or choose from 6 built-in presets (*Classic Blue*, *Sage Green*, *Terracotta*, *Lavender*, *Sea Salt*, and *Berry Pink*).
 - **Pure-Neutral Dark Mode + Windows 11 Acrylic:** Dark surfaces use strictly neutral grays (`R = G = B`) with zero color-cast tint, layered over Windows 11 DWM Acrylic translucency while keeping Material You accents focused on interactive controls.
 - **Unified Syntax Bar Drawer:** Collapses and expands as a single continuous sliding-and-fading drawer with symmetric spring motion and an automatic overflow menu (`…`) on narrow panes.
@@ -174,10 +174,10 @@ Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.0.0-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.1.0-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.0.0-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.1.0-win64-setup.exe`.
 
 </details>
 

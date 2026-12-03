@@ -3,6 +3,22 @@
 All notable changes to **Edit Markdown** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-03
+
+### Added
+- **Customizable Split & Floating Rail Layout**: Added Settings options to place the Preview pane on the Left or Right (automatically mirroring the split ratio) and dock the hover-expandable navigation rail to the Left, Right, or Bottom edge.
+
+### Changed
+- **Solid Floating Navigation Rail (Default Bottom)**: Restored the hover-expandable navigation rail (`Edit` / `Settings`) to an opaque solid floating surface with solid active/hover fills, removed the background capture and 3-pass Gaussian blur pipeline, and set the default rail dock position to **Bottom** (preserving existing user preferences).
+
+### Fixed
+- **Fast Splitter Drag Incomplete Rendering**: Switched live splitter dragging (when Readable Line Width is disabled) to single-surface atomic offscreen composition in the main window backbuffer (`BitBlt` per frame, with alpha-gated pane reveal on release) and display-refresh-aware drag pacing, eliminating black strips, partial panes, and DWM `WS_EX_LAYERED` resize tearing across both panes.
+- **Cold-Start Black Flash**: Gated Acrylic layered child panes (`alpha=0`) until theme background submission and verified synchronous first-frame painting complete, with bounded retries and safe fallback; non-Acrylic paths perform final-layout synchronous first paint without adding layered styles.
+- **View-Mode Switch Black Flash**: Unified Code / Split / Preview view switching behind the same pane-reveal synchronization pipeline so hidden-to-visible panes and resized layered panes paint their latest content before becoming opaque, with non-client frame refresh for horizontal scrollbars.
+- **Core Control Creation & Preview Render Resilience**: Reported fatal Scintilla editor/document creation failures cleanly instead of opening an unusable window; degraded gracefully to Code-only mode with notification if preview creation fails; added zero-allocation theme-color fallback, error-aware Direct2D device-resource recreation, and bounded retry for preview buffer or `EndDraw` failures.
+
+---
+
 ## [2.0.0] - 2026-12-02
 
 ### Added

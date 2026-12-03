@@ -158,16 +158,91 @@ int main() {
         assert(st.size() == md.size());
         assert(st[md.find("int")] == CodeKeyword);
         assert(st[md.find("1;")] == CodeNumber);
+        assert(st[md.find("$a_1")] == MathDelim);
         assert(st[md.find("a_1")] == Math);
-        assert(st[md.find("_1")] == Math); // underscore inside math must NOT become Italic!
+        assert(st[md.find("_1")] == MathOperator); // underscore inside math must be MathOperator, NOT Italic!
+        assert(st[md.find("1 +")] == MathNumber);
         assert(st[md.find("$5")] == Normal); // currency must NOT become Math!
-        assert(st[md.find("\\frac")] == Math);
+        assert(st[md.find("$$\n\\frac")] == MathDelim);
+        assert(st[md.find("\\frac")] == MathCommand);
+        assert(st[md.find("{a}")] == MathBracket);
         assert(st[md.find("| ---")] == TablePipe);
         assert(st[md.find("| a")] == TablePipe);
         assert(st[md.find("- nested")] == Marker); // 4-space nested list must NOT become Code!
         assert(st[md.find("bar")] == Normal); // intraword underscore must NOT become Italic!
         assert(st[md.find("(lang))") + 6] == Link); // balanced parens in URL stay Link!
         assert(st[md.find("\n---") + 1] == Marker); // standalone HR highlighted as Marker!
+
+        // Obsidian-style Callout/blockquote with lazy-continuation multi-line $$ (no '>' on interior lines)
+        // must keep exact $$ pairing and full LaTeX syntax highlighting in both highlight() and extractMarkdownMath().
+        const std::string calloutDoc =
+            ">[!tip]\n"
+            ">**例 3** 求 $\\displaystyle\\int\\sec x\\,dx$.\n"
+            ">\n"
+            ">**解**\n"
+            ">\n"
+            ">$$\n"
+            "\\begin{aligned}\n"
+            "\\int\\sec x\\,dx\n"
+            "&=\\int\\frac{\\sec x(\\sec x+\\tan x)}{\\sec x+\\tan x}\\,dx\\\\\n"
+            "&=\\ln|\\sec x+\\tan x|+2x+C. % note\n"
+            "\\end{aligned}\n"
+            ">$$\n"
+            ">\n"
+            ">**例 4** 求 $\\displaystyle\\int\\csc x\\,dx$.\n"
+            ">\n"
+            ">**解**\n"
+            ">\n"
+            ">$$\n"
+            "\\begin{aligned}\n"
+            "\\int\\csc x\\,dx &= \\ln|\\csc x-\\cot x|+C.\n"
+            "\\end{aligned}\n"
+            "$$\n";
+        const auto cst = highlight(calloutDoc);
+        assert(cst.size() == calloutDoc.size());
+        assert(cst[calloutDoc.find("[!tip]")] == Heading);
+        assert(cst[calloutDoc.find("\\displaystyle")] == MathKeyword);
+        assert(cst[calloutDoc.find("\\int\\sec")] == MathCommand);
+        assert(cst[calloutDoc.find("\\,dx")] == MathEscape);
+        assert(cst[calloutDoc.find(">$$") + 1] == MathDelim);
+        assert(cst[calloutDoc.find("\\begin{aligned}")] == MathKeyword);
+        assert(cst[calloutDoc.find("{aligned}")] == MathBracket);
+        assert(cst[calloutDoc.find("aligned}")] == MathEnv);
+        assert(cst[calloutDoc.find("&=\\int")] == MathOperator);
+        assert(cst[calloutDoc.find("\\frac")] == MathCommand);
+        assert(cst[calloutDoc.find("\\\\\n")] == MathEscape);
+        assert(cst[calloutDoc.find("2x")] == MathNumber);
+        assert(cst[calloutDoc.find("2x") + 1] == Math); // 'x' after '2' must stay Math, NOT swallowed as numeric suffix!
+        assert(cst[calloutDoc.find("% note")] == MathComment);
+        assert(cst[calloutDoc.find("\\end{aligned}")] == MathKeyword);
+        assert(cst[calloutDoc.find("**例 4**")] == Strong); // must NOT be swallowed as math!
+        assert(cst[calloutDoc.find("**解**\n>\n>$$\n\\begin{aligned}\n\\int\\csc")] == Strong);
+        assert(cst[calloutDoc.find("\\csc x-")] == MathCommand);
+
+        // Edge cases: top-level math starting with `> 0`, single-line `$$a$$ and $$b$$`,
+        // `$$a$$ trailing` before another block, `\\$$` closing, and unclosed `>$$` stopped by blank line.
+        const std::string edgeMath =
+            "$$\n"
+            "x + y\n"
+            "> 0\n"
+            "$$\n\n"
+            "$$a$$ and $$b$$\n"
+            "$$c$$ trailing\n"
+            "$$\n"
+            "d\\\\$$\n\n"
+            "> $$\n"
+            "> unclosed\n\n"
+            "$$\n"
+            "E = mc^2\n"
+            "$$\n";
+        const auto est = highlight(edgeMath);
+        assert(est[edgeMath.find("> 0")] == MathOperator); // NOT Quote!
+        assert(est[edgeMath.find(" and ")] == Normal);
+        assert(est[edgeMath.find("trailing")] == Normal);
+        assert(est[edgeMath.find("\\\\$$")] == MathEscape);
+        assert(est[edgeMath.find("\\\\$$") + 2] == MathDelim);
+        assert(est[edgeMath.find("E = mc^2")] == Math);
+        assert(est[edgeMath.find("= mc^2")] == MathOperator);
     }
 
     // 4. LaTeX Math preprocessor & AST parser tests
@@ -191,9 +266,107 @@ int main() {
         assert(pre.markdown.find("$10") != std::string::npos);
         assert(pre.markdown.find("`$x$`") != std::string::npos);
 
+        // Obsidian Callout/blockquote lazy-continuation display math extraction (both `>$$` and `$$` closers)
+        const std::string calloutExtract =
+            ">[!tip]\n"
+            ">**例 3** 求 $\\displaystyle\\int\\sec x\\,dx$.\n"
+            ">\n"
+            ">$$\n"
+            "\\begin{aligned}\n"
+            "\\int\\sec x\\,dx &= \\ln|\\sec x+\\tan x|+C.\n"
+            "\\end{aligned}\n"
+            ">$$\n"
+            ">\n"
+            ">**例 4** 求 $\\displaystyle\\int\\csc x\\,dx$.\n"
+            ">\n"
+            ">$$\n"
+            "\\begin{aligned}\n"
+            "\\int\\csc x\\,dx &= \\ln|\\csc x-\\cot x|+C.\n"
+            "\\end{aligned}\n"
+            "$$\n";
+        const auto cpre = extractMarkdownMath(calloutExtract);
+        assert(cpre.items.size() == 4);
+        assert(!cpre.items[0].display && cpre.items[0].latex == "\\displaystyle\\int\\sec x\\,dx");
+        assert(cpre.items[1].display && cpre.items[1].latex.find("\\sec x+\\tan x") != std::string::npos);
+        assert(!cpre.items[2].display && cpre.items[2].latex == "\\displaystyle\\int\\csc x\\,dx");
+        assert(cpre.items[3].display && cpre.items[3].latex.find("\\csc x-\\cot x") != std::string::npos);
+        assert(cpre.markdown.find(">**例 4**") != std::string::npos);
+        assert(cpre.markdown.find(">```__moying_math_block__\n>1\n>```") != std::string::npos);
+        assert(cpre.markdown.find(">```__moying_math_block__\n>3\n>```") != std::string::npos);
+
+        // Edge extraction checks: `> 0` inside top-level `$$`, `$$a$$ and $$b$$`, `\\$$`, unclosed `>$$`
+        const std::string edgeExtract =
+            "$$\nx\n> 0\n$$\n\n"
+            "$$a$$ and $$b$$\n"
+            "$$c$$ text\n"
+            "$$\nd\\\\$$\n\n"
+            "> $$\n"
+            "> still typing\n\n"
+            "$$\nE = mc^2\n$$\n";
+        const auto epre = extractMarkdownMath(edgeExtract);
+        assert(epre.items.size() == 6);
+        assert(epre.items[0].display && epre.items[0].latex == "x\n> 0");
+        assert(epre.items[1].display && epre.items[1].latex == "a");
+        assert(epre.items[2].display && epre.items[2].latex == "b");
+        assert(epre.items[3].display && epre.items[3].latex == "c");
+        assert(epre.items[4].display && epre.items[4].latex == "d\\\\");
+        assert(epre.items[5].display && epre.items[5].latex == "E = mc^2");
+        assert(epre.markdown.find(" and ") != std::string::npos);
+        assert(epre.markdown.find(" text") != std::string::npos);
+
         // AST structural checks
         const auto fracAst = parseLatexMath(L"\\frac{a+b}{c}");
         assert(fracAst.kind == MathNodeKind::Frac && fracAst.hasBar && fracAst.children.size() == 2);
+
+        // Single-token unbraced arguments: `\frac13\cos^3 x`, `x^12`, `\sqrt2x` (regression for 例 5)
+        const auto ex5Ast = parseLatexMath(L"-\\cos x + \\frac13\\cos^3 x + C.");
+        assert(ex5Ast.kind == MathNodeKind::Row);
+        bool sawOneThird = false;
+        bool sawCosCubed = false;
+        for (const auto& ch : ex5Ast.children) {
+            if (ch.kind == MathNodeKind::Frac && ch.children.size() == 2 &&
+                ch.children[0].kind == MathNodeKind::Text && ch.children[0].text == L"1" &&
+                ch.children[1].kind == MathNodeKind::Text && ch.children[1].text == L"3") {
+                sawOneThird = true;
+            }
+            if (ch.kind == MathNodeKind::Scripts && ch.children.size() == 3 &&
+                ch.children[0].kind == MathNodeKind::Text && ch.children[0].text == L"cos" &&
+                ch.children[2].kind == MathNodeKind::Text && ch.children[2].text == L"3") {
+                sawCosCubed = true;
+            }
+        }
+        assert(sawOneThird && sawCosCubed);
+
+        const auto supTwoDigits = parseLatexMath(L"x^12");
+        assert(supTwoDigits.kind == MathNodeKind::Row && supTwoDigits.children.size() == 2);
+        assert(supTwoDigits.children[0].kind == MathNodeKind::Scripts &&
+               supTwoDigits.children[0].children[2].text == L"1");
+        assert(supTwoDigits.children[1].kind == MathNodeKind::Text && supTwoDigits.children[1].text == L"2");
+
+        const auto sqrtUnbraced = parseLatexMath(L"\\sqrt2x");
+        assert(sqrtUnbraced.kind == MathNodeKind::Row && sqrtUnbraced.children.size() == 2);
+        assert(sqrtUnbraced.children[0].kind == MathNodeKind::Sqrt &&
+               sqrtUnbraced.children[0].children[0].text == L"2");
+
+        // `\rightarrow` / `\rightleftharpoons` inside `\left(...\right)` must NOT prematurely close `\left`
+        const auto arrowDelim = parseLatexMath(L"\\left( x \\rightarrow y \\right)");
+        assert(arrowDelim.kind == MathNodeKind::Delimited && arrowDelim.leftDelim == L"(" && arrowDelim.rightDelim == L")");
+        assert(arrowDelim.children.size() == 1 && arrowDelim.children[0].kind == MathNodeKind::Row &&
+               arrowDelim.children[0].children.size() == 3);
+        assert(arrowDelim.children[0].children[1].text == L"\u2192");
+
+        // `\displaystyle` propagation & `\alpha*x` star boundary & `%` comment skipping
+        const auto dispAst = parseLatexMath(L"\\displaystyle\\int\\cot x\\,dx % trailing comment");
+        assert(dispAst.kind == MathNodeKind::Row && dispAst.displayOverride == 1);
+        assert(dispAst.children.size() >= 4);
+
+        const auto mulAst = parseLatexMath(L"\\alpha*x");
+        assert(mulAst.kind == MathNodeKind::Row && mulAst.children.size() == 3);
+        assert(mulAst.children[0].text == L"\u03B1" && mulAst.children[1].text == L"\u2217" && mulAst.children[2].text == L"x");
+
+        // Top-level `\\` line breaks with optional `[4pt]` and trailing `\\`
+        const auto multiLineAst = parseLatexMath(L"a = 1 \\\\[4pt] b = 2 \\\\ c = 3 \\\\");
+        assert(multiLineAst.kind == MathNodeKind::Matrix && multiLineAst.rows.size() == 3);
 
         const auto sqrtAst = parseLatexMath(L"\\sqrt[3]{x^2 + 1}");
         assert(sqrtAst.kind == MathNodeKind::Sqrt && sqrtAst.children.size() == 2);
@@ -1165,6 +1338,42 @@ int main() {
 
         DestroyWindow(recvHwnd);
         UnregisterClassW(testClass, wc.hInstance);
+    }
+
+    // [测试组 14] 预览模块与悬浮栏位置默认配置、分栏比例翻转及三边对称留白校验
+    {
+        auto approxEq = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+        const AppSettings defaults{};
+        assert(defaults.previewPosition == PreviewPosition::Left);
+        assert(defaults.railPosition == RailPosition::Bottom);
+        assert(defaults.splitPercent == 50);
+
+        // 限制行宽开启时，无论预览居左或居右均锁定 50% / 50%
+        assert(approxEq(computeLeftPaneRatio(PreviewPosition::Left, 0.35, true), 0.5));
+        assert(approxEq(computeLeftPaneRatio(PreviewPosition::Right, 0.35, true), 0.5));
+
+        // 预览占 40%（编辑占 60%）：居左时左栏占 40%，切换居右后左栏（编辑）自动翻转为 60%
+        assert(approxEq(computeLeftPaneRatio(PreviewPosition::Left, 0.40, false), 0.40));
+        assert(approxEq(computeLeftPaneRatio(PreviewPosition::Right, 0.40, false), 0.60));
+
+        // 拖拽反算与往返一致：预览居右时左栏拖至 65%（编辑 65%），反算预览占比 35%，再切回居左后预览仍占 35%
+        const double previewShare = previewRatioFromLeftPaneRatio(PreviewPosition::Right, 0.65);
+        assert(approxEq(previewShare, 0.35));
+        assert(approxEq(computeLeftPaneRatio(PreviewPosition::Left, previewShare, false), 0.35));
+        assert(approxEq(computeLeftPaneRatio(PreviewPosition::Right, previewShare, false), 0.65));
+
+        // 越界比例钳制到 [0.20, 0.80]
+        assert(approxEq(computeLeftPaneRatio(PreviewPosition::Left, 0.05, false), 0.20));
+        assert(approxEq(computeLeftPaneRatio(PreviewPosition::Right, 0.05, false), 0.80));
+        assert(approxEq(previewRatioFromLeftPaneRatio(PreviewPosition::Right, 0.95), 0.20));
+
+        // 悬浮栏三边停靠外留白对称转移：仅停靠边预留 railGutter(20)，其余边保持 panelGap(8)
+        const auto insRight = computeWorkspaceInsets(RailPosition::Right, 8, 20);
+        assert(insRight.left == 8 && insRight.right == 20 && insRight.bottom == 8);
+        const auto insLeft = computeWorkspaceInsets(RailPosition::Left, 8, 20);
+        assert(insLeft.left == 20 && insLeft.right == 8 && insLeft.bottom == 8);
+        const auto insBottom = computeWorkspaceInsets(RailPosition::Bottom, 8, 20);
+        assert(insBottom.left == 8 && insBottom.right == 8 && insBottom.bottom == 20);
     }
     return 0;
 }

@@ -1,6 +1,7 @@
 #pragma once
 // 主题与配色引擎：负责 Material You (OKLCH) 动态调色板生成、系统外观读取及注册表设置持久化。
 #include <windows.h>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <string>
@@ -35,6 +36,48 @@ enum class ViewMode : int {
     Preview = 2,
 };
 
+// 双栏模式下预览模块所在侧（居左 / 居右；默认居左，保持与旧版一致）
+enum class PreviewPosition : int {
+    Left = 0,
+    Right = 1,
+};
+
+// 悬浮导航栏停靠位置（居左 / 居右 / 底部；默认底部）
+enum class RailPosition : int {
+    Left = 0,
+    Right = 1,
+    Bottom = 2,
+};
+
+// 工作区左/右/底三边外留白（像素）
+struct WorkspaceInsets {
+    int left = 0;
+    int right = 0;
+    int bottom = 0;
+};
+
+// 仅在悬浮栏停靠边预留独立外边距通道 railGutter，其余边恢复常规 panelGap
+inline constexpr WorkspaceInsets computeWorkspaceInsets(RailPosition railPos, int panelGap, int railGutter) {
+    return WorkspaceInsets{
+        (railPos == RailPosition::Left) ? railGutter : panelGap,
+        (railPos == RailPosition::Right) ? railGutter : panelGap,
+        (railPos == RailPosition::Bottom) ? railGutter : panelGap,
+    };
+}
+
+// 计算双栏分屏下左侧窗格应占宽度比例（previewRatio 为预览区占比，限制行宽时锁定 0.5）
+inline constexpr double computeLeftPaneRatio(PreviewPosition previewPos, double previewRatio, bool limitLineWidth) {
+    if (limitLineWidth) return 0.5;
+    const double clamped = std::clamp(previewRatio, 0.20, 0.80);
+    return (previewPos == PreviewPosition::Left) ? clamped : (1.0 - clamped);
+}
+
+// 根据拖拽得到的左侧窗格占比反算预览区占比（使切换左右位置时比例跟随模块翻转）
+inline constexpr double previewRatioFromLeftPaneRatio(PreviewPosition previewPos, double leftPaneRatio) {
+    const double clamped = std::clamp(leftPaneRatio, 0.20, 0.80);
+    return (previewPos == PreviewPosition::Left) ? clamped : (1.0 - clamped);
+}
+
 // 预设强调色方案及其三分区色板预览颜色
 struct AccentPreset {
     const wchar_t* name;
@@ -59,8 +102,10 @@ struct AppSettings {
     LanguageMode languageMode = LanguageMode::System;
     int accentIndex = 0; // 0 = System Accent
     ViewMode viewMode = ViewMode::Split;
+    PreviewPosition previewPosition = PreviewPosition::Left;
+    RailPosition railPosition = RailPosition::Bottom;
     int fontSizePt = 12;
-    int splitPercent = 50;
+    int splitPercent = 50; // 预览区宽度占比（20..80，切换左右时跟随预览模块翻转）
     FontConfig fonts{};
 };
 

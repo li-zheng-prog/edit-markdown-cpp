@@ -719,8 +719,35 @@ void tokenizeDiff(std::string_view code, TokenBuilder& out) {
     }
 }
 
-// LaTeX 源码分词：识别 % 注释、\cmd 控制序列（区分环境/结构指令）、数学操作符与分组括号
+// LaTeX 源码分词：识别 % 注释、\begin/\end 环境名、结构/样式指令、普通 \命令、转义/换行符、
+// 分组括号、数学运算符、纯数字字面量及 \text{...} 文本块（避免把 2x 误吃成带后缀数字）
 void tokenizeLatex(std::string_view code, TokenBuilder& out) {
+    static const std::unordered_set<std::string_view> kControlCmds = {
+        "begin", "end",
+        "left", "right", "middle",
+        "big", "Big", "bigg", "Bigg",
+        "bigl", "bigr", "Bigl", "Bigr",
+        "biggl", "biggr", "Biggl", "Biggr",
+        "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle",
+        "limits", "nolimits",
+        "text", "textrm", "textbf", "textit", "texttt", "mbox",
+        "mathrm", "mathbf", "mathit", "mathsf", "mathtt",
+        "mathbb", "mathcal", "mathscr", "mathfrak", "boldsymbol", "bm", "rm", "bf",
+        "operatorname", "operatorname*", "phantom",
+        "color", "textcolor",
+        "tag", "tag*", "label", "nonumber", "notag", "hline", "hdashline",
+        "documentclass", "usepackage", "newcommand", "renewcommand",
+        "section", "subsection", "subsubsection", "DeclareMathOperator"
+    };
+    static const std::unordered_set<std::string_view> kStarredCmds = {
+        "operatorname", "hspace", "vspace", "tag",
+        "section", "subsection", "subsubsection",
+        "newcommand", "renewcommand", "DeclareMathOperator"
+    };
+    static const std::unordered_set<std::string_view> kRawTextCmds = {
+        "text", "textrm", "textbf", "textit", "texttt", "mbox"
+    };
+
     const size_t n = code.size();
     for (size_t i = 0; i < n;) {
         const char c = code[i];
@@ -734,12 +761,82 @@ void tokenizeLatex(std::string_view code, TokenBuilder& out) {
         if (c == '\\') {
             if (i + 1 < n && isAlpha(code[i + 1])) {
                 size_t j = i + 2;
-                while (j < n && (isAlpha(code[j]) || code[j] == '*')) ++j;
+                while (j < n && isAlpha(code[j])) ++j;
+                const std::string_view baseCmd = code.substr(i + 1, j - i - 1);
+                if (j < n && code[j] == '*' && kStarredCmds.find(baseCmd) != kStarredCmds.end()) {
+                    ++j;
+                }
                 const std::string_view cmd = code.substr(i + 1, j - i - 1);
-                const bool isEnv = (cmd == "begin" || cmd == "end" || cmd == "usepackage" || cmd == "documentclass" ||
-                                    cmd == "section" || cmd == "subsection" || cmd == "newcommand");
-                out.push(i, j - i, isEnv ? CodeToken::Control : CodeToken::Keyword);
+                const bool isCtrl = kControlCmds.find(cmd) != kControlCmds.end();
+                out.push(i, j - i, isCtrl ? CodeToken::Control : CodeToken::Keyword);
                 i = j;
+
+                // Highlight `{envName}` after \begin / \end and `{colorName}` after \color / \textcolor as Type
+                if (cmd == "begin" || cmd == "end" || cmd == "color" || cmd == "textcolor") {
+                    size_t ws = i;
+                    while (ws < n && (code[ws] == ' ' || code[ws] == '\t')) ++ws;
+                    if (ws < n && code[ws] == '{') {
+                        if (ws > i) out.push(i, ws - i, CodeToken::Plain);
+                        out.push(ws, 1, CodeToken::Function);
+                        size_t nameStart = ws + 1;
+                        size_t nameEnd = nameStart;
+                        while (nameEnd < n && code[nameEnd] != '}' && code[nameEnd] != '\n' && code[nameEnd] != '{') {
+                            ++nameEnd;
+                        }
+                        if (nameEnd > nameStart) {
+                            out.push(nameStart, nameEnd - nameStart, CodeToken::Type);
+                        }
+                        if (nameEnd < n && code[nameEnd] == '}') {
+                            out.push(nameEnd, 1, CodeToken::Function);
+                            i = nameEnd + 1;
+                        } else {
+                            i = nameEnd;
+                        }
+                    }
+                    continue;
+                }
+
+                // Keep literal prose inside \text{...} / \textrm{...} / \mbox{...} cleanly Plain
+                if (kRawTextCmds.find(cmd) != kRawTextCmds.end()) {
+                    size_t ws = i;
+                    while (ws < n && (code[ws] == ' ' || code[ws] == '\t')) ++ws;
+                    if (ws < n && code[ws] == '{') {
+                        if (ws > i) out.push(i, ws - i, CodeToken::Plain);
+                        out.push(ws, 1, CodeToken::Function);
+                        size_t k = ws + 1;
+                        int braceDepth = 1;
+                        size_t segStart = k;
+                        while (k < n && braceDepth > 0) {
+                            if (code[k] == '\\' && k + 1 < n) {
+                                if (k > segStart) out.push(segStart, k - segStart, CodeToken::Plain);
+                                out.push(k, 2, CodeToken::Escape);
+                                k += 2;
+                                segStart = k;
+                                continue;
+                            }
+                            if (code[k] == '{') {
+                                ++braceDepth;
+                                ++k;
+                            } else if (code[k] == '}') {
+                                --braceDepth;
+                                if (braceDepth == 0) {
+                                    if (k > segStart) out.push(segStart, k - segStart, CodeToken::Plain);
+                                    out.push(k, 1, CodeToken::Function);
+                                    ++k;
+                                    break;
+                                }
+                                ++k;
+                            } else {
+                                ++k;
+                            }
+                        }
+                        if (braceDepth > 0 && k > segStart) {
+                            out.push(segStart, k - segStart, CodeToken::Plain);
+                        }
+                        i = k;
+                    }
+                    continue;
+                }
                 continue;
             }
             if (i + 1 < n) {
@@ -747,19 +844,29 @@ void tokenizeLatex(std::string_view code, TokenBuilder& out) {
                 i += 2;
                 continue;
             }
+            out.push(i, 1, CodeToken::Escape);
+            ++i;
+            continue;
         }
-        if (c == '$' || c == '&' || c == '^' || c == '_') {
+        if (c == '$' || c == '&' || c == '^' || c == '_' ||
+            c == '=' || c == '+' || c == '-' || c == '*' || c == '/' ||
+            c == '<' || c == '>' || c == '|' || c == '!' || c == '\'') {
             out.push(i, 1, CodeToken::Operator);
             ++i;
             continue;
         }
-        if (c == '{' || c == '}' || c == '[' || c == ']') {
-            out.push(i, 1, CodeToken::Type);
+        if (c == '{' || c == '}' || c == '[' || c == ']' || c == '(' || c == ')') {
+            out.push(i, 1, CodeToken::Function);
             ++i;
             continue;
         }
         if (isDigit(c)) {
-            size_t j = scanNumber(code, i, false);
+            size_t j = i + 1;
+            while (j < n && isDigit(code[j])) ++j;
+            if (j + 1 < n && code[j] == '.' && isDigit(code[j + 1])) {
+                ++j;
+                while (j < n && isDigit(code[j])) ++j;
+            }
             out.push(i, j - i, CodeToken::Number);
             i = j;
             continue;

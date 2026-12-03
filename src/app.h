@@ -150,6 +150,7 @@ private:
         RuntimeGuard(const RuntimeGuard&) = delete;
         RuntimeGuard& operator=(const RuntimeGuard&) = delete;
         bool comInitialized = false;
+        bool scintillaRegistered = false;
     };
 
     using SciDirectFn = intptr_t (*)(intptr_t, unsigned int, uintptr_t, intptr_t);
@@ -207,6 +208,8 @@ private:
     bool settingsPageVisible_ = false;
     bool initializing_ = false;
     bool initialLayoutDone_ = false;
+    int lastLayoutClientW_ = 0;
+    int lastLayoutClientH_ = 0;
     bool previewPendingSync_ = false;
     bool themeRefreshPosted_ = false;
     bool exportingPdf_ = false;
@@ -217,6 +220,26 @@ private:
     bool wasMinimized_ = false;
     bool compactRail_ = false;
     double splitRatio_ = 0.5;
+
+    // 启动初始化错误上报、预览降级状态与窗格首绘/视图切换呈现门控
+    bool startupCreateFailed_ = false;
+    std::wstring startupErrorMessage_;
+    bool previewUnavailable_ = false;
+    bool previewUnavailableNotified_ = false;
+    DWORD previewInitErrorCode_ = 0;
+    bool inStartupShowWindow_ = false;
+    bool paneRevealPending_ = false;
+    bool editorAlphaGated_ = false;
+    bool previewAlphaGated_ = false;
+    bool editorRevealDone_ = false;
+    bool previewRevealDone_ = false;
+    int paneRevealRetries_ = 0;
+
+    // Scintilla 子窗 WM_PAINT 观测（轻量子类），用于验证像素确实提交而不只信 RedrawWindow 返回
+    bool editorSubclassInstalled_ = false;
+    uint64_t editorPaintSeq_ = 0;
+    int editorLastPaintW_ = 0;
+    int editorLastPaintH_ = 0;
 
     // Reusable offscreen DIB backbuffers to avoid per-frame bitmap churn
     px::CachedBuffer mainBuffer_;
@@ -231,18 +254,15 @@ private:
     RECT lastSettingsRect_{};
 
     // Layout geometry cached for hit testing & double-buffered painting
-    // Floating right frosted-glass capsule (collapses into a thick vertical bar when unused; expands on hover)
+    // Floating right solid navigation capsule (collapses into a thick vertical bar when unused; expands on hover)
     bool railExpanded_ = false;
     bool railOverlayShown_ = false;
     bool railHovered_ = false;
-    bool railBackdropDirty_ = true;
-    bool railBlurScheduled_ = false;
     double railExpandAnimPos_ = 0.0;
     double railExpandAnimTarget_ = 0.0;
     double railExpandAnimVel_ = 0.0;
     bool railExpandAnimActive_ = false;
     LONGLONG railExpandAnimLastQpc_ = 0;
-    LONGLONG railLastBlurQpc_ = 0;
     int railOverlayHoverId_ = 0;
     int railOverlayPressId_ = 0;
     int railOverlayW_ = 0;
@@ -257,10 +277,7 @@ private:
     RECT railExpandedRect_{};
     RECT railHitZoneRect_{};
     RECT railCurCardRect_{};
-    RECT railBackdropCapRect_{};
-    px::CachedBuffer railBackdropBuf_;
     px::CachedBuffer railOverlayBuf_;
-    px::CachedBuffer railChildScratchBuf_;
     int cachedRailLabelDpi_ = 0;
     bool cachedRailLabelEng_ = false;
     int cachedRailLabelW_ = 0;
@@ -349,6 +366,8 @@ private:
     int pressedId_ = 0;
     bool splitHovered_ = false;
     bool draggingSplit_ = false;
+    bool splitDragCompositing_ = false;
+    bool splitDragRestoreFocus_ = false;
     bool splitDragPending_ = false;
     double pendingSplitRatio_ = 0.5;
     int pendingSplitPct_ = 50;
@@ -424,6 +443,22 @@ private:
     bool langAnimActive_ = false;
     LONGLONG langAnimLastQpc_ = 0;
 
+    // Settings page preview-position segmented thumb transition (0.0 = Left, 1.0 = Right)
+    double previewPosAnimPos_ = 0.0;
+    double previewPosAnimTarget_ = 0.0;
+    double previewPosAnimVel_ = 0.0;
+    int previewPosAnimFromIndex_ = 0;
+    bool previewPosAnimActive_ = false;
+    LONGLONG previewPosAnimLastQpc_ = 0;
+
+    // Settings page floating-rail-position segmented thumb transition (0.0 = Left, 1.0 = Right, 2.0 = Bottom)
+    double railPosAnimPos_ = 2.0;
+    double railPosAnimTarget_ = 2.0;
+    double railPosAnimVel_ = 0.0;
+    int railPosAnimFromIndex_ = 2;
+    bool railPosAnimActive_ = false;
+    LONGLONG railPosAnimLastQpc_ = 0;
+
     // Settings page hotkey-filter segmented thumb transition (index into hotkeyFilterChips_)
     double hkFilterAnimPos_ = 0.0;
     double hkFilterAnimTarget_ = 0.0;
@@ -496,17 +531,24 @@ private:
     std::vector<SettingsHit> settingsHits_;
     RECT settingsCard1Rect_{};
     RECT settingsCard2Rect_{};
+    RECT settingsPreviewPosCardRect_{};
     RECT settingsCard3Rect_{};
     int settingsRow1Y_ = 0;
     int settingsRow2Y_ = 0;
     int settingsRow3Y_ = 0;
     int settingsRow4Y_ = 0;
     int settingsRow5Y_ = 0;
+    int settingsPreviewPosRowY_ = 0;
+    int settingsRailPosRowY_ = 0;
     RECT settingsThemeSegRect_{};
     std::vector<RECT> settingsThemeSegItems_;
     RECT settingsPaletteEntryRowRect_{};
     RECT settingsLangSegRect_{};
     std::vector<RECT> settingsLangSegItems_;
+    RECT settingsPreviewPosSegRect_{};
+    std::vector<RECT> settingsPreviewPosSegItems_;
+    RECT settingsRailPosSegRect_{};
+    std::vector<RECT> settingsRailPosSegItems_;
     RECT settingsFontsEntryRowRect_{};
     RECT settingsSwatchTileRects_[kAccentPresetCount]{};
     RECT settingsSwatchRects_[kAccentPresetCount]{};
@@ -634,6 +676,7 @@ private:
     static LRESULT CALLBACK tabDropdownProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK railOverlayProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK tooltipProc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK editorSubclassProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 
     LRESULT handle(HWND, UINT, WPARAM, LPARAM);
     LRESULT handleSettings(HWND, UINT, WPARAM, LPARAM);
@@ -647,7 +690,7 @@ private:
     void updateResolvedFonts();
     void createFonts(int dpi);
     void loadAppIcons(UINT dpi);
-    void createControls();
+    bool createControls();
     void ensureSettingsPageWindow();
     void ensureToastWindow();
     void ensureFontPopoverWindow();
@@ -655,7 +698,8 @@ private:
     void ensureTooltipWindow();
     LRESULT sciSend(UINT msg, WPARAM wParam = 0, LPARAM lParam = 0) const;
     int panelGapPx(int dpi) const;
-    int rightRailGutterPx(int dpi) const;
+    int railGutterPx(int dpi) const;
+    int toastTopClientY(int dpi) const;
     int topBarBtnSizePx(int dpi, bool ultraCompact) const;
     int topBarTabTopPx(int dpi) const;
     int topBarTabInsetVPx(int dpi, bool ultraCompact) const;
@@ -667,11 +711,9 @@ private:
     bool canDragSplit() const;
     void layout();
     void layoutRail(int W, int H, int th, int gap, int dpi);
-    void repositionRailOverlay(bool refreshBlur = false);
+    void repositionRailOverlay();
     void moveRailOverlayOnly();
-    void refreshRailBlurBackdrop();
-    void scheduleRailBlurRefresh(bool immediate = false);
-    void renderRailOverlay(bool forceBlurRefresh = false);
+    void renderRailOverlay();
     void setRailHoverExpanded(bool expanded);
     int hitTestRailOverlay(int x, int y) const;
     void ensureRailAnimTimer();
@@ -689,6 +731,9 @@ private:
     void invalidateSyntaxHeader();
     void layoutWorkspacePanes(bool invalidateOnlyWorkspace = false);
     void flushPendingSplitDrag();
+    void beginSplitDragCompositing();
+    void endSplitDragCompositing(bool restoreVisibility = true);
+    void paintCompositedWorkspacePanes(HDC dc, const RECT& dirty);
     void paintMain(HDC dc, const RECT& client, const RECT& dirty);
     void paintTopTabStrip(HDC dc, int dpi);
     void paintWindowControls(HDC dc, int dpi);
@@ -780,6 +825,14 @@ private:
     void invalidateSplitHandle();
     void applyDwmAttributes();
     void syncChildWindowAlphaLayer();
+    bool setPaneLayeredAlpha(HWND pane, BYTE alpha, bool& gatedFlag);
+    void fallbackRemoveLayeredStyle(HWND pane, bool& gatedFlag);
+    bool fillPaneThemeFallback(HWND pane) const;
+    bool paintAndVerifyPane(HWND pane, bool isPreview);
+    void preparePaneReveal(bool hideUnusedPanes);
+    void completePaneReveal(bool isRetry);
+    void applyViewModeLayoutSynced();
+    void notifyPreviewUnavailable();
     UiLanguage uiLanguage() const { return resolveUiLanguage(settings_.languageMode); }
     bool isEnglishUi() const { return uiLanguage() == UiLanguage::English; }
     const wchar_t* tr(const wchar_t* zh, const wchar_t* en) const { return isEnglishUi() ? en : zh; }
@@ -827,6 +880,12 @@ private:
     void startLangAnimation(int fromIndex, int targetIndex);
     void stepLangAnimation();
     void stopLangAnimation();
+    void startPreviewPosAnimation(int fromIndex, int targetIndex);
+    void stepPreviewPosAnimation();
+    void stopPreviewPosAnimation();
+    void startRailPosAnimation(int fromIndex, int targetIndex);
+    void stepRailPosAnimation();
+    void stopRailPosAnimation();
     int activeHotkeyFilterIndex() const;
     void startHkFilterAnimation(int fromIndex, int targetIndex);
     void stepHkFilterAnimation();
@@ -848,7 +907,7 @@ private:
     void stepSwitchAnimations();
     void stopSwitchAnimations(bool snapToTarget = true);
     static float switchStretchFactor(const SwitchAnimState& anim);
-    void showToast(std::wstring_view message);
+    void showToast(std::wstring_view message, UINT durationMs = 2400);
     void hideToast();
     void repositionToast(bool updateSizeAndRegion = true);
     void moveToastOnly();

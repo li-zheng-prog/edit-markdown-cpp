@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(EditMarkdown VERSION 2.0.0 LANGUAGES C CXX RC)
+project(EditMarkdown VERSION 2.1.0 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Edit Markdown requires an x64 Windows toolchain.")

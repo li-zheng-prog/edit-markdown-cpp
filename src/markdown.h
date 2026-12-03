@@ -7,10 +7,10 @@
 
 namespace moying {
 
-// Scintilla 样式槽位（0..26，严格低于 Scintilla 预留区间 32..39）；
-// 0..10 为 Markdown 结构样式，11..26 与 CodeToken（0..15）一一对应。
-// Scintilla style slots (0..26, strictly below Scintilla's reserved 32..39 range).
-// Values 0..8 preserve original indices; 11..26 map 1:1 to CodeToken (0..15).
+// Scintilla 样式槽位：
+// 0..10 为 Markdown 结构样式，11..26 与 CodeToken（0..15）一一对应；
+// 32..39 为 Scintilla 预留区（STYLE_DEFAULT..STYLE_LASTPREDEFINED），不可占用；
+// 40..48 为行内/块级 LaTeX 数学公式专用词法高亮样式槽位。
 enum Syntax : unsigned char {
     Normal = 0,
     Heading = 1,
@@ -39,9 +39,24 @@ enum Syntax : unsigned char {
     CodeTag = 24,
     CodeAttribute = 25,
     CodeRegex = 26,
+    MathDelim = 40,     // $, $$
+    MathCommand = 41,   // \int, \frac, \sin, \cos, \alpha, ...
+    MathKeyword = 42,   // \begin, \end, \displaystyle, \left, \right, \text, \mathbb, ...
+    MathEnv = 43,       // environment / color name inside \begin{aligned}, \textcolor{red}
+    MathBracket = 44,   // { } [ ] ( )
+    MathOperator = 45,  // &, ^, _, =, +, -, *, /, <, >, |, !, '
+    MathEscape = 46,    // \\, \,, \;, \{, \}, \%, \$
+    MathNumber = 47,    // numeric literals inside math
+    MathComment = 48,   // % line comments inside display math
 };
 
 inline constexpr int kSyntaxStyleCount = 27;
+inline constexpr int kFirstMathTokenStyle = MathDelim;
+inline constexpr int kLastMathTokenStyle = MathComment;
+
+inline constexpr bool isMathSyntax(unsigned char st) {
+    return st == Math || (st >= MathDelim && st <= MathComment);
+}
 
 // 对 UTF-8 Markdown 源码逐字节生成 Scintilla 语法样式数组
 std::vector<unsigned char> highlight(std::string_view source);

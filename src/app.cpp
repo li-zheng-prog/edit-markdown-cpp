@@ -85,12 +85,17 @@ constexpr UINT ID_THEME_DARK = 2112;
 constexpr UINT ID_LANG_SYSTEM = 2115;
 constexpr UINT ID_LANG_ZH = 2116;
 constexpr UINT ID_LANG_EN = 2117;
+constexpr UINT ID_PREVIEW_POS_LEFT = 2118;
+constexpr UINT ID_PREVIEW_POS_RIGHT = 2119;
 constexpr UINT ID_ACCENT_BASE = 2120; // 2120..2126
 constexpr UINT ID_SETTINGS_OPEN_PALETTE = 2129;
 constexpr UINT ID_SETTINGS_OPEN_HOTKEYS = 2130;
 constexpr UINT ID_SETTINGS_BACK = 2131;
 constexpr UINT ID_SETTINGS_OPEN_FONTS = 2132;
 constexpr UINT ID_FONT_RESET_ALL = 2133;
+constexpr UINT ID_RAIL_POS_LEFT = 2135;
+constexpr UINT ID_RAIL_POS_RIGHT = 2136;
+constexpr UINT ID_RAIL_POS_BOTTOM = 2137;
 constexpr UINT ID_FONT_CAT_BASE = 2150;    // 2150..2153
 constexpr UINT ID_FONT_ITEM_BASE = 4000;   // 4000 = System Default, 4001+ = installed fonts
 
@@ -137,9 +142,13 @@ constexpr UINT_PTR TIMER_DROPDOWN_ANIM = 116;
 constexpr UINT_PTR TIMER_SYNTAX_ANIM = 117;
 constexpr UINT_PTR TIMER_RAIL_ANIM = 118;
 constexpr UINT_PTR TIMER_RAIL_COLLAPSE = 119;
-constexpr UINT_PTR TIMER_RAIL_BLUR = 120;
 constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 121;
 constexpr UINT_PTR TIMER_PREWARM_FONTS = 122;
+constexpr UINT_PTR TIMER_PANE_REVEAL = 123;
+constexpr UINT_PTR TIMER_PREVIEW_POS_ANIM = 124;
+constexpr UINT_PTR TIMER_RAIL_POS_ANIM = 125;
+constexpr UINT_PTR kEditorPaintSubclassId = 1;
+constexpr int kMaxPaneRevealRetries = 4;
 
 template <typename Fn>
 Fn loadSystemProc(HMODULE mod, const char* name) {
@@ -445,7 +454,7 @@ struct Application::FontPreviewSurface {
 Application::RuntimeGuard::RuntimeGuard(HINSTANCE instance) {
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     comInitialized = SUCCEEDED(hr);
-    Scintilla_RegisterClasses(instance);
+    scintillaRegistered = (Scintilla_RegisterClasses(instance) != 0);
 }
 
 Application::RuntimeGuard::~RuntimeGuard() {
@@ -491,6 +500,12 @@ Application::Application(HINSTANCE instance) : runtime_(instance), instance_(ins
     langAnimPos_ = static_cast<double>(settings_.languageMode);
     langAnimTarget_ = langAnimPos_;
     langAnimFromIndex_ = static_cast<int>(settings_.languageMode);
+    previewPosAnimPos_ = static_cast<double>(settings_.previewPosition);
+    previewPosAnimTarget_ = previewPosAnimPos_;
+    previewPosAnimFromIndex_ = static_cast<int>(settings_.previewPosition);
+    railPosAnimPos_ = static_cast<double>(settings_.railPosition);
+    railPosAnimTarget_ = railPosAnimPos_;
+    railPosAnimFromIndex_ = static_cast<int>(settings_.railPosition);
     wrapSwitchAnim_.pos = settings_.wordWrap ? 1.0 : 0.0;
     wrapSwitchAnim_.target = wrapSwitchAnim_.pos;
     syncSwitchAnim_.pos = settings_.syncScroll ? 1.0 : 0.0;
@@ -580,9 +595,24 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     const int initX = static_cast<int>(workArea.left) + (waW - initW) / 2;
     const int initY = static_cast<int>(workArea.top) + (waH - initH) / 2;
 
+    SetLastError(0);
     window_ = CreateWindowExW(0, windowClass, L"Edit Markdown",
         (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU) | WS_CLIPCHILDREN, initX, initY, initW, initH, nullptr, nullptr, instance_, this);
-    if (!window_) return 1;
+    if (!window_) {
+        const DWORD winErr = GetLastError();
+        startupLock.release();
+        if (startupErrorMessage_.empty()) {
+            startupErrorMessage_ = std::wstring(tr(
+                L"\u65E0\u6CD5\u521B\u5EFA\u5E94\u7528\u4E3B\u7A97\u53E3\uFF08\u9519\u8BEF\u7801 ",
+                L"Failed to create the main application window (error ")) +
+                std::to_wstring(winErr) +
+                tr(L"\uFF09\u3002", L").");
+        }
+        MessageBoxW(nullptr, startupErrorMessage_.c_str(),
+            tr(L"Edit Markdown - \u542F\u52A8\u5931\u8D25", L"Edit Markdown - Startup Failed"),
+            MB_OK | MB_ICONERROR);
+        return 1;
+    }
 
     // 允许跨权限/外部进程投递 WM_COPYDATA，随后释放启动互斥锁以便并发启动的实例立即发现本窗口并转发文件
     ChangeWindowMessageFilterEx(window_, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
@@ -597,19 +627,27 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     // Ensure native titlebar and DWM frame attributes apply cleanly before initial display
     SetWindowPos(window_, nullptr, 0, 0, 0, 0,
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    // 在主窗口变为可见前完成空文档状态与布局；空白启动提前就绪空预览态，避免 ShowWindow 后多余重排
+    updateTitle();
+    updateMetrics();
+    if (initialFiles.empty() && preview_) {
+        previewView_.setMarkdown("");
+    }
     if (!initialLayoutDone_) {
         layout();
     }
+    // Acrylic 路径在主窗显示前将目标分层窗格保持为 alpha=0，非 Acrylic 路径不新增分层样式
+    preparePaneReveal(false);
 
-    // 空白启动直接复用 Scintilla 与 Preview 初始空态，避免 ShowWindow 后二次全量重排重绘
-    updateTitle();
-    updateMetrics();
-    if (initialFiles.empty()) {
-        previewView_.setMarkdown("");
-    }
-
+    inStartupShowWindow_ = true;
     ShowWindow(window_, show);
-    UpdateWindow(window_);
+    inStartupShowWindow_ = false;
+
+    // 跳过最小化启动；窗口可见且非最小化时，按最终客户区尺寸先提交主窗主题背景，再同步首绘可见窗格
+    if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
+        completePaneReveal(false);
+    }
 
     if (!initialFiles.empty()) {
         bool openedAny = false;
@@ -618,7 +656,7 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
                 openedAny = true;
             }
         }
-        if (!openedAny) {
+        if (!openedAny && preview_) {
             previewView_.setMarkdown("");
         }
     }
@@ -629,7 +667,10 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     }
 
     if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
-        repositionRailOverlay(false);
+        repositionRailOverlay();
+        if (previewUnavailable_ && !previewUnavailableNotified_) {
+            notifyPreviewUnavailable();
+        }
     }
 
     // 首帧稳定后再异步预热系统字体目录，冷启动零阻塞且后续打开字体设置页秒开
@@ -766,6 +807,31 @@ LRESULT CALLBACK Application::tooltipProc(HWND hwnd, UINT message, WPARAM wParam
     return res;
 }
 
+LRESULT CALLBACK Application::editorSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR refData) {
+    auto* app = reinterpret_cast<Application*>(refData);
+    if (msg == WM_PAINT && app) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const bool hadUpdate = (GetUpdateRect(hwnd, nullptr, FALSE) != FALSE);
+        const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        if (hadUpdate && rc.right > rc.left && rc.bottom > rc.top &&
+            GetUpdateRect(hwnd, nullptr, FALSE) == FALSE) {
+            ++app->editorPaintSeq_;
+            app->editorLastPaintW_ = static_cast<int>(rc.right - rc.left);
+            app->editorLastPaintH_ = static_cast<int>(rc.bottom - rc.top);
+        }
+        return res;
+    }
+    if (msg == WM_NCDESTROY) {
+        if (app) {
+            app->editorSubclassInstalled_ = false;
+        }
+        RemoveWindowSubclass(hwnd, editorSubclassProc, subclassId);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
 // ---------------------------------------------------------------------------
 // DWM 无边框材质与子窗口透明层同步
 // ---------------------------------------------------------------------------
@@ -811,24 +877,355 @@ void Application::applyDwmAttributes() {
     syncChildWindowAlphaLayer();
 }
 
-// 亚克力开启时为编辑器/预览子窗口附加 WS_EX_LAYERED（不透明 Alpha=255），
-// 防止 DWM 透明帧合成穿透 GDI/DirectWrite 子窗口造成透明破洞或残影。
+// 亚克力开启时为编辑器/预览子窗口附加 WS_EX_LAYERED，防止 DWM 透明帧合成穿透造成透明破洞或残影；
+// 在冷启动首帧或视图切换门控期间保持 alpha=0，确保显示与布局消息不会提前恢复 255；非 Acrylic 路径不新增分层样式。
 void Application::syncChildWindowAlphaLayer() {
-    auto syncChild = [this](HWND child) {
-        if (!child || !IsWindow(child)) return;
+    auto syncChild = [this](HWND child, bool& alphaGated) {
+        if (!child || !IsWindow(child)) {
+            alphaGated = false;
+            return;
+        }
         const LONG_PTR ex = GetWindowLongPtrW(child, GWL_EXSTYLE);
         const bool hasLayered = (ex & WS_EX_LAYERED) != 0;
         if (acrylicBackdrop_) {
             if (!hasLayered) {
-                SetWindowLongPtrW(child, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                SetLastError(0);
+                if (SetWindowLongPtrW(child, GWL_EXSTYLE, ex | WS_EX_LAYERED) == 0 && GetLastError() != 0) {
+                    alphaGated = false;
+                    return;
+                }
             }
-            SetLayeredWindowAttributes(child, 0, 255, LWA_ALPHA);
-        } else if (hasLayered) {
-            SetWindowLongPtrW(child, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+            const bool holdTransparent = paneRevealPending_ || alphaGated;
+            const BYTE targetAlpha = holdTransparent ? static_cast<BYTE>(0) : static_cast<BYTE>(255);
+            if (SetLayeredWindowAttributes(child, 0, targetAlpha, LWA_ALPHA)) {
+                alphaGated = holdTransparent;
+            } else {
+                // 透明度设置失败：显式降级移除 WS_EX_LAYERED，避免窗格卡在异常或永久透明状态。
+                fallbackRemoveLayeredStyle(child, alphaGated);
+            }
+        } else {
+            alphaGated = false;
+            if (hasLayered) {
+                SetWindowLongPtrW(child, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+            }
         }
     };
-    syncChild(editor_);
-    syncChild(preview_);
+    syncChild(editor_, editorAlphaGated_);
+    syncChild(preview_, previewAlphaGated_);
+}
+
+bool Application::setPaneLayeredAlpha(HWND pane, BYTE alpha, bool& gatedFlag) {
+    if (!pane || !IsWindow(pane)) {
+        gatedFlag = false;
+        return false;
+    }
+    const LONG_PTR ex = GetWindowLongPtrW(pane, GWL_EXSTYLE);
+    if ((ex & WS_EX_LAYERED) == 0) {
+        SetLastError(0);
+        if (SetWindowLongPtrW(pane, GWL_EXSTYLE, ex | WS_EX_LAYERED) == 0 && GetLastError() != 0) {
+            gatedFlag = false;
+            return false;
+        }
+    }
+    if (!SetLayeredWindowAttributes(pane, 0, alpha, LWA_ALPHA)) {
+        return false;
+    }
+    gatedFlag = (alpha == 0);
+    return true;
+}
+
+void Application::fallbackRemoveLayeredStyle(HWND pane, bool& gatedFlag) {
+    gatedFlag = false;
+    if (!pane || !IsWindow(pane)) return;
+    const LONG_PTR ex = GetWindowLongPtrW(pane, GWL_EXSTYLE);
+    if ((ex & WS_EX_LAYERED) != 0) {
+        SetWindowLongPtrW(pane, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+    }
+}
+
+bool Application::fillPaneThemeFallback(HWND pane) const {
+    if (!pane || !IsWindow(pane)) return false;
+    RECT rc{};
+    if (!GetClientRect(pane, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return false;
+    HDC dc = GetDC(pane);
+    if (!dc) return false;
+    const COLORREF prevBg = SetBkColor(dc, palette_.cardBg);
+    bool ok = false;
+    if (prevBg != CLR_INVALID) {
+        ok = (ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &rc, nullptr, 0, nullptr) != FALSE);
+        SetBkColor(dc, prevBg);
+    }
+    ReleaseDC(pane, dc);
+    return ok;
+}
+
+// 为冷启动首帧或视图模式切换准备窗格呈现门控：
+// Acrylic 路径在移动/缩放或显示目标窗格前先将其设为 alpha=0（防止重分配重定向表面或初次露出时闪黑）；
+// 当前视图模式不需要显示的窗格按需静默隐藏并恢复 255，避免后续切换时残留透明；非 Acrylic 路径不新增分层样式。
+void Application::preparePaneReveal(bool hideUnusedPanes) {
+    if (window_) {
+        KillTimer(window_, TIMER_PANE_REVEAL);
+    }
+    paneRevealPending_ = true;
+    paneRevealRetries_ = 0;
+    editorRevealDone_ = false;
+    previewRevealDone_ = false;
+
+    const bool wantEditor = !settingsPageVisible_ && settings_.viewMode != ViewMode::Preview &&
+        editor_ && IsWindow(editor_);
+    const bool wantPreview = !settingsPageVisible_ && settings_.viewMode != ViewMode::Editor &&
+        preview_ && IsWindow(preview_);
+
+    auto preparePane = [this, hideUnusedPanes](HWND pane, bool wanted, bool& alphaGated, bool& revealDone) {
+        if (!pane || !IsWindow(pane)) {
+            alphaGated = false;
+            revealDone = true;
+            return;
+        }
+        if (!wanted) {
+            if (hideUnusedPanes && (GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE) != 0) {
+                SetWindowPos(pane, nullptr, 0, 0, 0, 0,
+                    SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+            }
+            // 当前视图模式下该窗格已隐藏，无需门控，同时确保其不残留 alpha=0
+            revealDone = true;
+            if (acrylicBackdrop_ && alphaGated) {
+                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
+                    fallbackRemoveLayeredStyle(pane, alphaGated);
+                }
+            } else if (!acrylicBackdrop_) {
+                alphaGated = false;
+            }
+            return;
+        }
+        if (acrylicBackdrop_) {
+            if (!setPaneLayeredAlpha(pane, 0, alphaGated)) {
+                fallbackRemoveLayeredStyle(pane, alphaGated);
+            }
+        } else {
+            alphaGated = false;
+        }
+    };
+
+    preparePane(editor_, wantEditor, editorAlphaGated_, editorRevealDone_);
+    preparePane(preview_, wantPreview, previewAlphaGated_, previewRevealDone_);
+}
+
+bool Application::paintAndVerifyPane(HWND pane, bool isPreview) {
+    if (!pane || !IsWindow(pane)) return true;
+    RECT rc{};
+    if (!GetClientRect(pane, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return false;
+    }
+    const int curW = static_cast<int>(rc.right - rc.left);
+    const int curH = static_cast<int>(rc.bottom - rc.top);
+
+    if (isPreview) {
+        const uint64_t beforeSeq = previewView_.committedPaintSeq();
+        const BOOL rwOk = RedrawWindow(pane, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        const bool noPendingUpdate = (GetUpdateRect(pane, nullptr, FALSE) == FALSE);
+        // 不把 RedrawWindow 返回 TRUE 当作像素已成功提交：核实预览控件确已提交当前尺寸的像素帧
+        if (rwOk && noPendingUpdate &&
+            previewView_.committedPaintSeq() > beforeSeq &&
+            previewView_.hasCommittedFrameForSize(curW, curH)) {
+            return true;
+        }
+        fillPaneThemeFallback(pane);
+        return false;
+    }
+
+    // Acrylic 分层透明阶段预先垫一层主题色底板（不可见，无闪烁），防止 Scintilla 首帧或缩放重绘偶发跳过露黑
+    if (editorAlphaGated_) {
+        fillPaneThemeFallback(pane);
+    }
+    const uint64_t beforeSeq = editorPaintSeq_;
+    const BOOL rwOk = RedrawWindow(pane, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+    const bool noPendingUpdate = (GetUpdateRect(pane, nullptr, FALSE) == FALSE);
+    const bool painted = editorSubclassInstalled_
+        ? ((editorPaintSeq_ > beforeSeq) && editorLastPaintW_ == curW && editorLastPaintH_ == curH)
+        : (rwOk != FALSE);
+    if (rwOk && noPendingUpdate && painted) {
+        return true;
+    }
+    fillPaneThemeFallback(pane);
+    return false;
+}
+
+void Application::completePaneReveal(bool isRetry) {
+    if (!paneRevealPending_) return;
+    if (!window_ || !IsWindow(window_) || !IsWindowVisible(window_) || IsIconic(window_)) return;
+    KillTimer(window_, TIMER_PANE_REVEAL);
+
+    // 若已切入设置页或页面转场，清理门控（恢复非活跃子窗 alpha=255）且不干扰正常转场逻辑
+    if (settingsPageVisible_ || pageAnimActive_) {
+        if (acrylicBackdrop_) {
+            if (editorAlphaGated_ && !setPaneLayeredAlpha(editor_, 255, editorAlphaGated_)) {
+                fallbackRemoveLayeredStyle(editor_, editorAlphaGated_);
+            }
+            if (previewAlphaGated_ && !setPaneLayeredAlpha(preview_, 255, previewAlphaGated_)) {
+                fallbackRemoveLayeredStyle(preview_, previewAlphaGated_);
+            }
+        } else {
+            editorAlphaGated_ = false;
+            previewAlphaGated_ = false;
+        }
+        paneRevealPending_ = false;
+        paneRevealRetries_ = 0;
+        return;
+    }
+
+    RECT client{};
+    if (!GetClientRect(window_, &client) || client.right <= 0 || client.bottom <= 0) return;
+    if (!initialLayoutDone_ || lastLayoutClientW_ != client.right || lastLayoutClientH_ != client.bottom) {
+        layout();
+    }
+
+    // 先提交主窗主题背景与工作区卡片，再对实际可见窗格执行同步重绘
+    if (!isRetry) {
+        InvalidateRect(window_, nullptr, FALSE);
+        UpdateWindow(window_);
+    }
+
+    const bool wantEditor = (settings_.viewMode != ViewMode::Preview) &&
+        editor_ && IsWindow(editor_) && ((GetWindowLongPtrW(editor_, GWL_STYLE) & WS_VISIBLE) != 0);
+    const bool wantPreview = (settings_.viewMode != ViewMode::Editor) &&
+        preview_ && IsWindow(preview_) && ((GetWindowLongPtrW(preview_, GWL_STYLE) & WS_VISIBLE) != 0);
+
+    auto releaseUnusedGate = [this](HWND pane, bool wanted, bool& alphaGated, bool& revealDone) {
+        if (wanted) return;
+        revealDone = true;
+        if (acrylicBackdrop_ && alphaGated) {
+            if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
+                fallbackRemoveLayeredStyle(pane, alphaGated);
+            }
+        } else {
+            alphaGated = false;
+        }
+    };
+    releaseUnusedGate(editor_, wantEditor, editorAlphaGated_, editorRevealDone_);
+    releaseUnusedGate(preview_, wantPreview, previewAlphaGated_, previewRevealDone_);
+
+    bool allDone = true;
+    auto revealVisiblePane = [&](HWND pane, bool isPreview, bool wanted, bool& alphaGated, bool& revealDone) {
+        if (!wanted || revealDone) return;
+        if (paintAndVerifyPane(pane, isPreview)) {
+            if (alphaGated) {
+                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
+                    fallbackRemoveLayeredStyle(pane, alphaGated);
+                    InvalidateRect(pane, nullptr, FALSE);
+                }
+            }
+            revealDone = true;
+        } else {
+            allDone = false;
+        }
+    };
+
+    // 优先同步完成编辑区，再同步完成预览区，兼顾输入响应与画面完整
+    revealVisiblePane(editor_, false, wantEditor, editorAlphaGated_, editorRevealDone_);
+    revealVisiblePane(preview_, true, wantPreview, previewAlphaGated_, previewRevealDone_);
+
+    if (allDone) {
+        paneRevealPending_ = false;
+        paneRevealRetries_ = 0;
+        if (wantEditor && editor_ && GetActiveWindow() == window_ && GetFocus() != editor_) {
+            SetFocus(editor_);
+        }
+        if (railOverlayShown_) {
+            repositionRailOverlay();
+        }
+        return;
+    }
+
+    if (paneRevealRetries_ < kMaxPaneRevealRetries) {
+        ++paneRevealRetries_;
+        const UINT delayMs = (paneRevealRetries_ == 1) ? 16u : 32u;
+        if (SetTimer(window_, TIMER_PANE_REVEAL, delayMs, nullptr) != 0) {
+            return;
+        }
+    }
+
+    // 达到有限重试上限或定时器不可用：执行明确的主题色回退并强制解除透明门控，绝不让窗格永久透明
+    auto forceRevealFallback = [this](HWND pane, bool wanted, bool& alphaGated, bool& revealDone) {
+        if (!wanted || revealDone) return;
+        fillPaneThemeFallback(pane);
+        if (alphaGated) {
+            if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
+                fallbackRemoveLayeredStyle(pane, alphaGated);
+            }
+        }
+        if (pane && IsWindow(pane)) {
+            InvalidateRect(pane, nullptr, FALSE);
+        }
+        revealDone = true;
+    };
+    forceRevealFallback(editor_, wantEditor, editorAlphaGated_, editorRevealDone_);
+    forceRevealFallback(preview_, wantPreview, previewAlphaGated_, previewRevealDone_);
+    paneRevealPending_ = false;
+    paneRevealRetries_ = 0;
+    if (wantEditor && editor_ && GetActiveWindow() == window_ && GetFocus() != editor_) {
+        SetFocus(editor_);
+    }
+    if (railOverlayShown_) {
+        repositionRailOverlay();
+    }
+}
+
+// 全部视图模式互切（源码 / 双栏 / 预览）的统一无黑闪呈现管线：
+// 先静默隐藏离场窗格并门控目标分层窗格（alpha=0），再预同步预览内容、原子调整布局与滚动位置，
+// 最后同步提交主窗主题底板与所有目标窗格重绘并验证提交后恢复不透明。
+void Application::applyViewModeLayoutSynced() {
+    if (!window_ || !IsWindow(window_) || !IsWindowVisible(window_) || IsIconic(window_)) {
+        layout();
+        if (settings_.viewMode != ViewMode::Editor) refreshPreview();
+        return;
+    }
+
+    preparePaneReveal(/*hideUnusedPanes=*/true);
+
+    // 切换到含预览的视图前先推送文档（此时预览尚未露出或处于 alpha=0），
+    // 使随后的 layout() 直接按最终宽度完成单次排版，避免先画旧内容/空白再二次重绘。
+    if (settings_.viewMode != ViewMode::Editor && preview_) {
+        KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
+        if (const TabState* tab = activeTabPtr()) {
+            previewPendingSync_ = false;
+            previewView_.setFonts(resolvedFonts_);
+            previewView_.setFontSizePt(settings_.fontSizePt);
+            previewView_.setMarkdown(tab->document.utf8);
+        } else {
+            previewPendingSync_ = false;
+        }
+    }
+
+    layout();
+
+    // 按最终客户区宽度对齐预览滚动比例，但暂不单独 UpdateWindow，交由 completePaneReveal 统一帧同步提交
+    if (settings_.viewMode != ViewMode::Editor && preview_ && editor_ && settings_.syncScroll) {
+        const bool prevSyncing = syncingScroll_;
+        syncingScroll_ = true;
+        const auto edPosPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELPOS, 0, 0));
+        const auto edMaxPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELMAX, 0, 0));
+        const double ratio = edMaxPx > 0.5 ? std::clamp(edPosPx / edMaxPx, 0.0, 1.0) : 0.0;
+        previewView_.setScrollRatio(ratio, false);
+        syncingScroll_ = prevSyncing;
+        updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+    }
+
+    completePaneReveal(false);
+}
+
+void Application::notifyPreviewUnavailable() {
+    if (!previewUnavailable_) return;
+    previewUnavailableNotified_ = true;
+    std::wstring msg = tr(
+        L"\u9884\u89C8\u89C6\u56FE\u521D\u59CB\u5316\u5931\u8D25\uFF0C\u5DF2\u81EA\u52A8\u5207\u6362\u81F3\u7EAF\u7F16\u8F91\u6A21\u5F0F",
+        L"Preview failed to initialize; switched to Code-only mode");
+    if (previewInitErrorCode_ != 0) {
+        msg += tr(L"\uFF08\u9519\u8BEF\u7801 ", L" (error ");
+        msg += std::to_wstring(previewInitErrorCode_);
+        msg += tr(L"\uFF09", L")");
+    }
+    showToast(msg, 5000);
 }
 
 // ---------------------------------------------------------------------------
@@ -838,7 +1235,14 @@ void Application::syncChildWindowAlphaLayer() {
 LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_CREATE:
-        createControls();
+        startupCreateFailed_ = false;
+        startupErrorMessage_.clear();
+        paneRevealPending_ = true;
+        if (!createControls()) {
+            startupCreateFailed_ = true;
+            paneRevealPending_ = false;
+            return -1;
+        }
         applyDwmAttributes();
         return 0;
 
@@ -1099,6 +1503,14 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_ENTERSIZEMOVE:
         inSizeMove_ = true;
+        if (draggingSplit_ || splitDragCompositing_) {
+            flushPendingSplitDrag();
+            draggingSplit_ = false;
+            splitDragPending_ = false;
+            KillTimer(hwnd, TIMER_SPLIT_DRAG);
+            if (GetCapture() == hwnd) ReleaseCapture();
+            endSplitDragCompositing(true);
+        }
         hideFontPopover();
         hideTabDropdown(false);
         hideTooltip();
@@ -1109,6 +1521,13 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_SIZE:
+        if (draggingSplit_ || splitDragCompositing_) {
+            draggingSplit_ = false;
+            splitDragPending_ = false;
+            KillTimer(hwnd, TIMER_SPLIT_DRAG);
+            if (GetCapture() == hwnd) ReleaseCapture();
+            endSplitDragCompositing(false);
+        }
         if (pageAnimActive_) {
             stopPageAnimation(true, wParam != SIZE_MINIMIZED);
         }
@@ -1140,7 +1559,13 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             wasMinimized_ = false;
             settingsBufClean_ = false;
             layout();
-            if (restoredFromMinimize && !pageAnimActive_) {
+            if (!inStartupShowWindow_ && paneRevealPending_ &&
+                IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                completePaneReveal(false);
+                if (previewUnavailable_ && !previewUnavailableNotified_) {
+                    notifyPreviewUnavailable();
+                }
+            } else if (restoredFromMinimize && !pageAnimActive_) {
                 if (!settingsPageVisible_) {
                     if (editor_ && IsWindowVisible(editor_)) InvalidateRect(editor_, nullptr, FALSE);
                     if (preview_ && IsWindowVisible(preview_)) InvalidateRect(preview_, nullptr, FALSE);
@@ -1151,7 +1576,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (toastVisible_ && toast_ && !IsWindowVisible(toast_)) {
                 ShowWindow(toast_, SW_SHOWNOACTIVATE);
             }
-            scheduleRailBlurRefresh(false);
         }
         return 0;
 
@@ -1169,6 +1593,13 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_DPICHANGED: {
         cachedAnimIntervalMs_ = 0;
+        if (draggingSplit_ || splitDragCompositing_) {
+            draggingSplit_ = false;
+            splitDragPending_ = false;
+            KillTimer(hwnd, TIMER_SPLIT_DRAG);
+            if (GetCapture() == hwnd) ReleaseCapture();
+            endSplitDragCompositing(false);
+        }
         if (pageAnimActive_) {
             stopPageAnimation(true, true);
         }
@@ -1197,7 +1628,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (toastVisible_) repositionToast(true);
         if (fontPopoverVisible_) repositionFontPopover();
         if (tabDropdownVisible_ || tabDropdownWindowShown_) repositionTabDropdown();
-        repositionRailOverlay(true);
+        repositionRailOverlay();
         return 0;
     }
 
@@ -1303,30 +1734,38 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             const int minPane = std::min(px::dpiScale(200, dpi), std::max(px::dpiScale(110, dpi), avail / 3));
             const int maxPane = std::max(minPane, avail - minPane);
             const int desiredLeft = std::clamp(mx - workLeft_ - dividerW / 2, minPane, maxPane);
-            const int curLeft = static_cast<int>(previewCardRect_.right - previewCardRect_.left);
-            if (!splitDragPending_ && desiredLeft == curLeft) {
+            const int curLeft = static_cast<int>(splitDividerRect_.left - workLeft_);
+            const double leftPaneRatio = std::clamp(static_cast<double>(desiredLeft) / avail, 0.20, 0.80);
+            const int clampedLeft = std::clamp(static_cast<int>(std::lround(avail * leftPaneRatio)), minPane, maxPane);
+            if (!splitDragPending_ && clampedLeft == curLeft) {
                 return 0;
             }
-            const double nextRatio = std::clamp(static_cast<double>(desiredLeft) / avail, 0.20, 0.80);
+            const double nextRatio = previewRatioFromLeftPaneRatio(settings_.previewPosition, leftPaneRatio);
             const int nextPct = std::clamp(static_cast<int>(std::lround(nextRatio * 100.0)), 20, 80);
-            // 限制超高回报率鼠标（如 1000Hz）下的同步重绘频率，防止过度占用 DWM 合成；
-            // 4ms 间隔可完整覆盖 60~240Hz 显示器，同时通过短定时器确保最终位置必达。
+            // 首次产生实际位移时切换为单表面原子合成，避免单击或双击重置触发多余隐藏/显示
+            if (!splitDragCompositing_) {
+                beginSplitDragCompositing();
+            }
+            // 按显示器刷新周期（4~8ms）节流拖拽重绘，并在单帧绘制结束后更新时间戳，
+            // 防止高回报率鼠标在复杂文档下打满主线程，同时通过短定时器确保最终位置必达。
+            const UINT paceMs = std::clamp(animationIntervalMs(), 4u, 8u);
+            const double paceSec = static_cast<double>(paceMs) / 1000.0;
             const LONGLONG nowQpc = qpcNow();
-            if (lastSplitDragQpc_ > 0 && qpcSeconds(lastSplitDragQpc_, nowQpc) < 0.004) {
+            if (lastSplitDragQpc_ > 0 && qpcSeconds(lastSplitDragQpc_, nowQpc) < paceSec) {
                 pendingSplitRatio_ = nextRatio;
                 pendingSplitPct_ = nextPct;
                 if (!splitDragPending_) {
                     splitDragPending_ = true;
-                    SetTimer(hwnd, TIMER_SPLIT_DRAG, 4, nullptr);
+                    SetTimer(hwnd, TIMER_SPLIT_DRAG, paceMs, nullptr);
                 }
                 return 0;
             }
             splitDragPending_ = false;
             KillTimer(hwnd, TIMER_SPLIT_DRAG);
-            lastSplitDragQpc_ = nowQpc;
             splitRatio_ = nextRatio;
             settings_.splitPercent = nextPct;
             layoutWorkspacePanes(true);
+            lastSplitDragQpc_ = qpcNow();
             return 0;
         }
 
@@ -1514,6 +1953,9 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (canDragSplit() && ptIn(splitHandleRect_, x, y)) {
             splitDragPending_ = false;
             KillTimer(hwnd, TIMER_SPLIT_DRAG);
+            if (splitDragCompositing_) {
+                endSplitDragCompositing(true);
+            }
             splitRatio_ = 0.5;
             settings_.splitPercent = 50;
             saveSettings(settings_);
@@ -1557,7 +1999,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (wasDraggingSplit) {
             flushPendingSplitDrag();
             saveSettings(settings_);
-            invalidateSplitHandle();
+            if (splitDragCompositing_) {
+                endSplitDragCompositing(true);
+            } else {
+                invalidateSplitHandle();
+            }
             return 0;
         }
         if (wasDraggingTab || wasTabDragPending) {
@@ -1658,10 +2104,14 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             wakeWorkspaceScrollbar(true);
         }
         if (draggingSplit_) {
-            flushPendingSplitDrag();
             draggingSplit_ = false;
+            flushPendingSplitDrag();
             saveSettings(settings_);
-            invalidateSplitHandle();
+            if (splitDragCompositing_) {
+                endSplitDragCompositing(true);
+            } else {
+                invalidateSplitHandle();
+            }
         }
         if (draggingTab_ || tabDragPending_ || pressedTabHit_.part != TabHitPart::None || middlePressTabIndex_ != -1) {
             draggingTab_ = false;
@@ -1713,7 +2163,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 restyleEditor();
                 schedulePreviewRefresh();
                 updateWorkspaceScrollbar(false, ScrollDriver::Auto);
-                scheduleRailBlurRefresh(false);
             } else if (header->code == SCN_MARGINCLICK && scn->margin == 0) {
                 SetFocus(editor_);
                 if ((scn->modifiers & SCMOD_SHIFT) != 0) {
@@ -1726,14 +2175,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     updateMetrics();
                     updateEditorMargins();
                     updateWorkspaceScrollbar(false, ScrollDriver::Auto);
-                    scheduleRailBlurRefresh(false);
                 }
                 if (!syncingScroll_ && !draggingSplit_ && !draggingWsScroll_ && (scn->updated & SC_UPDATE_V_SCROLL)) {
                     if (settings_.syncScroll) {
                         syncPreviewToEditor();
                     }
                     updateWorkspaceScrollbar(true, ScrollDriver::Editor);
-                    scheduleRailBlurRefresh(false);
                 }
             }
         }
@@ -1859,18 +2306,15 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (!stillOver && railOverlayPressId_ == 0) {
                 setRailHoverExpanded(false);
             }
-        } else if (wParam == TIMER_RAIL_BLUR) {
-            KillTimer(hwnd, TIMER_RAIL_BLUR);
-            railBlurScheduled_ = false;
-            if (railBackdropDirty_ && railOverlayShown_ && isRailVisuallyExpanded() && !pageAnimActive_) {
-                renderRailOverlay(true);
-            }
         } else if (wParam == TIMER_PREVIEW_DEBOUNCE) {
             KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
             flushPendingPreview();
         } else if (wParam == TIMER_PREWARM_FONTS) {
             KillTimer(hwnd, TIMER_PREWARM_FONTS);
             prewarmSystemFontsAsync();
+        } else if (wParam == TIMER_PANE_REVEAL) {
+            KillTimer(hwnd, TIMER_PANE_REVEAL);
+            completePaneReveal(true);
         }
         return 0;
 
@@ -1968,9 +2412,20 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         KillTimer(hwnd, TIMER_SYNTAX_ANIM);
         KillTimer(hwnd, TIMER_RAIL_ANIM);
         KillTimer(hwnd, TIMER_RAIL_COLLAPSE);
-        KillTimer(hwnd, TIMER_RAIL_BLUR);
         KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
         KillTimer(hwnd, TIMER_PREWARM_FONTS);
+        KillTimer(hwnd, TIMER_PANE_REVEAL);
+        paneRevealPending_ = false;
+        editorAlphaGated_ = false;
+        previewAlphaGated_ = false;
+        draggingSplit_ = false;
+        splitDragPending_ = false;
+        splitDragCompositing_ = false;
+        splitDragRestoreFocus_ = false;
+        if (editor_ && editorSubclassInstalled_ && IsWindow(editor_)) {
+            RemoveWindowSubclass(editor_, editorSubclassProc, kEditorPaintSubclassId);
+            editorSubclassInstalled_ = false;
+        }
         stopTabBarAnimation(false);
         stopTabDropdownAnimation(false);
         stopSyntaxBarAnimation(false);
@@ -1985,7 +2440,9 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         sciPtr_ = 0;
         editor_ = nullptr;
         preview_ = nullptr;
-        PostQuitMessage(0);
+        if (!startupCreateFailed_) {
+            PostQuitMessage(0);
+        }
         return 0;
 
     case WM_ERASEBKGND:
@@ -2175,46 +2632,51 @@ void Application::ensureTooltipWindow() {
 
 // 仅创建首屏必需的 Scintilla 编辑器、预览视图与右侧悬浮条（设置页及 4 个弹窗均按需懒创建），
 // 并初始化 DirectWriteDC 渲染、直调函数指针、Obsidian 风格快捷键映射及初始标签文档。
-void Application::createControls() {
+// 编辑器创建或初始文档获取失败时记录明确原因并返回 false 以中止窗口创建；预览失败则降级为纯编辑模式。
+bool Application::createControls() {
     createFonts(px::windowDpi(window_));
     lastEditorRect_ = RECT{0, 0, 0, 0};
     lastPreviewRect_ = RECT{0, 0, 0, 0};
     lastSettingsRect_ = RECT{0, 0, 0, 0};
+    previewUnavailable_ = false;
+    previewUnavailableNotified_ = false;
+    previewInitErrorCode_ = 0;
+    editorPaintSeq_ = 0;
+    editorLastPaintW_ = 0;
+    editorLastPaintH_ = 0;
+    editorSubclassInstalled_ = false;
 
+    SetLastError(0);
     editor_ = CreateWindowExW(0, L"Scintilla", nullptr,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_HSCROLL,
         0, 0, 1, 1, window_, ctrlId(ID_EDITOR), instance_, nullptr);
-    if (editor_) {
-        const LRESULT rawFn = SendMessageW(editor_, SCI_GETDIRECTFUNCTION, 0, 0);
-        if (rawFn != 0) {
-            std::memcpy(&sciFn_, &rawFn, sizeof(sciFn_));
+    if (!editor_ || !IsWindow(editor_)) {
+        const DWORD err = GetLastError();
+        editor_ = nullptr;
+        tabs_.clear();
+        activeTab_ = 0;
+        if (!runtime_.scintillaRegistered) {
+            startupErrorMessage_ = tr(
+                L"\u65E0\u6CD5\u6CE8\u518C Scintilla \u7F16\u8F91\u5668\u7A97\u53E3\u7C7B\uFF0C\u5E94\u7528\u65E0\u6CD5\u542F\u52A8\u3002",
+                L"Failed to register the Scintilla editor window class. The application cannot start.");
+        } else {
+            startupErrorMessage_ = std::wstring(tr(
+                L"\u65E0\u6CD5\u521B\u5EFA\u7F16\u8F91\u5668\u63A7\u4EF6\uFF08\u9519\u8BEF\u7801 ",
+                L"Failed to create the editor control (error ")) +
+                std::to_wstring(err) +
+                tr(L"\uFF09\uFF0C\u5E94\u7528\u65E0\u6CD5\u542F\u52A8\u3002", L"). The application cannot start.");
         }
-        sciPtr_ = static_cast<intptr_t>(SendMessageW(editor_, SCI_GETDIRECTPOINTER, 0, 0));
+        return false;
     }
 
-    previewView_.create(window_, instance_, ID_PREVIEW, palette_, settings_.fontSizePt);
-    previewView_.setFonts(resolvedFonts_);
-    previewView_.setEnglishUi(isEnglishUi());
-    previewView_.setLimitLineWidth(settings_.limitLineWidth);
-    preview_ = previewView_.hwnd();
-    previewView_.setScrollCallback([this]() {
-        if (syncingScroll_ || draggingWsScroll_) return;
-        if (settings_.syncScroll) syncEditorToPreview();
-        updateWorkspaceScrollbar(true, ScrollDriver::Preview);
-        scheduleRailBlurRefresh(false);
-    });
-    previewView_.setScrollMetricsCallback([this](bool userActivity) {
-        if (syncingScroll_ || draggingWsScroll_) return;
-        updateWorkspaceScrollbar(userActivity, userActivity ? ScrollDriver::Preview : ScrollDriver::Auto);
-        scheduleRailBlurRefresh(false);
-    });
-    previewView_.setSourceLineCallback([this](int zeroBasedLine) {
-        jumpToSourceLine(zeroBasedLine);
-    });
+    editorSubclassInstalled_ = (SetWindowSubclass(editor_, editorSubclassProc,
+        kEditorPaintSubclassId, reinterpret_cast<DWORD_PTR>(this)) != FALSE);
 
-    railOverlay_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, railOverlayClass, nullptr,
-        WS_POPUP,
-        0, 0, 1, 1, window_, nullptr, instance_, this);
+    const LRESULT rawFn = SendMessageW(editor_, SCI_GETDIRECTFUNCTION, 0, 0);
+    if (rawFn != 0) {
+        std::memcpy(&sciFn_, &rawFn, sizeof(sciFn_));
+    }
+    sciPtr_ = static_cast<intptr_t>(SendMessageW(editor_, SCI_GETDIRECTPOINTER, 0, 0));
 
     // Configure Scintilla with DirectWriteDC + GDI buffered draw so CJK glyphs render crisp
     // and child-window splitter resizing stays 100% tear-free without DXGI swapchain stalls.
@@ -2267,23 +2729,74 @@ void Application::createControls() {
     sciSend(SCI_ASSIGNCMDKEY, sciKey('Y', SCMOD_CTRL), SCI_REDO);
     sciSend(SCI_ASSIGNCMDKEY, sciKey('K', SCMOD_CTRL | SCMOD_SHIFT), SCI_LINEDELETE);
 
-    // Adopt Scintilla's initial document into Tab 0 so tabs_ is always non-empty
+    // 先验证初始 Scintilla 文档指针有效，再生成 Tab 0，绝不创建无有效文档的空壳标签
+    const intptr_t initialDoc = static_cast<intptr_t>(sciSend(SCI_GETDOCPOINTER, 0, 0));
+    if (initialDoc == 0) {
+        tabs_.clear();
+        activeTab_ = 0;
+        if (editorSubclassInstalled_) {
+            RemoveWindowSubclass(editor_, editorSubclassProc, kEditorPaintSubclassId);
+            editorSubclassInstalled_ = false;
+        }
+        DestroyWindow(editor_);
+        editor_ = nullptr;
+        sciFn_ = nullptr;
+        sciPtr_ = 0;
+        startupErrorMessage_ = tr(
+            L"\u7F16\u8F91\u5668\u65E0\u6CD5\u521D\u59CB\u5316\u9ED8\u8BA4\u6587\u6863\uFF0C\u5E94\u7528\u65E0\u6CD5\u542F\u52A8\u3002",
+            L"The editor failed to initialize the default document. The application cannot start.");
+        return false;
+    }
+
     tabs_.clear();
     TabState initialTab{};
     initialTab.id = nextTabId_++;
     initialTab.untitledName = tr(L"\u672A\u547D\u540D.md", L"Untitled.md");
     initialTab.reusablePlaceholder = true;
-    initialTab.sciDoc = static_cast<intptr_t>(sciSend(SCI_GETDOCPOINTER, 0, 0));
-    if (initialTab.sciDoc != 0) {
-        sciSend(SCI_ADDREFDOCUMENT, 0, initialTab.sciDoc);
-    }
+    initialTab.sciDoc = initialDoc;
+    sciSend(SCI_ADDREFDOCUMENT, 0, initialTab.sciDoc);
     tabs_.push_back(std::move(initialTab));
     activeTab_ = 0;
+
+    SetLastError(0);
+    const bool previewCreated = previewView_.create(window_, instance_, ID_PREVIEW, palette_, settings_.fontSizePt);
+    preview_ = previewCreated ? previewView_.hwnd() : nullptr;
+    if (preview_ && IsWindow(preview_)) {
+        previewView_.setFonts(resolvedFonts_);
+        previewView_.setEnglishUi(isEnglishUi());
+        previewView_.setLimitLineWidth(settings_.limitLineWidth);
+        previewView_.setScrollCallback([this]() {
+            if (syncingScroll_ || draggingWsScroll_) return;
+            if (settings_.syncScroll) syncEditorToPreview();
+            updateWorkspaceScrollbar(true, ScrollDriver::Preview);
+        });
+        previewView_.setScrollMetricsCallback([this](bool userActivity) {
+            if (syncingScroll_ || draggingWsScroll_) return;
+            updateWorkspaceScrollbar(userActivity, userActivity ? ScrollDriver::Preview : ScrollDriver::Auto);
+        });
+        previewView_.setSourceLineCallback([this](int zeroBasedLine) {
+            jumpToSourceLine(zeroBasedLine);
+        });
+    } else {
+        // 预览创建失败：降级为纯编辑模式（保留用户磁盘配置不覆写），并在窗口显示后提示用户
+        preview_ = nullptr;
+        previewUnavailable_ = true;
+        previewInitErrorCode_ = GetLastError();
+        settings_.viewMode = ViewMode::Editor;
+        lastEditViewMode_ = ViewMode::Editor;
+        viewAnimPos_ = viewModeToAnimPos(ViewMode::Editor);
+        viewAnimTarget_ = viewAnimPos_;
+    }
+
+    railOverlay_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, railOverlayClass, nullptr,
+        WS_POPUP,
+        0, 0, 1, 1, window_, nullptr, instance_, this);
 
     applyEditorTheme();
     const wchar_t* themeName = palette_.dark ? L"DarkMode_Explorer" : L"Explorer";
     SetWindowTheme(editor_, themeName, nullptr);
     sciSend(SCI_SETFOCUS, 1, 0);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2295,13 +2808,13 @@ int Application::panelGapPx(int dpi) const {
     return px::dpiScale(compactRail_ ? kCompactPanelGap : kPanelGap, dpi);
 }
 
-// 为右侧悬浮导航条（收起态 6dp 粗竖线）留出独立外边距通道：
-// 竖线左右两侧保持对称留白（常规 7dp + 6dp + 7dp = 20dp，紧凑 5dp + 6dp + 5dp = 16dp），
-// 使竖线完全落在白色工作区卡片与滚动条之外。
-int Application::rightRailGutterPx(int dpi) const {
-    const int collapsedW = std::max(4, px::dpiScale(6, dpi));
+// 为悬浮导航条（收起态 6dp 粗短条）在停靠边留出独立外边距通道：
+// 短条两侧保持对称留白（常规 7dp + 6dp + 7dp = 20dp，紧凑 5dp + 6dp + 5dp = 16dp），
+// 使短条完全落在白色工作区卡片与滚动条之外。
+int Application::railGutterPx(int dpi) const {
+    const int collapsedThick = std::max(4, px::dpiScale(6, dpi));
     const int sidePad = px::dpiScale(compactRail_ ? 5 : 7, dpi);
-    return sidePad + collapsedW + sidePad;
+    return sidePad + collapsedThick + sidePad;
 }
 
 // 返回顶栏方形按钮（下拉 / 新建 / 窗口控制）统一边长（像素）
@@ -2382,8 +2895,9 @@ bool Application::canDragSplit() const {
            splitHandleRect_.right > splitHandleRect_.left;
 }
 
-// 计算右侧悬浮毛玻璃导航胶囊（编辑 / 设置）的几何布局：
-// 常态缩成贴近右缘的较粗竖线（不挤压编辑区），鼠标悬停时以弹簧动画原地弹出完整双按钮毛玻璃胶囊。
+// 计算悬浮导航胶囊（编辑 / 设置）在左 / 右 / 底三边的几何布局：
+// 常态缩成贴近停靠边的 6dp 粗短条（左右为竖条、底部为横条，不挤压编辑区），
+// 鼠标悬停时以弹簧动画原地弹出完整双按钮胶囊（左右为竖排，底部为横向并排）。
 void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
     railHitItems_.clear();
     viewSegItemRects_.clear();
@@ -2421,30 +2935,33 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
     const int expandedTileH = px::dpiScale(compactRail_ ? 44 : 48, dpi);
     const int tileGap = px::dpiScale(4, dpi);
 
-    const int expandedW = expandedItemW + islandPad * 2;
-    const int expandedH = expandedTileH * 2 + tileGap + islandPad * 2;
+    const bool isBottom = (settings_.railPosition == RailPosition::Bottom);
+    const bool isLeft = (settings_.railPosition == RailPosition::Left);
 
-    const int collapsedW = std::max(4, px::dpiScale(6, dpi));
-    const int collapsedH = px::dpiScale(compactRail_ ? 50 : 58, dpi);
+    const int expandedW = isBottom
+        ? (expandedItemW * 2 + tileGap + islandPad * 2)
+        : (expandedItemW + islandPad * 2);
+    const int expandedH = isBottom
+        ? (expandedTileH + islandPad * 2)
+        : (expandedTileH * 2 + tileGap + islandPad * 2);
+
+    const int collapsedThick = std::max(4, px::dpiScale(6, dpi));
+    const int collapsedW = isBottom
+        ? px::dpiScale(compactRail_ ? 54 : 64, dpi)
+        : collapsedThick;
+    const int collapsedH = isBottom
+        ? collapsedThick
+        : px::dpiScale(compactRail_ ? 50 : 58, dpi);
     const int sidePad = px::dpiScale(compactRail_ ? 5 : 7, dpi);
+    const int hitInnerPad = std::max(1, sidePad - px::dpiScale(1, dpi));
+    const int hitCrossPad = px::dpiScale(10, dpi);
 
     railOverlayShadowL_ = px::dpiScale(12, dpi);
     railOverlayShadowT_ = px::dpiScale(10, dpi);
-    railOverlayShadowR_ = px::dpiScale(10, dpi);
+    railOverlayShadowR_ = px::dpiScale(12, dpi);
     railOverlayShadowB_ = px::dpiScale(14, dpi);
     railOverlayW_ = railOverlayShadowL_ + expandedW + railOverlayShadowR_;
     railOverlayH_ = railOverlayShadowT_ + expandedH + railOverlayShadowB_;
-
-    // 竖线水平居中置于右侧独立留白通道 [W - rightRailGutter, W] 内（左距白卡 sidePad，右距窗边 sidePad）
-    const int rightMargin = sidePad;
-    const int cardRightClient = std::max(expandedW, W - rightMargin);
-    const int railTopBound = th;
-    const int railBottomBound = std::max(railTopBound + expandedH, H - gap);
-    const int centerYClient = railTopBound + (railBottomBound - railTopBound) / 2;
-
-    railOverlayClientPos_.x = cardRightClient - expandedW - railOverlayShadowL_;
-    railOverlayClientPos_.y = std::max(railTopBound - railOverlayShadowT_,
-        centerYClient - expandedH / 2 - railOverlayShadowT_);
 
     railExpandedRect_ = RECT{
         railOverlayShadowL_,
@@ -2452,48 +2969,110 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
         railOverlayShadowL_ + expandedW,
         railOverlayShadowT_ + expandedH
     };
-    const int colTop = railExpandedRect_.top + (expandedH - collapsedH) / 2;
-    railCollapsedRect_ = RECT{
-        railExpandedRect_.right - collapsedW,
-        colTop,
-        railExpandedRect_.right,
-        colTop + collapsedH
-    };
-    const int hitLeftPad = std::max(1, sidePad - px::dpiScale(1, dpi));
-    railHitZoneRect_ = RECT{
-        std::max(0, static_cast<int>(railCollapsedRect_.left) - hitLeftPad),
-        std::max(0, colTop - px::dpiScale(10, dpi)),
-        std::min(railOverlayW_, static_cast<int>(railCollapsedRect_.right) + sidePad),
-        std::min(railOverlayH_, colTop + collapsedH + px::dpiScale(10, dpi))
-    };
 
     const double animT = std::clamp(railExpandAnimPos_, 0.0, 1.0);
     const int curW = collapsedW + static_cast<int>(std::lround((expandedW - collapsedW) * animT));
     const int curH = collapsedH + static_cast<int>(std::lround((expandedH - collapsedH) * animT));
-    const int curTop = railExpandedRect_.top + (expandedH - curH) / 2;
-    railCurCardRect_ = RECT{
-        railExpandedRect_.right - curW,
-        curTop,
-        railExpandedRect_.right,
-        curTop + curH
-    };
 
-    const int ix0 = railExpandedRect_.left + islandPad;
-    const int ix1 = railExpandedRect_.right - islandPad;
-    const int iy0 = railExpandedRect_.top + islandPad;
-    navEditRect_ = RECT{ix0, iy0, ix1, iy0 + expandedTileH};
-    navSettingsRect_ = RECT{ix0, iy0 + expandedTileH + tileGap, ix1, iy0 + expandedTileH * 2 + tileGap};
+    if (isBottom) {
+        // 横条垂直居中置于底部独立留白通道 [H - railGutter, H] 内，水平居中于窗口
+        const int cardBottomClient = std::max(expandedH, H - sidePad);
+        const int centerXClient = W / 2;
+        railOverlayClientPos_.x = centerXClient - expandedW / 2 - railOverlayShadowL_;
+        railOverlayClientPos_.y = cardBottomClient - expandedH - railOverlayShadowT_;
 
-    // 采集范围向外扩展 blurPad，保证高斯模糊在胶囊边界处无黑边或截断瑕疵
-    const int blurPad = px::dpiScale(26, dpi);
-    const int expLeftClient = railOverlayClientPos_.x + railExpandedRect_.left;
-    const int expTopClient = railOverlayClientPos_.y + railExpandedRect_.top;
-    railBackdropCapRect_ = RECT{
-        std::max(0, expLeftClient - blurPad),
-        std::max(0, expTopClient - blurPad),
-        std::min(W, expLeftClient + expandedW + blurPad),
-        std::min(H, expTopClient + expandedH + blurPad)
-    };
+        const int colLeft = railExpandedRect_.left + (expandedW - collapsedW) / 2;
+        railCollapsedRect_ = RECT{
+            colLeft,
+            railExpandedRect_.bottom - collapsedH,
+            colLeft + collapsedW,
+            railExpandedRect_.bottom
+        };
+        railHitZoneRect_ = RECT{
+            std::max(0, colLeft - hitCrossPad),
+            std::max(0, static_cast<int>(railCollapsedRect_.top) - hitInnerPad),
+            std::min(railOverlayW_, colLeft + collapsedW + hitCrossPad),
+            std::min(railOverlayH_, static_cast<int>(railCollapsedRect_.bottom) + sidePad)
+        };
+
+        const int curLeft = railExpandedRect_.left + (expandedW - curW) / 2;
+        railCurCardRect_ = RECT{
+            curLeft,
+            railExpandedRect_.bottom - curH,
+            curLeft + curW,
+            railExpandedRect_.bottom
+        };
+
+        const int ix0 = railExpandedRect_.left + islandPad;
+        const int iy0 = railExpandedRect_.top + islandPad;
+        const int iy1 = railExpandedRect_.bottom - islandPad;
+        navEditRect_ = RECT{ix0, iy0, ix0 + expandedItemW, iy1};
+        navSettingsRect_ = RECT{ix0 + expandedItemW + tileGap, iy0, ix0 + expandedItemW * 2 + tileGap, iy1};
+    } else {
+        const int railTopBound = th;
+        const int railBottomBound = std::max(railTopBound + expandedH, H - gap);
+        const int centerYClient = railTopBound + (railBottomBound - railTopBound) / 2;
+        const int colTop = railExpandedRect_.top + (expandedH - collapsedH) / 2;
+        const int curTop = railExpandedRect_.top + (expandedH - curH) / 2;
+
+        if (isLeft) {
+            // 竖条水平居中置于左侧独立留白通道 [0, railGutter] 内（左距窗边 sidePad，右距白卡 sidePad）
+            const int cardLeftClient = sidePad;
+            railOverlayClientPos_.x = cardLeftClient - railOverlayShadowL_;
+            railOverlayClientPos_.y = std::max(railTopBound - railOverlayShadowT_,
+                centerYClient - expandedH / 2 - railOverlayShadowT_);
+
+            railCollapsedRect_ = RECT{
+                railExpandedRect_.left,
+                colTop,
+                railExpandedRect_.left + collapsedW,
+                colTop + collapsedH
+            };
+            railHitZoneRect_ = RECT{
+                std::max(0, static_cast<int>(railCollapsedRect_.left) - sidePad),
+                std::max(0, colTop - hitCrossPad),
+                std::min(railOverlayW_, static_cast<int>(railCollapsedRect_.right) + hitInnerPad),
+                std::min(railOverlayH_, colTop + collapsedH + hitCrossPad)
+            };
+            railCurCardRect_ = RECT{
+                railExpandedRect_.left,
+                curTop,
+                railExpandedRect_.left + curW,
+                curTop + curH
+            };
+        } else {
+            // 竖条水平居中置于右侧独立留白通道 [W - railGutter, W] 内（左距白卡 sidePad，右距窗边 sidePad）
+            const int cardRightClient = std::max(expandedW, W - sidePad);
+            railOverlayClientPos_.x = cardRightClient - expandedW - railOverlayShadowL_;
+            railOverlayClientPos_.y = std::max(railTopBound - railOverlayShadowT_,
+                centerYClient - expandedH / 2 - railOverlayShadowT_);
+
+            railCollapsedRect_ = RECT{
+                railExpandedRect_.right - collapsedW,
+                colTop,
+                railExpandedRect_.right,
+                colTop + collapsedH
+            };
+            railHitZoneRect_ = RECT{
+                std::max(0, static_cast<int>(railCollapsedRect_.left) - hitInnerPad),
+                std::max(0, colTop - hitCrossPad),
+                std::min(railOverlayW_, static_cast<int>(railCollapsedRect_.right) + sidePad),
+                std::min(railOverlayH_, colTop + collapsedH + hitCrossPad)
+            };
+            railCurCardRect_ = RECT{
+                railExpandedRect_.right - curW,
+                curTop,
+                railExpandedRect_.right,
+                curTop + curH
+            };
+        }
+
+        const int ix0 = railExpandedRect_.left + islandPad;
+        const int ix1 = railExpandedRect_.right - islandPad;
+        const int iy0 = railExpandedRect_.top + islandPad;
+        navEditRect_ = RECT{ix0, iy0, ix1, iy0 + expandedTileH};
+        navSettingsRect_ = RECT{ix0, iy0 + expandedTileH + tileGap, ix1, iy0 + expandedTileH * 2 + tileGap};
+    }
 }
 
 void Application::moveRailOverlayOnly() {
@@ -2508,7 +3087,7 @@ void Application::moveRailOverlayOnly() {
         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-void Application::repositionRailOverlay(bool refreshBlur) {
+void Application::repositionRailOverlay() {
     if (!railOverlay_ || !window_) return;
     if (!IsWindowVisible(window_) || IsIconic(window_)) {
         if (IsWindowVisible(railOverlay_)) ShowWindow(railOverlay_, SW_HIDE);
@@ -2527,201 +3106,14 @@ void Application::repositionRailOverlay(bool refreshBlur) {
     ClientToScreen(window_, &screenPt);
     railOverlayScreenPos_ = screenPt;
 
-    if (refreshBlur) {
-        railBackdropDirty_ = true;
-    }
     if (!railOverlayShown_) {
         railOverlayShown_ = true;
-        renderRailOverlay(refreshBlur || !railBackdropBuf_.hasContent());
+        renderRailOverlay();
         ShowWindow(railOverlay_, SW_SHOWNOACTIVATE);
         SetWindowPos(railOverlay_, HWND_TOP, screenPt.x, screenPt.y, railOverlayW_, railOverlayH_,
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
-        renderRailOverlay(refreshBlur || !railBackdropBuf_.hasContent());
-    }
-}
-
-// 捕获右侧悬浮胶囊背后本应用实时画面（主窗口背板 / 编辑器 / 预览 / 设置页 / 页面转场），
-// 并执行 3-pass 分离高斯模糊生成毛玻璃纹理。
-void Application::refreshRailBlurBackdrop() {
-    if (!window_ || !IsWindowVisible(window_) || IsIconic(window_)) return;
-    RECT client{};
-    GetClientRect(window_, &client);
-    const int capL = railBackdropCapRect_.left;
-    const int capT = railBackdropCapRect_.top;
-    const int capW = static_cast<int>(railBackdropCapRect_.right - railBackdropCapRect_.left);
-    const int capH = static_cast<int>(railBackdropCapRect_.bottom - railBackdropCapRect_.top);
-    if (capW <= 2 || capH <= 2 || client.right <= 0 || client.bottom <= 0) return;
-
-    HDC refDc = GetDC(window_);
-    if (!refDc) return;
-
-    const RECT localRc{0, 0, capW, capH};
-    HDC bdc = railBackdropBuf_.begin(refDc, capW, capH, localRc, false);
-    if (!bdc) {
-        ReleaseDC(window_, refDc);
-        return;
-    }
-
-    // 1. 基础底色（解决 Win11 Acrylic 透明外缘在离屏模糊中的稳定底色）
-    px::fillSolid(bdc, localRc, palette_.canvasBg);
-
-    // 收起态粗竖线完全位于右侧独立留白通道内，无需采集编辑器/预览子窗口或执行 3-pass 高斯模糊
-    if (!isRailVisuallyExpanded()) {
-        railBackdropBuf_.finish();
-        ReleaseDC(window_, refDc);
-        railBackdropDirty_ = false;
-        railLastBlurQpc_ = qpcNow();
-        return;
-    }
-
-    if (pageAnimActive_ && pageSnapClientW_ == client.right && pageSnapClientH_ == client.bottom) {
-        // 2a. 页面转场进行中：直接将两张转场快照按当前进度合成到模糊源，实现动态过渡毛玻璃
-        const int dpi = px::windowDpi(window_);
-        const int pageW = static_cast<int>(pageSnapRect_.right - pageSnapRect_.left);
-        const int pageH = static_cast<int>(pageSnapRect_.bottom - pageSnapRect_.top);
-        const double t = std::clamp(pageAnimPos_, 0.0, 1.0);
-        const double slideY = std::clamp(static_cast<double>(pageH) * 0.045,
-            static_cast<double>(px::dpiScale(20, dpi)),
-            static_cast<double>(px::dpiScale(36, dpi)));
-        const int editOffsetY = -static_cast<int>(std::lround(slideY * t));
-        const int settingsOffsetY = static_cast<int>(std::lround(slideY * (1.0 - t)));
-        const BYTE editAlpha = static_cast<BYTE>(std::lround(std::clamp((0.95 - t) / 0.80, 0.0, 1.0) * 255.0));
-        const BYTE settingsAlpha = static_cast<BYTE>(std::lround(std::clamp((t - 0.05) / 0.80, 0.0, 1.0) * 255.0));
-
-        auto drawEditSnap = [&]() {
-            if (editAlpha > 0 && pageEditSnapValid_ && pageEditSnap_.hasContent()) {
-                pageEditSnap_.compositeSubRectOnto(bdc, localRc,
-                    pageSnapRect_.left - capL, pageSnapRect_.top + editOffsetY - capT,
-                    pageSnapRect_.left, pageSnapRect_.top, pageW, pageH, editAlpha);
-            }
-        };
-        auto drawSettingsSnap = [&]() {
-            if (settingsAlpha > 0 && pageSettingsSnapValid_ && pageSettingsSnap_.hasContent()) {
-                pageSettingsSnap_.compositeSubRectOnto(bdc, localRc,
-                    pageSettingsSnapX_ - capL, pageSettingsSnapY_ + settingsOffsetY - capT,
-                    0, 0, pageSettingsSnapW_, pageSettingsSnapH_, settingsAlpha);
-            }
-        };
-        if (pageAnimTarget_ > 0.5) {
-            drawEditSnap();
-            drawSettingsSnap();
-        } else {
-            drawSettingsSnap();
-            drawEditSnap();
-        }
-    } else if (settingsPageVisible_) {
-        // 2b. 设置页模式：直接从已渲染的 settingsBuffer_ 零开销裁剪拷贝
-        RECT sr{};
-        if (settingsPage_ && IsWindow(settingsPage_) && GetWindowRect(settingsPage_, &sr)) {
-            MapWindowPoints(HWND_DESKTOP, window_, reinterpret_cast<POINT*>(&sr), 2);
-            RECT isect{};
-            if (IntersectRect(&isect, &sr, &railBackdropCapRect_)) {
-                const int dstX = isect.left - capL;
-                const int dstY = isect.top - capT;
-                const int srcX = isect.left - sr.left;
-                const int srcY = isect.top - sr.top;
-                const int iw = isect.right - isect.left;
-                const int ih = isect.bottom - isect.top;
-                if (settingsBuffer_.hasContent()) {
-                    if (acrylicBackdrop_) {
-                        settingsBuffer_.compositeSubRectOnto(bdc, localRc, dstX, dstY, srcX, srcY, iw, ih, 255);
-                    } else {
-                        settingsBuffer_.blitSubRectTo(bdc, dstX, dstY, srcX, srcY, iw, ih);
-                    }
-                }
-            }
-        }
-    } else {
-        // 2c. 编辑页模式：先合成工作区卡片外壳，再叠加可见的预览区与 Scintilla 编辑区子矩形
-        RECT wsIsect{};
-        if (IntersectRect(&wsIsect, &workspaceCardRect_, &railBackdropCapRect_)) {
-            RECT wsLocal{wsIsect.left - capL, wsIsect.top - capT, wsIsect.right - capL, wsIsect.bottom - capT};
-            px::fillSolid(bdc, wsLocal, palette_.cardBg);
-        }
-        if (mainBuffer_.hasContent()) {
-            if (acrylicBackdrop_) {
-                mainBuffer_.compositeSubRectOnto(bdc, localRc, 0, 0, capL, capT, capW, capH, 255);
-            } else {
-                mainBuffer_.blitSubRectTo(bdc, 0, 0, capL, capT, capW, capH);
-            }
-        }
-
-        auto blitChildStrip = [&](HWND child, bool isPreview) {
-            if (!child || !IsWindow(child) || !IsWindowVisible(child)) return;
-            RECT cr{};
-            if (!GetWindowRect(child, &cr)) return;
-            MapWindowPoints(HWND_DESKTOP, window_, reinterpret_cast<POINT*>(&cr), 2);
-            RECT isect{};
-            if (!IntersectRect(&isect, &cr, &railBackdropCapRect_)) return;
-            const int dstX = isect.left - capL;
-            const int dstY = isect.top - capT;
-            const int srcX = isect.left - cr.left;
-            const int srcY = isect.top - cr.top;
-            const int iw = isect.right - isect.left;
-            const int ih = isect.bottom - isect.top;
-            if (iw <= 0 || ih <= 0) return;
-
-            if (isPreview && previewView_.blitBackbuffer(bdc, dstX, dstY, srcX, srcY, iw, ih)) {
-                return;
-            }
-            const int cw = static_cast<int>(cr.right - cr.left);
-            const int ch = static_cast<int>(cr.bottom - cr.top);
-            if (cw <= 0 || ch <= 0) return;
-            const RECT clipLocal{srcX, srcY, srcX + iw, srcY + ih};
-            HDC sdc = railChildScratchBuf_.begin(refDc, cw, ch, clipLocal, false);
-            if (sdc) {
-                px::fillSolid(sdc, clipLocal, palette_.cardBg);
-                SendMessageW(child, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(sdc), PRF_CLIENT);
-                railChildScratchBuf_.finish();
-                railChildScratchBuf_.blitSubRectTo(bdc, dstX, dstY, srcX, srcY, iw, ih);
-            }
-        };
-
-        if (settings_.viewMode != ViewMode::Editor) {
-            blitChildStrip(preview_, true);
-        }
-        if (settings_.viewMode != ViewMode::Preview) {
-            blitChildStrip(editor_, false);
-        }
-    }
-
-    railBackdropBuf_.finish();
-    const int dpi = px::windowDpi(window_);
-    const float sigma = px::dpiScaleF(12.0f, dpi);
-    railBackdropBuf_.applyGaussianBlur(capW, capH, sigma, palette_.dark ? 1.22f : 1.25f);
-    ReleaseDC(window_, refDc);
-
-    railBackdropDirty_ = false;
-    railLastBlurQpc_ = qpcNow();
-}
-
-void Application::scheduleRailBlurRefresh(bool immediate) {
-    railBackdropDirty_ = true;
-    if (!window_ || !railOverlay_ || !railOverlayShown_ || !IsWindowVisible(window_) || IsIconic(window_)) {
-        return;
-    }
-    // 收起态粗竖线位于右侧留白通道内，无需后台刷新模糊背板（悬停展开时会即时采样）；
-    // 页面切换动画进行中也延后模糊刷新，避免逐帧抢占主线程与 DWM 合成。
-    if (!isRailVisuallyExpanded() || pageAnimActive_) {
-        if (railBlurScheduled_) {
-            KillTimer(window_, TIMER_RAIL_BLUR);
-            railBlurScheduled_ = false;
-        }
-        return;
-    }
-    if (immediate) {
-        if (railBlurScheduled_) {
-            KillTimer(window_, TIMER_RAIL_BLUR);
-            railBlurScheduled_ = false;
-        }
-        renderRailOverlay(true);
-        return;
-    }
-    const UINT delayMs = 24u;
-    if (!railBlurScheduled_) {
-        railBlurScheduled_ = true;
-        SetTimer(window_, TIMER_RAIL_BLUR, delayMs, nullptr);
+        renderRailOverlay();
     }
 }
 
@@ -2732,13 +3124,10 @@ void Application::setRailHoverExpanded(bool expanded) {
     if (!expanded) {
         railOverlayHoverId_ = 0;
         railOverlayPressId_ = 0;
-    } else if (railOverlayShown_) {
-        // 展开前立刻采样最新背后画面，确保毛玻璃内容与当前文档完全同步
-        refreshRailBlurBackdrop();
     }
     startRailExpandAnimation(expanded ? 1.0 : 0.0);
     if (!railExpandAnimActive_ && railOverlayShown_) {
-        renderRailOverlay(false);
+        renderRailOverlay();
     }
 }
 
@@ -2750,15 +3139,9 @@ int Application::hitTestRailOverlay(int x, int y) const {
     return 0;
 }
 
-void Application::renderRailOverlay(bool forceBlurRefresh) {
+void Application::renderRailOverlay() {
     if (!railOverlay_ || !window_ || railOverlayW_ <= 0 || railOverlayH_ <= 0) return;
     if (!IsWindowVisible(window_) || IsIconic(window_)) return;
-
-    const bool needBlur = !pageAnimActive_ &&
-        (forceBlurRefresh || (railBackdropDirty_ && isRailVisuallyExpanded()) || !railBackdropBuf_.hasContent());
-    if (needBlur) {
-        refreshRailBlurBackdrop();
-    }
 
     HDC screenDc = GetDC(nullptr);
     if (!screenDc) return;
@@ -2775,57 +3158,64 @@ void Application::renderRailOverlay(bool forceBlurRefresh) {
 
     const float expandT = std::clamp(static_cast<float>(railExpandAnimPos_), 0.0f, 1.0f);
 
-    // 仅在收缩态粗线附近及右缘保留人眼不可见的 alpha=1 悬停触发垫，左侧主编辑区保持 alpha=0 完全穿透
+    // 仅在收缩态短条附近及停靠窗缘保留人眼不可见的 alpha=1 悬停触发垫，主工作区保持 alpha=0 完全穿透
     if (expandT < 0.25f) {
         px::fillSolidAlpha(dc, railHitZoneRect_, palette_.cardBg, 1);
     } else {
-        const RECT rightBridge{
-            railCurCardRect_.right,
-            railCurCardRect_.top,
-            railOverlayW_,
-            railCurCardRect_.bottom
-        };
-        px::fillSolidAlpha(dc, rightBridge, palette_.cardBg, 1);
+        const int sidePad = px::dpiScale(compactRail_ ? 5 : 7, dpi);
+        RECT edgeBridge{};
+        if (settings_.railPosition == RailPosition::Bottom) {
+            edgeBridge = RECT{
+                railCurCardRect_.left,
+                railCurCardRect_.bottom,
+                railCurCardRect_.right,
+                std::min(railOverlayH_, static_cast<int>(railCurCardRect_.bottom) + sidePad)
+            };
+        } else if (settings_.railPosition == RailPosition::Left) {
+            edgeBridge = RECT{
+                std::max(0, static_cast<int>(railCurCardRect_.left) - sidePad),
+                railCurCardRect_.top,
+                railCurCardRect_.left,
+                railCurCardRect_.bottom
+            };
+        } else {
+            edgeBridge = RECT{
+                railCurCardRect_.right,
+                railCurCardRect_.top,
+                std::min(railOverlayW_, static_cast<int>(railCurCardRect_.right) + sidePad),
+                railCurCardRect_.bottom
+            };
+        }
+        px::fillSolidAlpha(dc, edgeBridge, palette_.cardBg, 1);
     }
 
     const float curW = static_cast<float>(railCurCardRect_.right - railCurCardRect_.left);
     const float curH = static_cast<float>(railCurCardRect_.bottom - railCurCardRect_.top);
-    const float collapsedR = static_cast<float>(railCollapsedRect_.right - railCollapsedRect_.left) * 0.5f;
+    const float collapsedR = static_cast<float>(std::min(
+        railCollapsedRect_.right - railCollapsedRect_.left,
+        railCollapsedRect_.bottom - railCollapsedRect_.top)) * 0.5f;
     const float expandedR = px::dpiScaleF(apple::kRailIslandRadiusDp, dpi);
     const float cardR = std::min(std::min(curW, curH) * 0.5f,
         collapsedR + (expandedR - collapsedR) * expandT);
 
-    // 高斯模糊毛玻璃表面：常态（缩成加粗竖线）跟随当前配色主题主色并匹配主色系描边/投影，
-    // 悬停触发展开时轻微提亮并平滑过渡为通透毛玻璃导航胶囊。
-    const COLORREF expandedTint = palette_.dark
-        ? blendColor(palette_.toolbarBg, palette_.surfaceContainer, 0.35f)
-        : blendColor(RGB(255, 255, 255), palette_.surfaceContainerLow, 0.18f);
+    // 实心浮层胶囊表面：常态（缩成加粗短条）跟随主题主色，悬停展开时平滑过渡为完全不透明的实心浮层卡片
+    const COLORREF expandedBg = palette_.dark ? palette_.toolbarBg : palette_.cardBg;
     const COLORREF collapsedTint = railHovered_
         ? blendColor(palette_.primary, RGB(255, 255, 255), palette_.dark ? 0.14f : 0.12f)
         : palette_.primary;
-    const COLORREF glassTint = blendColor(collapsedTint, expandedTint, expandT);
-    const float expandedAlphaF = palette_.dark ? 126.0f : 116.0f;
-    const BYTE glassAlpha = static_cast<BYTE>(std::lround(248.0f + (expandedAlphaF - 248.0f) * expandT));
+    const COLORREF cardFill = blendColor(collapsedTint, expandedBg, expandT);
 
     const COLORREF collapsedRim = palette_.dark
         ? blendColor(palette_.primary, RGB(255, 255, 255), 0.24f)
         : blendColor(palette_.primary, palette_.onPrimaryContainer, 0.22f);
     const COLORREF expandedRim = palette_.dark
-        ? blendColor(palette_.outlineVariant, palette_.onSurface, 0.24f)
+        ? blendColor(palette_.outlineVariant, palette_.onSurface, 0.16f)
         : palette_.outlineVariant;
-    const COLORREF glassRim = blendColor(collapsedRim, expandedRim, expandT);
+    const COLORREF cardRim = blendColor(collapsedRim, expandedRim, expandT);
 
-    const COLORREF collapsedShadow = palette_.dark
-        ? blendColor(RGB(0, 0, 0), palette_.primary, 0.22f)
-        : blendColor(palette_.primary, RGB(15, 23, 42), 0.32f);
+    px::drawFloatingSurface(dc, railCurCardRect_, cardR, cardFill, cardRim, palette_.dark, dpi);
 
-    const float backdropOriginX = static_cast<float>(railBackdropCapRect_.left - railOverlayClientPos_.x);
-    const float backdropOriginY = static_cast<float>(railBackdropCapRect_.top - railOverlayClientPos_.y);
-    px::drawFrostedGlassSurface(dc, railCurCardRect_, cardR, railBackdropBuf_,
-        backdropOriginX, backdropOriginY, glassTint, glassAlpha, glassRim, palette_.dark, dpi,
-        expandT, collapsedShadow);
-
-    // 悬停展开达到阈值后平滑浮现完整的两个按钮（编辑 / 设置 + 物理弹簧滑块）
+    // 悬停展开达到阈值后平滑浮现完整的两个按钮（编辑 / 设置 + 物理弹簧实心滑块）
     const float rawContentT = std::clamp((expandT - 0.26f) / 0.74f, 0.0f, 1.0f);
     const float contentT = rawContentT * rawContentT * (3.0f - 2.0f * rawContentT);
     if (contentT > 0.01f) {
@@ -2840,49 +3230,53 @@ void Application::renderRailOverlay(bool forceBlurRefresh) {
         };
         if (clipRect.right > clipRect.left + 2 && clipRect.bottom > clipRect.top + 2) {
             px::ScopedClip innerClip(dc, clipRect);
-            const int slideX = static_cast<int>(std::lround((1.0f - contentT) * px::dpiScaleF(8.0f, dpi)));
+            const int slideDist = static_cast<int>(std::lround((1.0f - contentT) * px::dpiScaleF(8.0f, dpi)));
+            const int slideX = (settings_.railPosition == RailPosition::Right)
+                ? slideDist
+                : ((settings_.railPosition == RailPosition::Left) ? -slideDist : 0);
+            const int slideY = (settings_.railPosition == RailPosition::Bottom) ? slideDist : 0;
             RECT editRc = navEditRect_;
             RECT setRc = navSettingsRect_;
-            OffsetRect(&editRc, slideX, 0);
-            OffsetRect(&setRc, slideX, 0);
+            OffsetRect(&editRc, slideX, slideY);
+            OffsetRect(&setRc, slideX, slideY);
 
             const float t = std::clamp(static_cast<float>(navAnimPos_), 0.0f, 1.0f);
             const float editWeight = 1.0f - t;
             const float settingsWeight = t;
+            const BYTE contentAlpha = static_cast<BYTE>(std::lround(contentT * 255.0f));
 
             const auto drawHoverLayer = [&](const RECT& itemRect, UINT id, float activeWeight) {
                 const bool hovered = railOverlayHoverId_ == static_cast<int>(id);
                 const bool pressed = railOverlayPressId_ == static_cast<int>(id);
                 const float inactiveFactor = 1.0f - activeWeight;
                 if ((hovered || pressed) && inactiveFactor > 0.02f) {
-                    const float a = (pressed ? 0.16f : 0.09f) * inactiveFactor * contentT;
-                    const BYTE hovAlpha = static_cast<BYTE>(std::lround(a * 255.0f));
-                    px::fillRoundRectAlpha(dc, itemRect, innerR, palette_.onSurface, hovAlpha);
+                    const float a = (pressed ? 0.12f : 0.065f) * inactiveFactor;
+                    const COLORREF hovFill = blendColor(expandedBg, palette_.onSurface, a);
+                    px::fillRoundRectAlpha(dc, itemRect, innerR, hovFill, contentAlpha);
                 }
             };
             drawHoverLayer(editRc, ID_NAV_EDIT, editWeight);
             drawHoverLayer(setRc, ID_NAV_SETTINGS, settingsWeight);
 
-            const int navH = static_cast<int>(editRc.bottom - editRc.top);
-            const int travel = static_cast<int>(setRc.top - editRc.top);
-            const int indTop = std::clamp(
-                static_cast<int>(editRc.top) + static_cast<int>(std::lround(travel * static_cast<double>(t))),
-                static_cast<int>(editRc.top),
-                static_cast<int>(setRc.top));
-            const RECT indRect{editRc.left, indTop, editRc.right, indTop + navH};
+            const int indW = static_cast<int>(editRc.right - editRc.left);
+            const int indH = static_cast<int>(editRc.bottom - editRc.top);
+            const int indLeft = static_cast<int>(editRc.left) +
+                static_cast<int>(std::lround(static_cast<double>(setRc.left - editRc.left) * static_cast<double>(t)));
+            const int indTop = static_cast<int>(editRc.top) +
+                static_cast<int>(std::lround(static_cast<double>(setRc.top - editRc.top) * static_cast<double>(t)));
+            const RECT indRect{indLeft, indTop, indLeft + indW, indTop + indH};
             const UINT activeId = settingsPageVisible_ ? ID_NAV_SETTINGS : ID_NAV_EDIT;
             const bool activeHov = !navAnimActive_ && railOverlayHoverId_ == static_cast<int>(activeId);
             const bool activePre = !navAnimActive_ && railOverlayPressId_ == static_cast<int>(activeId);
             COLORREF indFill = palette_.secondaryContainer;
             if (activePre) indFill = blendColor(indFill, palette_.onSecondaryContainer, 0.12f);
             else if (activeHov) indFill = blendColor(indFill, palette_.onSecondaryContainer, 0.06f);
-            const BYTE indAlpha = static_cast<BYTE>(std::lround(contentT * (palette_.dark ? 198.0f : 188.0f)));
-            px::fillRoundRectAlpha(dc, indRect, innerR, indFill, indAlpha);
+            px::fillRoundRectAlpha(dc, indRect, innerR, indFill, contentAlpha);
 
             const int targetIconDp = compactRail_ ? 15 : 16;
             const int labelGap = px::dpiScale(2, dpi);
             const int labelBoxH = px::dpiScale(13, dpi);
-            const BYTE fgAlpha = static_cast<BYTE>(std::lround(contentT * 255.0f));
+            const BYTE fgAlpha = contentAlpha;
 
             const auto drawNavContent = [&](const RECT& itemRect, UINT id, float activeWeight,
                                             px::Icon icon, std::wstring_view label) {
@@ -2947,7 +3341,7 @@ LRESULT Application::handleRailOverlay(HWND hwnd, UINT message, WPARAM wParam, L
         const int nextHover = hitTestRailOverlay(x, y);
         if (nextHover != railOverlayHoverId_) {
             railOverlayHoverId_ = nextHover;
-            renderRailOverlay(false);
+            renderRailOverlay();
         }
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
@@ -2957,7 +3351,7 @@ LRESULT Application::handleRailOverlay(HWND hwnd, UINT message, WPARAM wParam, L
         railHovered_ = false;
         if (railOverlayHoverId_ != 0) {
             railOverlayHoverId_ = 0;
-            renderRailOverlay(false);
+            renderRailOverlay();
         }
         if (window_ && railOverlayPressId_ == 0) {
             SetTimer(window_, TIMER_RAIL_COLLAPSE, 180, nullptr);
@@ -2974,7 +3368,7 @@ LRESULT Application::handleRailOverlay(HWND hwnd, UINT message, WPARAM wParam, L
         if (hit != 0) {
             railOverlayPressId_ = hit;
             SetCapture(hwnd);
-            renderRailOverlay(false);
+            renderRailOverlay();
         }
         return 0;
     }
@@ -2986,7 +3380,7 @@ LRESULT Application::handleRailOverlay(HWND hwnd, UINT message, WPARAM wParam, L
         const int y = GET_Y_LPARAM(lParam);
         const int hit = hitTestRailOverlay(x, y);
         railOverlayHoverId_ = hit;
-        renderRailOverlay(false);
+        renderRailOverlay();
         if (hit != 0 && hit == wasPress) {
             handleCommand(static_cast<UINT>(hit));
         }
@@ -2998,7 +3392,7 @@ LRESULT Application::handleRailOverlay(HWND hwnd, UINT message, WPARAM wParam, L
     case WM_CAPTURECHANGED:
         if (railOverlayPressId_ != 0) {
             railOverlayPressId_ = 0;
-            renderRailOverlay(false);
+            renderRailOverlay();
         }
         return 0;
     case WM_MOUSEWHEEL:
@@ -3117,7 +3511,7 @@ void Application::stepRailAnimations() {
         }
     }
     if ((expandStepped || navStepped) && railOverlayShown_) {
-        renderRailOverlay(false);
+        renderRailOverlay();
     }
 }
 
@@ -3436,6 +3830,8 @@ void Application::layout() {
     const int H = rc.bottom;
     if (W <= 0 || H <= 0) return;
     initialLayoutDone_ = true;
+    lastLayoutClientW_ = W;
+    lastLayoutClientH_ = H;
     const int dpi = px::windowDpi(window_);
     const int wDp = MulDiv(W, 96, dpi);
 
@@ -3450,14 +3846,15 @@ void Application::layout() {
 
     hitItems_.clear();
 
-    // 1. Floating Frosted-Glass Sidebar Overlay on the RIGHT (collapses into thick vertical line; never squeezes workspace)
+    // 1. Floating Navigation Capsule Overlay on Left / Right / Bottom (collapses into thick edge bar; never squeezes workspace)
     layoutRail(W, H, th, gap, dpi);
 
-    // 2. Workspace Horizontal Bounds, Frameless Window Controls & Integrated Tab Bar Row
-    workLeft_ = gap;
-    workRight_ = std::max(workLeft_ + px::dpiScale(140, dpi), W - rightRailGutterPx(dpi));
+    // 2. Workspace Horizontal & Bottom Bounds (only the docked rail edge reserves railGutterPx; other edges use panelGap)
+    const WorkspaceInsets insets = computeWorkspaceInsets(settings_.railPosition, gap, railGutterPx(dpi));
+    workLeft_ = insets.left;
+    workRight_ = std::max(workLeft_ + px::dpiScale(140, dpi), W - insets.right);
     cardsTop_ = th;
-    bodyBottom_ = H - gap;
+    bodyBottom_ = std::max(cardsTop_ + px::dpiScale(100, dpi), H - insets.bottom);
 
     topBarRect_ = RECT{0, 0, W, th};
     ultraCompactTopBar_ = ultraCompact;
@@ -3521,7 +3918,8 @@ void Application::layout() {
             setChildVisible(preview_, false);
         }
         const int settingsTop = th;
-        const RECT nextSettings{workLeft_, settingsTop, workLeft_ + std::max(100, workRight_ - workLeft_), settingsTop + std::max(100, H - settingsTop)};
+        const int settingsBottom = (settings_.railPosition == RailPosition::Bottom) ? bodyBottom_ : H;
+        const RECT nextSettings{workLeft_, settingsTop, workLeft_ + std::max(100, workRight_ - workLeft_), settingsTop + std::max(100, settingsBottom - settingsTop)};
         if (settingsPage_ && IsWindow(settingsPage_)) {
             bool moveSettings = !rectEqual(nextSettings, lastSettingsRect_);
             if (!moveSettings) {
@@ -3571,8 +3969,9 @@ void Application::layout() {
     if (!deferChildHideForTransition_) {
         InvalidateRect(window_, nullptr, FALSE);
         if (settingsPageVisible_ && !hideChildrenForTransition) InvalidateRect(settingsPage_, nullptr, FALSE);
-        repositionRailOverlay(false);
-        scheduleRailBlurRefresh(false);
+        if (!paneRevealPending_) {
+            repositionRailOverlay();
+        }
     }
 }
 
@@ -3583,8 +3982,189 @@ void Application::flushPendingSplitDrag() {
     splitDragPending_ = false;
     splitRatio_ = pendingSplitRatio_;
     settings_.splitPercent = pendingSplitPct_;
-    lastSplitDragQpc_ = qpcNow();
     layoutWorkspacePanes(true);
+    lastSplitDragQpc_ = qpcNow();
+}
+
+// 进入分栏拖拽单表面原子合成模式：先将当前完整工作区（含编辑与预览内容）无裁剪写入主窗底层，
+// 再以 SWP_NOREDRAW 原子隐藏 editor_/preview_，避免高频拖拽期间 Win11 WS_EX_LAYERED 子窗重分配重定向表面导致黑块/残缺。
+void Application::beginSplitDragCompositing() {
+    if (splitDragCompositing_ || !window_ || settingsPageVisible_ || pageAnimActive_ ||
+        settings_.viewMode != ViewMode::Split || !IsWindowVisible(window_) || IsIconic(window_)) {
+        return;
+    }
+    RECT client{};
+    if (!GetClientRect(window_, &client) || client.right <= 0 || client.bottom <= 0) {
+        return;
+    }
+
+    splitDragRestoreFocus_ = (editor_ && GetFocus() == editor_);
+    splitDragCompositing_ = true;
+
+    presentMainFrameUnclipped(client);
+
+    HWND toHide[2]{};
+    int count = 0;
+    if (editor_ && IsWindow(editor_) && (GetWindowLongPtrW(editor_, GWL_STYLE) & WS_VISIBLE) != 0) {
+        toHide[count++] = editor_;
+    }
+    if (preview_ && IsWindow(preview_) && (GetWindowLongPtrW(preview_, GWL_STYLE) & WS_VISIBLE) != 0) {
+        toHide[count++] = preview_;
+    }
+    if (count > 0) {
+        constexpr UINT kHideFlags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+        HDWP dwp = BeginDeferWindowPos(count);
+        if (dwp) {
+            for (int i = 0; i < count; ++i) {
+                dwp = DeferWindowPos(dwp, toHide[i], nullptr, 0, 0, 0, 0, kHideFlags);
+                if (!dwp) break;
+            }
+            if (!dwp || !EndDeferWindowPos(dwp)) {
+                for (int i = 0; i < count; ++i) {
+                    SetWindowPos(toHide[i], nullptr, 0, 0, 0, 0, kHideFlags);
+                }
+            }
+        } else {
+            for (int i = 0; i < count; ++i) {
+                SetWindowPos(toHide[i], nullptr, 0, 0, 0, 0, kHideFlags);
+            }
+        }
+    }
+}
+
+// 退出分栏拖拽单表面合成模式：在 Acrylic 下先以 alpha=0 门控同步完成子窗最终尺寸首绘再恢复不透明，
+// 并刷新主窗卡片外壳以还原静止分割手柄与干净的 cardBg 底层。
+void Application::endSplitDragCompositing(bool restoreVisibility) {
+    if (!splitDragCompositing_) return;
+    splitDragCompositing_ = false;
+    const bool restoreFocus = splitDragRestoreFocus_;
+    splitDragRestoreFocus_ = false;
+
+    if (!window_ || !IsWindow(window_)) return;
+    if (!restoreVisibility || settingsPageVisible_ || pageAnimActive_) return;
+
+    const bool windowDrawable = IsWindowVisible(window_) && !IsIconic(window_);
+    const bool wantEditor = (settings_.viewMode != ViewMode::Preview) && editor_ && IsWindow(editor_);
+    const bool wantPreview = (settings_.viewMode != ViewMode::Editor) && preview_ && IsWindow(preview_);
+
+    auto revealPane = [this, windowDrawable](HWND pane, bool isPreview, bool wanted, bool& alphaGated) {
+        if (!pane || !IsWindow(pane)) return;
+        if (!wanted) {
+            if ((GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE) != 0) {
+                SetWindowPos(pane, nullptr, 0, 0, 0, 0,
+                    SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+            }
+            if (acrylicBackdrop_ && alphaGated) {
+                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
+                    fallbackRemoveLayeredStyle(pane, alphaGated);
+                }
+            }
+            return;
+        }
+        const bool alreadyVis = (GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE) != 0;
+        const bool gateAlpha = windowDrawable && acrylicBackdrop_ && !alreadyVis &&
+            ((GetWindowLongPtrW(pane, GWL_EXSTYLE) & WS_EX_LAYERED) != 0);
+        if (gateAlpha) {
+            if (!setPaneLayeredAlpha(pane, 0, alphaGated)) {
+                fallbackRemoveLayeredStyle(pane, alphaGated);
+            }
+        }
+        if (!alreadyVis) {
+            SetWindowPos(pane, nullptr, 0, 0, 0, 0,
+                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        }
+        if (windowDrawable) {
+            const bool paintedOk = paintAndVerifyPane(pane, isPreview);
+            if (gateAlpha) {
+                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
+                    fallbackRemoveLayeredStyle(pane, alphaGated);
+                    InvalidateRect(pane, nullptr, FALSE);
+                }
+            }
+            if (!paintedOk) {
+                InvalidateRect(pane, nullptr, FALSE);
+            }
+        } else {
+            if (acrylicBackdrop_ && alphaGated) {
+                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
+                    fallbackRemoveLayeredStyle(pane, alphaGated);
+                }
+            }
+            InvalidateRect(pane, nullptr, FALSE);
+        }
+    };
+
+    revealPane(preview_, true, wantPreview, previewAlphaGated_);
+    revealPane(editor_, false, wantEditor, editorAlphaGated_);
+
+    if (restoreFocus && wantEditor && GetActiveWindow() == window_ && GetFocus() != editor_) {
+        SetFocus(editor_);
+    }
+
+    if (workspaceCardRect_.right > workspaceCardRect_.left &&
+        workspaceCardRect_.bottom > workspaceCardRect_.top) {
+        InvalidateRect(window_, &workspaceCardRect_, FALSE);
+        if (windowDrawable && !inMainPaint_) {
+            UpdateWindow(window_);
+        }
+    }
+}
+
+// 在分栏拖拽单表面合成期间将预览与源码直接离屏绘制到主窗口的 mainBuffer_，
+// 使工作区卡片、双栏内容与分割线在单次 BitBlt 中帧同步呈现。
+void Application::paintCompositedWorkspacePanes(HDC dc, const RECT& dirty) {
+    if (!splitDragCompositing_ || capturingPageSnap_ || !window_ || !dc) return;
+
+    auto paneRectInClient = [&](HWND pane, const RECT& cached) -> RECT {
+        if (cached.right > cached.left && cached.bottom > cached.top) {
+            return cached;
+        }
+        RECT rc{};
+        if (pane && IsWindow(pane) && GetWindowRect(pane, &rc)) {
+            MapWindowPoints(HWND_DESKTOP, window_, reinterpret_cast<POINT*>(&rc), 2);
+            return rc;
+        }
+        return RECT{0, 0, 0, 0};
+    };
+
+    auto makeClippedOpaque = [&](const RECT& r) {
+        if (!acrylicBackdrop_) return;
+        RECT inter{};
+        if (IntersectRect(&inter, &r, &dirty)) {
+            mainBuffer_.makeRectOpaque(inter);
+        }
+    };
+
+    bool blittedAny = false;
+    if (settings_.viewMode != ViewMode::Editor && preview_ && IsWindow(preview_)) {
+        const RECT pr = paneRectInClient(preview_, lastPreviewRect_);
+        if (pr.right > pr.left && pr.bottom > pr.top && rectsIntersect(dirty, pr)) {
+            if (!blittedAny) {
+                GdiFlush();
+            }
+            const int pw = static_cast<int>(pr.right - pr.left);
+            const int ph = static_cast<int>(pr.bottom - pr.top);
+            previewView_.renderToDc(dc, pr.left, pr.top, pw, ph, acrylicBackdrop_);
+            makeClippedOpaque(pr);
+            blittedAny = true;
+        }
+    }
+    if (settings_.viewMode != ViewMode::Preview && editor_ && IsWindow(editor_)) {
+        const RECT er = paneRectInClient(editor_, lastEditorRect_);
+        if (er.right > er.left && er.bottom > er.top && rectsIntersect(dirty, er)) {
+            if (!blittedAny) {
+                GdiFlush();
+            }
+            captureChildIntoDc(editor_, dc, dc, er, palette_.cardBg);
+            makeClippedOpaque(er);
+            blittedAny = true;
+        }
+    }
+    if (blittedAny) {
+        // 确保 GDI BitBlt 写入 mainBuffer_ DIB 内存全部刷新后再由 GDI+ 叠加绘制分割线与滚动条
+        GdiFlush();
+    }
 }
 
 // 根据当前视图模式与 splitRatio_ 布局合并后的工作区卡片及子窗口，
@@ -3607,18 +4187,28 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
     splitDividerRect_ = RECT{0, 0, 0, 0};
     splitHandleRect_ = RECT{0, 0, 0, 0};
 
+    const bool previewOnLeft = (settings_.previewPosition == PreviewPosition::Left);
+
     if (settings_.viewMode == ViewMode::Split) {
         const int dividerW = std::max(1, px::dpiScale(1, dpi));
         const int avail = std::max(120, workW - dividerW);
         const int minPane = std::min(px::dpiScale(200, dpi), std::max(px::dpiScale(110, dpi), avail / 3));
         const int maxPane = std::max(minPane, avail - minPane);
-        const double effectiveRatio = settings_.limitLineWidth ? 0.5 : splitRatio_;
-        const int leftW = std::clamp(static_cast<int>(std::lround(avail * effectiveRatio)), minPane, maxPane);
+        const double leftPaneRatio = computeLeftPaneRatio(
+            settings_.previewPosition, splitRatio_, settings_.limitLineWidth);
+        const int leftW = std::clamp(static_cast<int>(std::lround(avail * leftPaneRatio)), minPane, maxPane);
         const int splitX = workLeft_ + leftW;
-        // 双栏共享同一卡片区域：左侧为预览，中间为实线分割，右侧为语法编辑
-        previewCardRect_ = RECT{workLeft_, cardsTop_, splitX, cardsTop_ + cardH};
+        // 双栏共享同一卡片区域：按 previewPosition 决定预览与语法编辑的左右顺序，中间以实线分割
+        const RECT leftPaneRect{workLeft_, cardsTop_, splitX, cardsTop_ + cardH};
+        const RECT rightPaneRect{splitX + dividerW, cardsTop_, workRight_, cardsTop_ + cardH};
+        if (previewOnLeft) {
+            previewCardRect_ = leftPaneRect;
+            editorCardRect_ = rightPaneRect;
+        } else {
+            editorCardRect_ = leftPaneRect;
+            previewCardRect_ = rightPaneRect;
+        }
         splitDividerRect_ = RECT{splitX, cardsTop_ + 1, splitX + dividerW, cardsTop_ + cardH - 1};
-        editorCardRect_ = RECT{splitX + dividerW, cardsTop_, workRight_, cardsTop_ + cardH};
         if (!settings_.limitLineWidth) {
             const int hitHalf = px::dpiScale(5, dpi);
             splitHandleRect_ = RECT{splitX - hitHalf, cardsTop_, splitX + dividerW + hitHalf, cardsTop_ + cardH};
@@ -3631,8 +4221,8 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
 
     layoutSyntaxBar(dpi);
 
-    const bool showEditor = settings_.viewMode != ViewMode::Preview;
-    const bool showPreview = settings_.viewMode != ViewMode::Editor;
+    const bool showEditor = settings_.viewMode != ViewMode::Preview && editor_ != nullptr;
+    const bool showPreview = settings_.viewMode != ViewMode::Editor && preview_ != nullptr;
     const bool isSplit = settings_.viewMode == ViewMode::Split;
     const int scrollGutterW = px::dpiScale(12, dpi);
 
@@ -3651,8 +4241,10 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
     };
 
     if (showEditor) {
-        const int leftPad = isSplit ? midInsetX : insetX;
-        const int rightPad = scrollGutterW;
+        const bool editorAtLeft = !isSplit || !previewOnLeft;
+        const bool editorAtRight = !isSplit || previewOnLeft;
+        const int leftPad = editorAtLeft ? insetX : midInsetX;
+        const int rightPad = editorAtRight ? scrollGutterW : midInsetX;
         const int ex = editorCardRect_.left + leftPad;
         const int ey = editorCardRect_.top + hdrH + px::dpiScale(4, dpi);
         const int ew = std::max(40, static_cast<int>(editorCardRect_.right - rightPad) - ex);
@@ -3661,8 +4253,10 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         moveEditor = childNeedsMove(editor_, nextEditorRect, lastEditorRect_);
     }
     if (showPreview) {
-        const int leftPad = insetX;
-        const int rightPad = isSplit ? midInsetX : scrollGutterW;
+        const bool previewAtLeft = !isSplit || previewOnLeft;
+        const bool previewAtRight = !isSplit || !previewOnLeft;
+        const int leftPad = previewAtLeft ? insetX : midInsetX;
+        const int rightPad = previewAtRight ? scrollGutterW : midInsetX;
         const int padTop = px::dpiScale(8, dpi);
         const int px0 = previewCardRect_.left + leftPad;
         const int py0 = previewCardRect_.top + hdrH + padTop;
@@ -3685,19 +4279,21 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         // 仅在 EndDeferWindowPos 或回退 SetWindowPos 实际成功后才更新几何缓存，避免失败后永久跳过定位。
         const bool prevSyncing = syncingScroll_;
         syncingScroll_ = true;
-        constexpr UINT kMoveFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+        const bool suppressChildRedraw = paneRevealPending_ || splitDragCompositing_;
+        const UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE |
+            (suppressChildRedraw ? SWP_NOREDRAW : SWP_NOCOPYBITS);
         bool movedBatch = false;
         HDWP dwp = BeginDeferWindowPos((moveEditor ? 1 : 0) + (movePreview ? 1 : 0));
         if (dwp) {
             if (moveEditor) {
                 dwp = DeferWindowPos(dwp, editor_, nullptr, nextEditorRect.left, nextEditorRect.top,
                     nextEditorRect.right - nextEditorRect.left, nextEditorRect.bottom - nextEditorRect.top,
-                    kMoveFlags);
+                    moveFlags);
             }
             if (movePreview && dwp) {
                 dwp = DeferWindowPos(dwp, preview_, nullptr, nextPreviewRect.left, nextPreviewRect.top,
                     nextPreviewRect.right - nextPreviewRect.left, nextPreviewRect.bottom - nextPreviewRect.top,
-                    kMoveFlags);
+                    moveFlags);
             }
             if (dwp && EndDeferWindowPos(dwp)) {
                 movedBatch = true;
@@ -3709,12 +4305,12 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         } else {
             if (moveEditor && SetWindowPos(editor_, nullptr, nextEditorRect.left, nextEditorRect.top,
                     nextEditorRect.right - nextEditorRect.left, nextEditorRect.bottom - nextEditorRect.top,
-                    kMoveFlags)) {
+                    moveFlags)) {
                 lastEditorRect_ = nextEditorRect;
             }
             if (movePreview && SetWindowPos(preview_, nullptr, nextPreviewRect.left, nextPreviewRect.top,
                     nextPreviewRect.right - nextPreviewRect.left, nextPreviewRect.bottom - nextPreviewRect.top,
-                    kMoveFlags)) {
+                    moveFlags)) {
                 lastPreviewRect_ = nextPreviewRect;
             }
         }
@@ -3726,17 +4322,23 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
     }
     updateWorkspaceScrollbar(false, ScrollDriver::Auto);
 
-    const bool hideChildrenForTransition = pageAnimActive_ || capturingPageSnap_;
+    const bool hideChildrenForTransition = pageAnimActive_ || capturingPageSnap_ || splitDragCompositing_;
     const bool visibleEditor = showEditor && !hideChildrenForTransition;
     const bool visiblePreview = showPreview && !hideChildrenForTransition;
     if (!deferChildHideForTransition_) {
-        auto setPaneVisible = [](HWND pane, bool wanted) {
+        auto setPaneVisible = [this](HWND pane, bool wanted) {
             if (!pane || !IsWindow(pane)) return;
             const bool hasVisibleStyle = (GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE) != 0;
             if (hasVisibleStyle != wanted) {
-                ShowWindow(pane, wanted ? SW_SHOWNA : SW_HIDE);
-                if (wanted) {
-                    InvalidateRect(pane, nullptr, FALSE);
+                if (paneRevealPending_ || splitDragCompositing_) {
+                    SetWindowPos(pane, nullptr, 0, 0, 0, 0,
+                        (wanted ? SWP_SHOWWINDOW : SWP_HIDEWINDOW) |
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+                } else {
+                    ShowWindow(pane, wanted ? SW_SHOWNA : SW_HIDE);
+                    if (wanted) {
+                        InvalidateRect(pane, nullptr, FALSE);
+                    }
                 }
             }
         };
@@ -3750,7 +4352,11 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         if (!moveEditor && !movePreview && !splitMoved) {
             return;
         }
-        if (oldDividerRect.right > oldDividerRect.left && splitDividerRect_.right > splitDividerRect_.left) {
+        if (splitDragCompositing_) {
+            // 拖拽分栏单表面原子合成：一次性在 mainBuffer_ 中绘制卡片、双栏与分割线并单次 BitBlt 上屏
+            InvalidateRect(window_, &workspaceCardRect_, FALSE);
+            UpdateWindow(window_);
+        } else if (oldDividerRect.right > oldDividerRect.left && splitDividerRect_.right > splitDividerRect_.left) {
             const int margin = px::dpiScale(20, dpi);
             RECT seam{
                 std::max(workLeft_, static_cast<int>(std::min(oldDividerRect.left, splitDividerRect_.left)) - margin),
@@ -3761,16 +4367,29 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
             RECT hdrStrip{workLeft_, cardsTop_, workRight_, cardsTop_ + hdrH + px::dpiScale(6, dpi)};
             InvalidateRect(window_, &seam, FALSE);
             InvalidateRect(window_, &hdrStrip, FALSE);
-            // 同步刷新父窗口、预览与编辑器，确保拖拽分栏时三者帧同步、无接缝残影
+            // 非拖拽分栏跳变（如双击恢复 50/50）：确保双栏完整重绘（含编辑器非客户区），再同步刷新父窗
+            if (showPreview && preview_) {
+                RedrawWindow(preview_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            }
+            if (showEditor && editor_) {
+                RedrawWindow(editor_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+            }
             UpdateWindow(window_);
-            if (showPreview && preview_) UpdateWindow(preview_);
-            if (showEditor && editor_) UpdateWindow(editor_);
         } else {
             RECT ws{workLeft_, cardsTop_, workRight_, bodyBottom_};
             InvalidateRect(window_, &ws, FALSE);
         }
-        scheduleRailBlurRefresh(false);
     }
+}
+
+// 计算底部居中 Toast 浮层顶部 client Y：底部停靠悬浮栏时自动上移到展开胶囊上方，避免与收起/展开悬浮栏重叠
+int Application::toastTopClientY(int dpi) const {
+    int anchorBottom = bodyBottom_ - px::dpiScale(18, dpi);
+    if (settings_.railPosition == RailPosition::Bottom && railExpandedRect_.bottom > railExpandedRect_.top) {
+        const int expandedTopClient = railOverlayClientPos_.y + static_cast<int>(railExpandedRect_.top);
+        anchorBottom = std::min(anchorBottom, expandedTopClient - px::dpiScale(10, dpi));
+    }
+    return std::max(cardsTop_ + px::dpiScale(8, dpi), anchorBottom - toastH_);
 }
 
 // 计算底部居中 Toast 浮层尺寸与屏幕坐标（Win10 降级使用圆角 HRGN 裁剪）
@@ -3787,7 +4406,7 @@ void Application::repositionToast(bool updateSizeAndRegion) {
         if (tdc) ReleaseDC(window_, tdc);
         toastW_ = std::max(px::dpiScale(120, dpi), std::min(workW - px::dpiScale(24, dpi), msgW + px::dpiScale(64, dpi)));
         toastH_ = px::dpiScale(40, dpi);
-        POINT pt{workLeft_ + (workW - toastW_) / 2, bodyBottom_ - toastH_ - px::dpiScale(18, dpi)};
+        POINT pt{workLeft_ + (workW - toastW_) / 2, toastTopClientY(dpi)};
         ClientToScreen(window_, &pt);
         SetWindowPos(toast_, HWND_TOP, pt.x, pt.y, toastW_, toastH_, SWP_NOACTIVATE);
         // On Windows 11, let native DWMWCP_ROUND render smooth AA corners & drop shadow without jagged HRGN clipping.
@@ -3805,7 +4424,7 @@ void Application::moveToastOnly() {
     if (!toastVisible_ || !toast_ || !window_ || IsIconic(window_) || toastW_ <= 0 || toastH_ <= 0) return;
     const int dpi = px::windowDpi(window_);
     const int workW = std::max(160, workRight_ - workLeft_);
-    POINT pt{workLeft_ + (workW - toastW_) / 2, bodyBottom_ - toastH_ - px::dpiScale(18, dpi)};
+    POINT pt{workLeft_ + (workW - toastW_) / 2, toastTopClientY(dpi)};
     ClientToScreen(window_, &pt);
     SetWindowPos(toast_, nullptr, pt.x, pt.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
@@ -4576,7 +5195,7 @@ void Application::paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty) {
             px::drawText(dc, badgeRect, badge, badgeFg, uiCaptionFont_, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         };
 
-        if (settings_.viewMode != ViewMode::Editor) {
+        if (settings_.viewMode != ViewMode::Editor && preview_) {
             drawPaneBadge(previewCardRect_, tr(L"\u9884\u89C8", L"PREVIEW"),
                 palette_.tertiaryContainer, palette_.onTertiaryContainer);
         }
@@ -4589,21 +5208,55 @@ void Application::paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty) {
             workspaceCardRect_.right - 1, workspaceCardRect_.top + hdrH + 1}, hdrLineColor);
     }
 
-    // 中间实线分割（开启限制行宽时为静态实线；关闭限制行宽时支持悬停与拖拽调宽）
+    if (splitDragCompositing_ && !capturingPageSnap_) {
+        paintCompositedWorkspacePanes(dc, dirty);
+    }
+
+    // 中间实线分割（开启限制行宽时为静态细实线；关闭限制行宽时在正文区垂直居中绘制常驻圆角加粗短条以暗示可拖拽，悬停/拖拽时高亮并微幅加宽）
     if (settings_.viewMode == ViewMode::Split && splitDividerRect_.right > splitDividerRect_.left) {
-        const bool active = !settings_.limitLineWidth && (draggingSplit_ || splitHovered_);
+        const bool draggable = !settings_.limitLineWidth;
+        const bool active = draggable && (draggingSplit_ || splitHovered_);
         RECT lineRect = splitDividerRect_;
-        if (active) {
+        if (draggable && draggingSplit_) {
             const int cx = (splitDividerRect_.left + splitDividerRect_.right) / 2;
             const int activeW = std::max(2, px::dpiScale(2, dpi));
             lineRect.left = cx - activeW / 2;
             lineRect.right = lineRect.left + activeW;
         }
         if (rectsIntersect(dirty, lineRect)) {
-            const COLORREF divColor = active
-                ? blendColor(palette_.cardBg, palette_.primary, draggingSplit_ ? 0.92f : 0.68f)
-                : palette_.outlineVariant;
+            const COLORREF divColor = !active
+                ? palette_.outlineVariant
+                : blendColor(palette_.cardBg, palette_.primary, draggingSplit_ ? 0.78f : 0.48f);
             px::fillSolid(dc, lineRect, divColor);
+        }
+        if (draggable) {
+            const int bodyTop = workspaceCardRect_.top + hdrH + px::dpiScale(8, dpi);
+            const int bodyBot = workspaceCardRect_.bottom - px::dpiScale(8, dpi);
+            const int availBodyH = bodyBot - bodyTop;
+            if (availBodyH >= px::dpiScale(20, dpi)) {
+                const float gripW = px::dpiScaleF(draggingSplit_ ? 6.0f : (splitHovered_ ? 5.0f : 4.0f), dpi);
+                const float targetH = px::dpiScaleF(draggingSplit_ ? 58.0f : (splitHovered_ ? 52.0f : 44.0f), dpi);
+                const float gripH = std::min(targetH, static_cast<float>(availBodyH));
+                const float cx = 0.5f * static_cast<float>(lineRect.left + lineRect.right);
+                const float cy = 0.5f * static_cast<float>(bodyTop + bodyBot);
+                const float gx = cx - gripW * 0.5f;
+                const float gy = cy - gripH * 0.5f;
+                const RECT gripDirty{
+                    static_cast<LONG>(std::floor(gx)) - 1,
+                    static_cast<LONG>(std::floor(gy)) - 1,
+                    static_cast<LONG>(std::ceil(gx + gripW)) + 1,
+                    static_cast<LONG>(std::ceil(gy + gripH)) + 1
+                };
+                if (rectsIntersect(dirty, gripDirty)) {
+                    const COLORREF gripColor = draggingSplit_
+                        ? palette_.primary
+                        : (splitHovered_
+                            ? blendColor(palette_.cardBg, palette_.primary, palette_.dark ? 0.85f : 0.80f)
+                            : blendColor(palette_.outlineVariant, palette_.onSurfaceVariant, palette_.dark ? 0.50f : 0.52f));
+                    const float r = gripW * 0.5f;
+                    px::fillRoundRectRadiiF(dc, gx, gy, gripW, gripH, r, r, r, r, gripColor);
+                }
+            }
         }
     }
 
@@ -4661,12 +5314,19 @@ void Application::layoutSettings(const RECT& client) {
 
     settingsCard1Rect_ = RECT{0, 0, 0, 0};
     settingsCard2Rect_ = RECT{0, 0, 0, 0};
+    settingsPreviewPosCardRect_ = RECT{0, 0, 0, 0};
     settingsCard3Rect_ = RECT{0, 0, 0, 0};
+    settingsPreviewPosRowY_ = 0;
+    settingsRailPosRowY_ = 0;
     settingsThemeSegRect_ = RECT{0, 0, 0, 0};
     settingsThemeSegItems_.clear();
     settingsPaletteEntryRowRect_ = RECT{0, 0, 0, 0};
     settingsLangSegRect_ = RECT{0, 0, 0, 0};
     settingsLangSegItems_.clear();
+    settingsPreviewPosSegRect_ = RECT{0, 0, 0, 0};
+    settingsPreviewPosSegItems_.clear();
+    settingsRailPosSegRect_ = RECT{0, 0, 0, 0};
+    settingsRailPosSegItems_.clear();
     settingsFontsEntryRowRect_ = RECT{0, 0, 0, 0};
     settingsPaletteHeaderBadgeRect_ = RECT{0, 0, 0, 0};
     settingsPalettePreviewCardRect_ = RECT{0, 0, 0, 0};
@@ -4788,6 +5448,28 @@ void Application::layoutSettings(const RECT& client) {
         settingsCard2Rect_ = RECT{colL, card2Top, colR, card2Top + card2H};
         y = card2Top + card2H + cardGap;
 
+        // Position Card: "预览"模块位置 (居左 / 居右) + "悬浮栏"位置 (居左 / 居右 / 底部)
+        const int previewPosCardTop = y;
+        const int previewPosRowY = previewPosCardTop + rowInset;
+        const int posSegW = std::min(px::dpiScale(160, dpi),
+            std::max(px::dpiScale(120, dpi), colW - px::dpiScale(160, dpi)));
+        settingsPreviewPosRowY_ = previewPosRowY;
+        settingsPreviewPosSegRect_ = RECT{colR - cardPad - posSegW, previewPosRowY + (rowH - segH) / 2,
+            colR - cardPad, previewPosRowY + (rowH - segH) / 2 + segH};
+        settingsPreviewPosSegItems_ = px::computeSegmentRects(settingsPreviewPosSegRect_, 2);
+
+        const int railPosRowY = previewPosRowY + rowH + rowGap;
+        const int railSegW = std::min(px::dpiScale(236, dpi),
+            std::max(px::dpiScale(150, dpi), colW - px::dpiScale(140, dpi)));
+        settingsRailPosRowY_ = railPosRowY;
+        settingsRailPosSegRect_ = RECT{colR - cardPad - railSegW, railPosRowY + (rowH - segH) / 2,
+            colR - cardPad, railPosRowY + (rowH - segH) / 2 + segH};
+        settingsRailPosSegItems_ = px::computeSegmentRects(settingsRailPosSegRect_, 3);
+
+        const int previewPosCardH = (railPosRowY - previewPosCardTop) + rowH + rowInset;
+        settingsPreviewPosCardRect_ = RECT{colL, previewPosCardTop, colR, previewPosCardTop + previewPosCardH};
+        y = previewPosCardTop + previewPosCardH + cardGap;
+
         // Card 3: Hotkeys (single-row navigation entry into Hotkeys sub-page)
         const int card3Top = y;
         const int entryRowY = card3Top + rowInset;
@@ -4825,6 +5507,15 @@ void Application::layoutSettings(const RECT& client) {
         settingsHits_.push_back({ID_WRAP_TOGGLE, settingsWrapRowRect_});
         settingsHits_.push_back({ID_SYNC_TOGGLE, settingsSyncRowRect_});
         settingsHits_.push_back({ID_LINE_WIDTH_TOGGLE, settingsLineWidthRowRect_});
+        if (settingsPreviewPosSegItems_.size() == 2) {
+            settingsHits_.push_back({ID_PREVIEW_POS_LEFT, settingsPreviewPosSegItems_[0]});
+            settingsHits_.push_back({ID_PREVIEW_POS_RIGHT, settingsPreviewPosSegItems_[1]});
+        }
+        if (settingsRailPosSegItems_.size() == 3) {
+            settingsHits_.push_back({ID_RAIL_POS_LEFT, settingsRailPosSegItems_[0]});
+            settingsHits_.push_back({ID_RAIL_POS_RIGHT, settingsRailPosSegItems_[1]});
+            settingsHits_.push_back({ID_RAIL_POS_BOTTOM, settingsRailPosSegItems_[2]});
+        }
         settingsHits_.push_back({ID_SETTINGS_OPEN_HOTKEYS, settingsHotkeysEntryRowRect_});
     } else if (settingsSubPage_ == SettingsSubPage::Palette) {
         // Sub-page: Color (配色)
@@ -5580,6 +6271,50 @@ void Application::paintSettings(HDC dc, const RECT& client) {
         drawSwitchRow(settingsLineWidthRowRect_, settingsLineWidthSwitchRect_, ID_LINE_WIDTH_TOGGLE,
             tr(L"\u9650\u5236\u884C\u5BBD", L"Limit Line Width"), settings_.limitLineWidth, lineWidthSwitchAnim_);
 
+        // --- Preview Position Card: "预览"模块位置 ---
+        px::drawCard(dc, settingsPreviewPosCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
+        drawRowLabel(settingsPreviewPosRowY_, rowH, settingsPreviewPosSegRect_.left - px::dpiScale(12, dpi),
+            tr(L"\u201C\u9884\u89C8\u201D\u6A21\u5757\u4F4D\u7F6E", L"Preview Position"));
+        {
+            const std::vector<px::SegmentedItem> posItems = {
+                {tr(L"\u5C45\u5DE6", L"Left"), px::Icon::None},
+                {tr(L"\u5C45\u53F3", L"Right"), px::Icon::None},
+            };
+            const int act = static_cast<int>(settings_.previewPosition);
+            int hov = -1, pre = -1;
+            if (settingsHoverId_ >= static_cast<int>(ID_PREVIEW_POS_LEFT) &&
+                settingsHoverId_ <= static_cast<int>(ID_PREVIEW_POS_RIGHT))
+                hov = settingsHoverId_ - static_cast<int>(ID_PREVIEW_POS_LEFT);
+            if (settingsPressId_ >= static_cast<int>(ID_PREVIEW_POS_LEFT) &&
+                settingsPressId_ <= static_cast<int>(ID_PREVIEW_POS_RIGHT))
+                pre = settingsPressId_ - static_cast<int>(ID_PREVIEW_POS_LEFT);
+            px::drawSegmentedControl(dc, settingsPreviewPosSegRect_, posItems, act, hov, pre, palette_, uiCaptionFont_, dpi,
+                -1.0f, -1, static_cast<float>(previewPosAnimPos_), previewPosAnimFromIndex_);
+        }
+
+        drawRowDivider(settingsRailPosRowY_ - 1);
+
+        // Row 2: "悬浮栏"位置 (居左 / 居右 / 底部)
+        drawRowLabel(settingsRailPosRowY_, rowH, settingsRailPosSegRect_.left - px::dpiScale(12, dpi),
+            tr(L"\u201C\u60AC\u6D6E\u680F\u201D\u4F4D\u7F6E", L"Floating Bar"));
+        {
+            const std::vector<px::SegmentedItem> railItems = {
+                {tr(L"\u5C45\u5DE6", L"Left"), px::Icon::None},
+                {tr(L"\u5C45\u53F3", L"Right"), px::Icon::None},
+                {tr(L"\u5E95\u90E8", L"Bottom"), px::Icon::None},
+            };
+            const int act = static_cast<int>(settings_.railPosition);
+            int hov = -1, pre = -1;
+            if (settingsHoverId_ >= static_cast<int>(ID_RAIL_POS_LEFT) &&
+                settingsHoverId_ <= static_cast<int>(ID_RAIL_POS_BOTTOM))
+                hov = settingsHoverId_ - static_cast<int>(ID_RAIL_POS_LEFT);
+            if (settingsPressId_ >= static_cast<int>(ID_RAIL_POS_LEFT) &&
+                settingsPressId_ <= static_cast<int>(ID_RAIL_POS_BOTTOM))
+                pre = settingsPressId_ - static_cast<int>(ID_RAIL_POS_LEFT);
+            px::drawSegmentedControl(dc, settingsRailPosSegRect_, railItems, act, hov, pre, palette_, uiCaptionFont_, dpi,
+                -1.0f, -1, static_cast<float>(railPosAnimPos_), railPosAnimFromIndex_);
+        }
+
         // --- Card 3: Shortcuts (navigation entry into sub-page) ---
         px::drawCard(dc, settingsCard3Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
         {
@@ -6197,6 +6932,14 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
             stepLangAnimation();
             return 0;
         }
+        if (wParam == TIMER_PREVIEW_POS_ANIM) {
+            stepPreviewPosAnimation();
+            return 0;
+        }
+        if (wParam == TIMER_RAIL_POS_ANIM) {
+            stepRailPosAnimation();
+            return 0;
+        }
         if (wParam == TIMER_HK_FILTER_ANIM) {
             stepHkFilterAnimation();
             return 0;
@@ -6218,6 +6961,8 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         cancelSettingsSmoothScroll();
         stopThemeAnimation();
         stopLangAnimation();
+        stopPreviewPosAnimation();
+        stopRailPosAnimation();
         stopHkFilterAnimation();
         stopFontCatAnimation();
         stopSubPageAnimation(true);
@@ -6374,8 +7119,9 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
             settingsBuffer_.present(rawDc, dirty, false);
             const bool fullPaint = (dirty.left <= 0 && dirty.top <= 0 && dirty.right >= rc.right && dirty.bottom >= rc.bottom);
             const bool settingsIdle = !subPageAnimActive_ && !themeAnimActive_ && !langAnimActive_ &&
-                !hkFilterAnimActive_ && !fontCatAnimActive_ && !switchAnimActive_ && !settingsSmoothActive_ &&
-                settingsHoverId_ == 0 && settingsPressId_ == 0 && recordingAction_ == HotkeyAction::None;
+                !previewPosAnimActive_ && !railPosAnimActive_ && !hkFilterAnimActive_ && !fontCatAnimActive_ &&
+                !switchAnimActive_ && !settingsSmoothActive_ && settingsHoverId_ == 0 && settingsPressId_ == 0 &&
+                recordingAction_ == HotkeyAction::None;
             if (fullPaint) {
                 settingsBufW_ = rc.right;
                 settingsBufH_ = rc.bottom;
@@ -6383,7 +7129,6 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
             } else if (!settingsIdle) {
                 settingsBufClean_ = false;
             }
-            scheduleRailBlurRefresh(false);
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -7945,12 +8690,18 @@ void Application::refreshLanguage() {
     updateTitle();
     layout();
     RedrawWindow(window_, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    repositionRailOverlay(true);
+    repositionRailOverlay();
     if (langAnimActive_) {
         langAnimLastQpc_ = qpcNow();
     }
     if (themeAnimActive_) {
         themeAnimLastQpc_ = qpcNow();
+    }
+    if (previewPosAnimActive_) {
+        previewPosAnimLastQpc_ = qpcNow();
+    }
+    if (railPosAnimActive_) {
+        railPosAnimLastQpc_ = qpcNow();
     }
     if (switchAnimActive_) {
         switchAnimLastQpc_ = qpcNow();
@@ -8032,12 +8783,18 @@ void Application::refreshTheme(bool showFeedback) {
     stopPageAnimation(true, false);
     layout();
     RedrawWindow(window_, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    repositionRailOverlay(true);
+    repositionRailOverlay();
     if (themeAnimActive_) {
         themeAnimLastQpc_ = qpcNow();
     }
     if (langAnimActive_) {
         langAnimLastQpc_ = qpcNow();
+    }
+    if (previewPosAnimActive_) {
+        previewPosAnimLastQpc_ = qpcNow();
+    }
+    if (railPosAnimActive_) {
+        railPosAnimLastQpc_ = qpcNow();
     }
     if (switchAnimActive_) {
         switchAnimLastQpc_ = qpcNow();
@@ -8638,7 +9395,6 @@ void Application::activateTab(int index, bool exitSettings) {
         if (pageAnimActive_ && settingsPageVisible_) {
             pageEditSnapValid_ = false;
         }
-        scheduleRailBlurRefresh(false);
     } else {
         ensureActiveTabVisible();
     }
@@ -9129,7 +9885,7 @@ void Application::setContent(std::string_view content, bool reusablePlaceholder)
     tab->editorXOffset = 0;
     tab->previewScrollRatio = 0.0;
     setEditorText(content);
-    previewView_.resetScroll();
+    if (preview_) previewView_.resetScroll();
     initializing_ = false;
     tab->dirty = false;
     restyleEditor();
@@ -9238,8 +9994,6 @@ void Application::applyEditorTheme() {
 
     const VsCodePalette vs = vscodeCodePalette(palette_.dark);
     const COLORREF codeLineBg = blendColor(palette_.cardBg, vs.bg, palette_.dark ? 0.65f : 0.80f);
-    const COLORREF mathBg = blendColor(palette_.cardBg, palette_.tertiaryContainer, palette_.dark ? 0.28f : 0.42f);
-    const COLORREF mathFg = palette_.dark ? RGB(0xD8, 0xB4, 0xFE) : RGB(0x6D, 0x28, 0xD9);
 
     for (int style = 0; style < kSyntaxStyleCount; ++style) {
         if (style >= CodePlain && style < CodePlain + static_cast<int>(kCodeTokenCount)) {
@@ -9263,17 +10017,48 @@ void Application::applyEditorTheme() {
             style == Link ? palette_.syntaxLink :
             style == Code ? palette_.syntaxCode :
             style == Fence ? palette_.syntaxFence :
-            style == Quote ? palette_.syntaxQuote :
-            style == Math ? mathFg : palette_.onSurface;
+            style == Quote ? palette_.syntaxQuote : palette_.onSurface;
         const COLORREF bg =
-            style == Code ? blendColor(palette_.cardBg, palette_.codeSurface, 0.55f) :
-            style == Math ? mathBg : palette_.cardBg;
+            style == Code ? blendColor(palette_.cardBg, palette_.codeSurface, 0.55f) : palette_.cardBg;
         sciSend(SCI_STYLESETFORE, style, color);
         sciSend(SCI_STYLESETBACK, style, bg);
         sciSend(SCI_STYLESETEOLFILLED, style, 0);
         sciSend(SCI_STYLESETBOLD, style, style == Heading || style == Strong || style == TablePipe);
         sciSend(SCI_STYLESETITALIC, style, style == Italic);
         sciSend(SCI_STYLESETUNDERLINE, style, style == Link);
+    }
+
+    // 专用 LaTeX 数学公式词法样式（槽位 40..48，避开 Scintilla 预留区 32..39）：
+    // 去除旧版整块紫底，沿用编辑器底色并按深/浅主题精细区分定界符、命令、环境、括号、运算符、转义、数字与注释。
+    const auto setMathTokenStyle = [&](int style, COLORREF fg, bool bold = false, bool italic = false) {
+        sciSend(SCI_STYLESETFONT, style, reinterpret_cast<LPARAM>(codeFontSpec.c_str()));
+        sciSend(SCI_STYLESETFORE, style, fg);
+        sciSend(SCI_STYLESETBACK, style, palette_.cardBg);
+        sciSend(SCI_STYLESETEOLFILLED, style, 0);
+        sciSend(SCI_STYLESETBOLD, style, bold ? 1 : 0);
+        sciSend(SCI_STYLESETITALIC, style, italic ? 1 : 0);
+        sciSend(SCI_STYLESETUNDERLINE, style, 0);
+    };
+    if (palette_.dark) {
+        setMathTokenStyle(MathDelim,    RGB(0xE5, 0xC0, 0x7B), true,  false); // $, $$
+        setMathTokenStyle(MathCommand,  RGB(0x56, 0x9C, 0xD6), false, false); // \int, \frac, \sin
+        setMathTokenStyle(MathKeyword,  RGB(0xC5, 0x86, 0xC0), false, false); // \begin, \end, \displaystyle
+        setMathTokenStyle(MathEnv,      RGB(0x4E, 0xC9, 0xB0), true,  false); // aligned, pmatrix, cases
+        setMathTokenStyle(MathBracket,  RGB(0xDC, 0xDC, 0xAA), false, false); // { } [ ] ( )
+        setMathTokenStyle(MathOperator, RGB(0xCE, 0x91, 0x78), false, false); // &, ^, _, =, +, -, |
+        setMathTokenStyle(MathEscape,   RGB(0xD7, 0xBA, 0x7D), false, false); // \\, \,, \;, \{, \}
+        setMathTokenStyle(MathNumber,   RGB(0xB5, 0xCE, 0xA8), false, false); // 0..9
+        setMathTokenStyle(MathComment,  RGB(0x6A, 0x99, 0x55), false, true);  // % comment
+    } else {
+        setMathTokenStyle(MathDelim,    RGB(0xB4, 0x53, 0x09), true,  false); // $, $$
+        setMathTokenStyle(MathCommand,  RGB(0x00, 0x5C, 0xC5), false, false); // \int, \frac, \sin
+        setMathTokenStyle(MathKeyword,  RGB(0x9A, 0x1B, 0xC4), false, false); // \begin, \end, \displaystyle
+        setMathTokenStyle(MathEnv,      RGB(0x0F, 0x76, 0x6E), true,  false); // aligned, pmatrix, cases
+        setMathTokenStyle(MathBracket,  RGB(0x9A, 0x67, 0x00), false, false); // { } [ ] ( )
+        setMathTokenStyle(MathOperator, RGB(0xC2, 0x41, 0x0C), false, false); // &, ^, _, =, +, -, |
+        setMathTokenStyle(MathEscape,   RGB(0xC5, 0x30, 0x30), false, false); // \\, \,, \;, \{, \}
+        setMathTokenStyle(MathNumber,   RGB(0x09, 0x86, 0x58), false, false); // 0..9
+        setMathTokenStyle(MathComment,  RGB(0x00, 0x80, 0x00), false, true);  // % comment
     }
     sciSend(SCI_SETWRAPMODE, settings_.wordWrap ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
     lastEdMargin0_ = -1;
@@ -9314,7 +10099,6 @@ void Application::refreshPreview() {
     if (settings_.syncScroll) {
         syncPreviewToEditor();
     }
-    scheduleRailBlurRefresh(false);
 }
 
 // 编辑防抖刷新预览：纯源码或设置页隐藏预览时仅置脏标跳过重排；分栏/预览模式按文档体积动态防抖，避免逐字阻塞主线程
@@ -9351,8 +10135,8 @@ void Application::updateMetrics() {
     lineCount_ = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
 }
 
-// 在底部居中显示自动消失的 Toast 通知浮层（2.4 秒后隐藏）
-void Application::showToast(std::wstring_view message) {
+// 在底部居中显示自动消失的 Toast 通知浮层（默认 2.4 秒后隐藏）
+void Application::showToast(std::wstring_view message, UINT durationMs) {
     if (!window_) return;
     ensureToastWindow();
     if (!toast_) return;
@@ -9363,7 +10147,7 @@ void Application::showToast(std::wstring_view message) {
     InvalidateRect(toast_, nullptr, FALSE);
     UpdateWindow(toast_);
     KillTimer(window_, TIMER_TOAST);
-    SetTimer(window_, TIMER_TOAST, 2400, nullptr);
+    SetTimer(window_, TIMER_TOAST, std::max<UINT>(800, durationMs), nullptr);
 }
 
 void Application::hideToast() {
@@ -9602,6 +10386,144 @@ void Application::stepLangAnimation() {
 
     if (settingsLangSegRect_.right > settingsLangSegRect_.left) {
         RECT dirty = settingsLangSegRect_;
+        InflateRect(&dirty, 4, 4);
+        InvalidateRect(settingsPage_, &dirty, FALSE);
+        UpdateWindow(settingsPage_);
+    }
+}
+
+void Application::startPreviewPosAnimation(int fromIndex, int targetIndex) {
+    previewPosAnimFromIndex_ = std::clamp(fromIndex, 0, 1);
+    previewPosAnimTarget_ = std::clamp(static_cast<double>(targetIndex), 0.0, 1.0);
+    if (!settingsPage_ || !IsWindowVisible(settingsPage_) || settingsSubPage_ != SettingsSubPage::Root) {
+        stopPreviewPosAnimation();
+        previewPosAnimPos_ = previewPosAnimTarget_;
+        previewPosAnimFromIndex_ = std::clamp(targetIndex, 0, 1);
+        return;
+    }
+    if (std::abs(previewPosAnimTarget_ - previewPosAnimPos_) < 0.002 && std::abs(previewPosAnimVel_) < 0.01) {
+        stopPreviewPosAnimation();
+        previewPosAnimPos_ = previewPosAnimTarget_;
+        previewPosAnimFromIndex_ = std::clamp(targetIndex, 0, 1);
+        return;
+    }
+    if (!previewPosAnimActive_) {
+        previewPosAnimActive_ = true;
+        previewPosAnimLastQpc_ = qpcNow();
+        SetTimer(settingsPage_, TIMER_PREVIEW_POS_ANIM, 8, nullptr);
+    }
+}
+
+void Application::stopPreviewPosAnimation() {
+    if (previewPosAnimActive_) {
+        previewPosAnimActive_ = false;
+        if (settingsPage_) KillTimer(settingsPage_, TIMER_PREVIEW_POS_ANIM);
+    }
+    previewPosAnimVel_ = 0.0;
+}
+
+void Application::stepPreviewPosAnimation() {
+    if (!previewPosAnimActive_ || !settingsPage_) {
+        stopPreviewPosAnimation();
+        return;
+    }
+    if (!IsWindowVisible(settingsPage_) || settingsSubPage_ != SettingsSubPage::Root) {
+        previewPosAnimPos_ = previewPosAnimTarget_;
+        previewPosAnimFromIndex_ = static_cast<int>(settings_.previewPosition);
+        stopPreviewPosAnimation();
+        return;
+    }
+    const LONGLONG now = qpcNow();
+    const double dt = std::clamp(qpcSeconds(previewPosAnimLastQpc_, now), 0.001, 0.033);
+    previewPosAnimLastQpc_ = now;
+
+    // Critically damped Apple-style spring identical to Theme / Language segmented controls (~220ms glide)
+    constexpr double kStiffness = 420.0;
+    constexpr double kDamping = 39.0;
+    const double subDt = dt * 0.5;
+    for (int s = 0; s < 2; ++s) {
+        const double force = (previewPosAnimTarget_ - previewPosAnimPos_) * kStiffness - previewPosAnimVel_ * kDamping;
+        previewPosAnimVel_ += force * subDt;
+        previewPosAnimPos_ += previewPosAnimVel_ * subDt;
+    }
+
+    if (std::abs(previewPosAnimTarget_ - previewPosAnimPos_) < 0.002 && std::abs(previewPosAnimVel_) < 0.01) {
+        previewPosAnimPos_ = previewPosAnimTarget_;
+        previewPosAnimFromIndex_ = static_cast<int>(settings_.previewPosition);
+        stopPreviewPosAnimation();
+    }
+
+    if (settingsPreviewPosSegRect_.right > settingsPreviewPosSegRect_.left) {
+        RECT dirty = settingsPreviewPosSegRect_;
+        InflateRect(&dirty, 4, 4);
+        InvalidateRect(settingsPage_, &dirty, FALSE);
+        UpdateWindow(settingsPage_);
+    }
+}
+
+void Application::startRailPosAnimation(int fromIndex, int targetIndex) {
+    railPosAnimFromIndex_ = std::clamp(fromIndex, 0, 2);
+    railPosAnimTarget_ = std::clamp(static_cast<double>(targetIndex), 0.0, 2.0);
+    if (!settingsPage_ || !IsWindowVisible(settingsPage_) || settingsSubPage_ != SettingsSubPage::Root) {
+        stopRailPosAnimation();
+        railPosAnimPos_ = railPosAnimTarget_;
+        railPosAnimFromIndex_ = std::clamp(targetIndex, 0, 2);
+        return;
+    }
+    if (std::abs(railPosAnimTarget_ - railPosAnimPos_) < 0.002 && std::abs(railPosAnimVel_) < 0.01) {
+        stopRailPosAnimation();
+        railPosAnimPos_ = railPosAnimTarget_;
+        railPosAnimFromIndex_ = std::clamp(targetIndex, 0, 2);
+        return;
+    }
+    if (!railPosAnimActive_) {
+        railPosAnimActive_ = true;
+        railPosAnimLastQpc_ = qpcNow();
+        SetTimer(settingsPage_, TIMER_RAIL_POS_ANIM, 8, nullptr);
+    }
+}
+
+void Application::stopRailPosAnimation() {
+    if (railPosAnimActive_) {
+        railPosAnimActive_ = false;
+        if (settingsPage_) KillTimer(settingsPage_, TIMER_RAIL_POS_ANIM);
+    }
+    railPosAnimVel_ = 0.0;
+}
+
+void Application::stepRailPosAnimation() {
+    if (!railPosAnimActive_ || !settingsPage_) {
+        stopRailPosAnimation();
+        return;
+    }
+    if (!IsWindowVisible(settingsPage_) || settingsSubPage_ != SettingsSubPage::Root) {
+        railPosAnimPos_ = railPosAnimTarget_;
+        railPosAnimFromIndex_ = static_cast<int>(settings_.railPosition);
+        stopRailPosAnimation();
+        return;
+    }
+    const LONGLONG now = qpcNow();
+    const double dt = std::clamp(qpcSeconds(railPosAnimLastQpc_, now), 0.001, 0.033);
+    railPosAnimLastQpc_ = now;
+
+    // Critically damped Apple-style spring identical to Theme / Language segmented controls (~220ms glide)
+    constexpr double kStiffness = 420.0;
+    constexpr double kDamping = 39.0;
+    const double subDt = dt * 0.5;
+    for (int s = 0; s < 2; ++s) {
+        const double force = (railPosAnimTarget_ - railPosAnimPos_) * kStiffness - railPosAnimVel_ * kDamping;
+        railPosAnimVel_ += force * subDt;
+        railPosAnimPos_ += railPosAnimVel_ * subDt;
+    }
+
+    if (std::abs(railPosAnimTarget_ - railPosAnimPos_) < 0.002 && std::abs(railPosAnimVel_) < 0.01) {
+        railPosAnimPos_ = railPosAnimTarget_;
+        railPosAnimFromIndex_ = static_cast<int>(settings_.railPosition);
+        stopRailPosAnimation();
+    }
+
+    if (settingsRailPosSegRect_.right > settingsRailPosSegRect_.left) {
+        RECT dirty = settingsRailPosSegRect_;
         InflateRect(&dirty, 4, 4);
         InvalidateRect(settingsPage_, &dirty, FALSE);
         UpdateWindow(settingsPage_);
@@ -10431,11 +11353,14 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
     if (!refDc) return false;
 
     const int settingsTop = topBarHeightPx(px::windowDpi(window_), ultraCompactTopBar_);
+    const int settingsBottom = (settings_.railPosition == RailPosition::Bottom)
+        ? std::min(static_cast<int>(client.bottom), bodyBottom_)
+        : static_cast<int>(client.bottom);
     const RECT nextSettings{
         workLeft_,
         settingsTop,
         workLeft_ + std::max(100, workRight_ - workLeft_),
-        settingsTop + std::max(100, static_cast<int>(client.bottom) - settingsTop)
+        settingsTop + std::max(100, settingsBottom - settingsTop)
     };
 
     bool editOk = false;
@@ -10496,8 +11421,9 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
     const bool canReuseSettingsBuf = settingsLayoutValid_ &&
         settingsHoverId_ == 0 && settingsPressId_ == 0 && !draggingSettingsScroll_ &&
         recordingAction_ == HotkeyAction::None &&
-        !subPageAnimActive_ && !themeAnimActive_ && !langAnimActive_ &&
-        !hkFilterAnimActive_ && !fontCatAnimActive_ && !switchAnimActive_ && !settingsSmoothActive_ &&
+        !subPageAnimActive_ && !themeAnimActive_ && !langAnimActive_ && !previewPosAnimActive_ &&
+        !railPosAnimActive_ && !hkFilterAnimActive_ && !fontCatAnimActive_ && !switchAnimActive_ &&
+        !settingsSmoothActive_ &&
         !GetUpdateRect(settingsPage_, nullptr, FALSE);
     settingsHoverId_ = 0;
     settingsPressId_ = 0;
@@ -10707,8 +11633,6 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
         InvalidateRect(window_, nullptr, FALSE);
         if (!inMainPaint_) {
             UpdateWindow(window_);
-            // 仅异步调度毛玻璃背板刷新（收起态自动跳过），消除切页收尾时的同步模糊卡顿
-            scheduleRailBlurRefresh(false);
         }
     }
 }
@@ -10777,11 +11701,14 @@ void Application::paintPageTransition(HDC dc, const RECT&, const RECT& dirty) {
     const BYTE settingsAlpha = static_cast<BYTE>(std::lround(settingsAlphaF * 255.0));
 
     const int settingsTop = topBarHeightPx(dpi, ultraCompactTopBar_);
+    const int settingsBottom = (settings_.railPosition == RailPosition::Bottom)
+        ? std::min(static_cast<int>(clipRect.bottom), bodyBottom_)
+        : static_cast<int>(clipRect.bottom);
     const RECT settingsClip{
         clipRect.left,
         std::max(static_cast<int>(clipRect.top), settingsTop),
         clipRect.right,
-        clipRect.bottom
+        settingsBottom
     };
 
     auto drawEdit = [&]() {
@@ -10823,6 +11750,14 @@ void Application::showPage(bool settings, bool animate) {
     hideFontPopover();
     hideTabDropdown(false);
     hideTooltip();
+    if (draggingSplit_ || splitDragCompositing_) {
+        draggingSplit_ = false;
+        flushPendingSplitDrag();
+        splitDragPending_ = false;
+        if (window_) KillTimer(window_, TIMER_SPLIT_DRAG);
+        if (GetCapture() == window_) ReleaseCapture();
+        endSplitDragCompositing(true);
+    }
     if (draggingTab_ || tabDragPending_ || pressedTabHit_.part != TabHitPart::None || middlePressTabIndex_ != -1) {
         draggingTab_ = false;
         tabDragPending_ = false;
@@ -10862,6 +11797,12 @@ void Application::showPage(bool settings, bool animate) {
                 cancelHotkeyRecording(false);
                 stopThemeAnimation();
                 stopLangAnimation();
+                previewPosAnimPos_ = previewPosAnimTarget_;
+                previewPosAnimFromIndex_ = static_cast<int>(settings_.previewPosition);
+                stopPreviewPosAnimation();
+                railPosAnimPos_ = railPosAnimTarget_;
+                railPosAnimFromIndex_ = static_cast<int>(settings_.railPosition);
+                stopRailPosAnimation();
                 stopHkFilterAnimation();
                 stopFontCatAnimation();
                 stopSwitchAnimations(true);
@@ -10899,6 +11840,12 @@ void Application::showPage(bool settings, bool animate) {
         cancelHotkeyRecording(false);
         stopThemeAnimation();
         stopLangAnimation();
+        previewPosAnimPos_ = previewPosAnimTarget_;
+        previewPosAnimFromIndex_ = static_cast<int>(settings_.previewPosition);
+        stopPreviewPosAnimation();
+        railPosAnimPos_ = railPosAnimTarget_;
+        railPosAnimFromIndex_ = static_cast<int>(settings_.railPosition);
+        stopRailPosAnimation();
         stopHkFilterAnimation();
         stopFontCatAnimation();
         stopSwitchAnimations(true);
@@ -10927,7 +11874,6 @@ void Application::showPage(bool settings, bool animate) {
         } else {
             layout();
             RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-            scheduleRailBlurRefresh(false);
         }
         return;
     }
@@ -10954,7 +11900,6 @@ void Application::showPage(bool settings, bool animate) {
     }
     if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
         RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        scheduleRailBlurRefresh(true);
     }
 }
 
@@ -10972,6 +11917,16 @@ void Application::setSettingsSubPage(SettingsSubPage subPage) {
         langAnimPos_ = langAnimTarget_;
         langAnimFromIndex_ = static_cast<int>(settings_.languageMode);
         stopLangAnimation();
+    }
+    if (previewPosAnimActive_) {
+        previewPosAnimPos_ = previewPosAnimTarget_;
+        previewPosAnimFromIndex_ = static_cast<int>(settings_.previewPosition);
+        stopPreviewPosAnimation();
+    }
+    if (railPosAnimActive_) {
+        railPosAnimPos_ = railPosAnimTarget_;
+        railPosAnimFromIndex_ = static_cast<int>(settings_.railPosition);
+        stopRailPosAnimation();
     }
     if (hkFilterAnimActive_) {
         hkFilterAnimPos_ = hkFilterAnimTarget_;
@@ -11042,6 +11997,12 @@ void Application::setSettingsSubPage(SettingsSubPage subPage) {
 
 // 切换源码 / 双栏 / 预览视图模式，保存配置并驱动侧栏滑块动画
 void Application::setViewMode(ViewMode mode) {
+    if (!preview_ && mode != ViewMode::Editor) {
+        showToast(tr(
+            L"\u9884\u89C8\u89C6\u56FE\u4E0D\u53EF\u7528\uFF0C\u5F53\u524D\u4EC5\u652F\u6301\u7EAF\u7F16\u8F91\u6A21\u5F0F",
+            L"Preview view is unavailable; staying in Code-only mode"), 3600);
+        mode = ViewMode::Editor;
+    }
     const bool wasSettings = settingsPageVisible_;
     if (mode != ViewMode::Preview) {
         lastEditViewMode_ = mode;
@@ -11049,8 +12010,17 @@ void Application::setViewMode(ViewMode mode) {
     const bool modeChanged = (settings_.viewMode != mode);
     if (!wasSettings && !modeChanged) return;
     if (modeChanged) {
+        if (draggingSplit_ || splitDragPending_ || splitDragCompositing_) {
+            draggingSplit_ = false;
+            splitDragPending_ = false;
+            if (window_) KillTimer(window_, TIMER_SPLIT_DRAG);
+            if (GetCapture() == window_) ReleaseCapture();
+            endSplitDragCompositing(false);
+        }
         settings_.viewMode = mode;
-        saveSettings(settings_);
+        if (!previewUnavailable_) {
+            saveSettings(settings_);
+        }
         startViewAnimation(viewModeToAnimPos(mode));
         if (mode == ViewMode::Preview) {
             stopSyntaxBarAnimation(true);
@@ -11077,13 +12047,20 @@ void Application::setViewMode(ViewMode mode) {
     if (pageAnimActive_) {
         stopPageAnimation(true, true);
     }
-    layout();
-    if (mode != ViewMode::Editor) refreshPreview();
-    if (mode != ViewMode::Preview) SetFocus(editor_);
+    applyViewModeLayoutSynced();
+    if (mode != ViewMode::Preview && editor_) {
+        SetFocus(editor_);
+    }
 }
 
 // 在阅读预览模式与上一次使用的编辑模式（源码/双栏）之间快速切换
 void Application::toggleReadingView() {
+    if (!preview_) {
+        showToast(tr(
+            L"\u9884\u89C8\u89C6\u56FE\u4E0D\u53EF\u7528\uFF0C\u5F53\u524D\u4EC5\u652F\u6301\u7EAF\u7F16\u8F91\u6A21\u5F0F",
+            L"Preview view is unavailable; staying in Code-only mode"), 3600);
+        return;
+    }
     if (settings_.viewMode == ViewMode::Preview) {
         const ViewMode target = (lastEditViewMode_ == ViewMode::Preview) ? ViewMode::Split : lastEditViewMode_;
         setViewMode(target);
@@ -11844,6 +12821,65 @@ void Application::handleCommand(UINT id) {
         showToast(L"Switched to English");
         break;
     }
+    case ID_PREVIEW_POS_LEFT:
+    case ID_PREVIEW_POS_RIGHT: {
+        const PreviewPosition nextPos = (id == ID_PREVIEW_POS_LEFT)
+            ? PreviewPosition::Left
+            : PreviewPosition::Right;
+        if (settings_.previewPosition == nextPos) {
+            break;
+        }
+        const int prev = static_cast<int>(settings_.previewPosition);
+        settings_.previewPosition = nextPos;
+        saveSettings(settings_);
+        settingsBufClean_ = false;
+        startPreviewPosAnimation(prev, static_cast<int>(nextPos));
+        if (settingsPage_ && !previewPosAnimActive_) {
+            InvalidateRect(settingsPage_, nullptr, FALSE);
+        }
+        if (!settingsPageVisible_) {
+            layoutWorkspacePanes(false);
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+        showToast(nextPos == PreviewPosition::Left
+            ? tr(L"\u201C\u9884\u89C8\u201D\u6A21\u5757\u5DF2\u79FB\u81F3\u5DE6\u4FA7", L"Preview moved to left")
+            : tr(L"\u201C\u9884\u89C8\u201D\u6A21\u5757\u5DF2\u79FB\u81F3\u53F3\u4FA7", L"Preview moved to right"));
+        break;
+    }
+    case ID_RAIL_POS_LEFT:
+    case ID_RAIL_POS_RIGHT:
+    case ID_RAIL_POS_BOTTOM: {
+        const RailPosition nextPos = (id == ID_RAIL_POS_LEFT)
+            ? RailPosition::Left
+            : ((id == ID_RAIL_POS_RIGHT) ? RailPosition::Right : RailPosition::Bottom);
+        if (settings_.railPosition == nextPos) {
+            break;
+        }
+        const int prev = static_cast<int>(settings_.railPosition);
+        settings_.railPosition = nextPos;
+        saveSettings(settings_);
+        if (window_) KillTimer(window_, TIMER_RAIL_COLLAPSE);
+        railHovered_ = false;
+        railExpanded_ = false;
+        railOverlayHoverId_ = 0;
+        railOverlayPressId_ = 0;
+        railExpandAnimTarget_ = 0.0;
+        stopRailExpandAnimation(true);
+        settingsBufClean_ = false;
+        startRailPosAnimation(prev, static_cast<int>(nextPos));
+        layout();
+        if (railPosAnimActive_) {
+            railPosAnimLastQpc_ = qpcNow();
+        }
+        if (nextPos == RailPosition::Left) {
+            showToast(tr(L"\u201C\u60AC\u6D6E\u680F\u201D\u5DF2\u79FB\u81F3\u5DE6\u4FA7", L"Floating bar moved to left"));
+        } else if (nextPos == RailPosition::Right) {
+            showToast(tr(L"\u201C\u60AC\u6D6E\u680F\u201D\u5DF2\u79FB\u81F3\u53F3\u4FA7", L"Floating bar moved to right"));
+        } else {
+            showToast(tr(L"\u201C\u60AC\u6D6E\u680F\u201D\u5DF2\u79FB\u81F3\u5E95\u90E8", L"Floating bar moved to bottom"));
+        }
+        break;
+    }
     case ID_VIEW_EDITOR:
         setViewMode(ViewMode::Editor);
         break;
@@ -11897,8 +12933,14 @@ void Application::handleCommand(UINT id) {
             splitHovered_ = false;
             splitDragPending_ = false;
             if (window_) KillTimer(window_, TIMER_SPLIT_DRAG);
+            if (GetCapture() == window_) ReleaseCapture();
+            if (splitDragCompositing_) {
+                endSplitDragCompositing(false);
+            }
         }
-        previewView_.setLimitLineWidth(settings_.limitLineWidth);
+        if (preview_) {
+            previewView_.setLimitLineWidth(settings_.limitLineWidth);
+        }
         if (!settingsPageVisible_) {
             layoutWorkspacePanes(false);
             if (settings_.syncScroll) syncPreviewToEditor(false);
@@ -12076,7 +13118,7 @@ bool Application::openFile(const std::wstring& selectedPath, bool* switchedExist
         active->cachedDpi = 0;
         initializing_ = true;
         setEditorText(active->document.utf8);
-        previewView_.resetScroll();
+        if (preview_) previewView_.resetScroll();
         initializing_ = false;
         active->dirty = false;
         restyleEditor();
@@ -13039,7 +14081,7 @@ void Application::jumpToSourceLine(int zeroBasedLine) {
         showPage(false, false);
     }
     if (settings_.viewMode == ViewMode::Preview) {
-        setViewMode(ViewMode::Split);
+        setViewMode(preview_ ? ViewMode::Split : ViewMode::Editor);
     }
 
     const int totalLines = std::max(1, static_cast<int>(SendMessageW(editor_, SCI_GETLINECOUNT, 0, 0)));

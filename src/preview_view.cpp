@@ -1364,14 +1364,17 @@ CalloutKind matchCalloutPrefix(std::wstring_view text, size_t& consumedLen) {
                 if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
                 if (c != sp.tag[i]) { eq = false; break; }
             }
-            if (eq && (text.size() == sp.tag.size() || text[sp.tag.size()] == L' ' ||
-                       text[sp.tag.size()] == L'\t' || text[sp.tag.size()] == L'\n')) {
-                consumedLen = sp.tag.size();
-                while (consumedLen < text.size() &&
-                       (text[consumedLen] == L' ' || text[consumedLen] == L'\t' || text[consumedLen] == L'\n')) {
-                    ++consumedLen;
+            if (eq) {
+                size_t next = sp.tag.size();
+                if (next < text.size() && (text[next] == L'+' || text[next] == L'-')) ++next;
+                if (next == text.size() || text[next] == L' ' || text[next] == L'\t' || text[next] == L'\n') {
+                    consumedLen = next;
+                    while (consumedLen < text.size() &&
+                           (text[consumedLen] == L' ' || text[consumedLen] == L'\t' || text[consumedLen] == L'\n')) {
+                        ++consumedLen;
+                    }
+                    return sp.kind;
                 }
-                return sp.kind;
             }
         }
     }
@@ -1957,6 +1960,7 @@ struct MarkdownPreview::Impl {
     ComPtr<D2DTextRenderer> textRenderer;
     DibBackbuffer backbuffer;
     bool backbufferValid = false;
+    bool backbufferOpaque = false;
     int backbufferW = 0;
     int backbufferH = 0;
     float backbufferScrollY = -1.0f;
@@ -1991,9 +1995,17 @@ struct MarkdownPreview::Impl {
     int lastSbPage = -1;
     int lastSbPos = -1;
 
-    // Smooth vertical scrolling + Copy feedback timer
+    // Smooth vertical scrolling + Copy feedback timer + Bounded paint recovery retry timer
     static constexpr UINT_PTR kSmoothTimerId = 1;
     static constexpr UINT_PTR kCopyFeedbackTimerId = 2;
+    static constexpr UINT_PTR kPaintRetryTimerId = 3;
+    static constexpr int kMaxPaintRetries = 3;
+    int paintRetryCount = 0;
+    uint64_t committedPaintSeq = 0;
+    int lastPaintedW = 0;
+    int lastPaintedH = 0;
+    bool lastPaintCommitted = false;
+    bool lastPaintFallback = false;
     bool smoothActive = false;
     bool smoothFast = false;
     bool smoothNotify = true;
@@ -5450,72 +5462,192 @@ struct MarkdownPreview::Impl {
         }
     }
 
+    static bool isDeviceLostHr(HRESULT hr) {
+        return hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET) ||
+               hr == static_cast<HRESULT>(DXGI_ERROR_DEVICE_REMOVED) ||
+               hr == static_cast<HRESULT>(DXGI_ERROR_DEVICE_RESET) ||
+               hr == static_cast<HRESULT>(DXGI_ERROR_DEVICE_HUNG);
+    }
+
+    static bool shouldDiscardDeviceResourcesForHr(HRESULT hr) {
+        return isDeviceLostHr(hr) ||
+               hr == static_cast<HRESULT>(D2DERR_INVALID_TARGET) ||
+               hr == static_cast<HRESULT>(D2DERR_WRONG_STATE) ||
+               hr == static_cast<HRESULT>(D2DERR_DISPLAY_STATE_INVALID) ||
+               hr == static_cast<HRESULT>(D2DERR_INTERNAL_ERROR) ||
+               hr == static_cast<HRESULT>(D2DERR_TARGET_NOT_GDI_COMPATIBLE) ||
+               hr == E_OUTOFMEMORY;
+    }
+
+    // 零 GDI 对象分配直接填充目标 DC：在后备缓冲或设备目标分配失败时也能可靠输出主题色底板。
+    static bool fillSolidDirectGdi(HDC targetDc, int destX, int destY, int curW, int curH, COLORREF color) {
+        if (!targetDc || curW <= 0 || curH <= 0) return false;
+        const COLORREF prevBg = SetBkColor(targetDc, color);
+        if (prevBg == CLR_INVALID) return false;
+        const RECT r{destX, destY, destX + curW, destY + curH};
+        const BOOL ok = ExtTextOutW(targetDc, 0, 0, ETO_OPAQUE, &r, nullptr, 0, nullptr);
+        SetBkColor(targetDc, prevBg);
+        return ok != FALSE;
+    }
+
+    void resetPaintRetry() {
+        paintRetryCount = 0;
+        if (hwnd && IsWindow(hwnd)) {
+            KillTimer(hwnd, kPaintRetryTimerId);
+        }
+    }
+
+    bool schedulePaintRetry() {
+        if (!hwnd || !IsWindow(hwnd)) return false;
+        if (paintRetryCount >= kMaxPaintRetries) return false;
+        ++paintRetryCount;
+        const UINT delayMs = (paintRetryCount == 1) ? 16u : ((paintRetryCount == 2) ? 48u : 120u);
+        return SetTimer(hwnd, kPaintRetryTimerId, delayMs, nullptr) != 0;
+    }
+
     // 将预览画面通过 DibBackbuffer 绑定 Direct2D 离屏渲染后 BitBlt 到目标 DC；
-    // ensureOpaqueAlpha 为 true 时（如 WM_PRINTCLIENT 截图合成）补全满不透明 Alpha 通道
-    void paintToDc(HDC targetDc, int curW, int curH, bool ensureOpaqueAlpha = false) {
-        if (curW <= 0 || curH <= 0) return;
+    // ensureOpaqueAlpha 为 true 时（如 WM_PRINTCLIENT 截图合成）补全满不透明 Alpha 通道；
+    // forWindowPaint 为 true 时（WM_PAINT）更新提交计数并在失败时执行有限退避重试。
+    void paintToDc(HDC targetDc, int curW, int curH, bool ensureOpaqueAlpha = false, bool forWindowPaint = false,
+                   int destX = 0, int destY = 0) {
+        if (!targetDc || curW <= 0 || curH <= 0) return;
 
         if (blocksDirty || reflowDirty || curW != layoutWidthPx || curH != viewHeightPx) {
             reflowForWidth(curW, curH);
         }
 
+        auto commitThemeFallback = [&](HDC fallbackMemDc) {
+            backbufferValid = false;
+            backbufferOpaque = false;
+            bool filledOk = false;
+            if (ensureOpaqueAlpha && fallbackMemDc) {
+                px::fillSolid(fallbackMemDc, RECT{0, 0, curW, curH}, palette.cardBg);
+                backbuffer.makeOpaque(curW, curH);
+                filledOk = (BitBlt(targetDc, destX, destY, curW, curH, fallbackMemDc, 0, 0, SRCCOPY) != FALSE);
+            }
+            if (!filledOk) {
+                filledOk = fillSolidDirectGdi(targetDc, destX, destY, curW, curH, palette.cardBg);
+            }
+            if (forWindowPaint) {
+                lastPaintFallback = true;
+                if (filledOk) {
+                    lastPaintCommitted = true;
+                    lastPaintedW = curW;
+                    lastPaintedH = curH;
+                    ++committedPaintSeq;
+                } else {
+                    lastPaintCommitted = false;
+                }
+                schedulePaintRetry();
+            }
+        };
+
         HDC memDc = backbuffer.ensure(targetDc, curW, curH);
-        if (!memDc) return;
+        if (!memDc) {
+            // 后备缓冲分配失败：直接向目标 DC 填充主题色并安排有限次重试，绝不悄悄返回留黑
+            commitThemeFallback(nullptr);
+            return;
+        }
 
         // 空白文档无需提前初始化 Direct2D DCRenderTarget，直接纯色填充后备缓冲并上屏
         if (visuals.empty()) {
             px::fillSolid(memDc, RECT{0, 0, curW, curH}, palette.cardBg);
             if (ensureOpaqueAlpha) backbuffer.makeOpaque(curW, curH);
-            backbufferValid = true;
-            backbufferW = curW;
-            backbufferH = curH;
-            backbufferScrollY = scrollYPx;
-            BitBlt(targetDc, 0, 0, curW, curH, memDc, 0, 0, SRCCOPY);
-            return;
-        }
-
-        if (!ensureDeviceResources()) {
-            px::fillSolid(memDc, RECT{0, 0, curW, curH}, palette.cardBg);
-            if (ensureOpaqueAlpha) backbuffer.makeOpaque(curW, curH);
-            BitBlt(targetDc, 0, 0, curW, curH, memDc, 0, 0, SRCCOPY);
+            if (BitBlt(targetDc, destX, destY, curW, curH, memDc, 0, 0, SRCCOPY) != FALSE) {
+                backbufferValid = true;
+                backbufferOpaque = ensureOpaqueAlpha;
+                backbufferW = curW;
+                backbufferH = curH;
+                backbufferScrollY = scrollYPx;
+                if (forWindowPaint) {
+                    resetPaintRetry();
+                    lastPaintCommitted = true;
+                    lastPaintFallback = false;
+                    lastPaintedW = curW;
+                    lastPaintedH = curH;
+                    ++committedPaintSeq;
+                }
+            } else {
+                commitThemeFallback(nullptr);
+            }
             return;
         }
 
         const RECT bindRect{0, 0, curW, curH};
-        if (FAILED(dcTarget->BindDC(memDc, &bindRect))) {
-            discardDeviceResources();
-            px::fillSolid(memDc, RECT{0, 0, curW, curH}, palette.cardBg);
+        const float s = currentDpi() / 96.0f;
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensureDeviceResources()) {
+                discardDeviceResources();
+                commitThemeFallback(memDc);
+                return;
+            }
+
+            const HRESULT bindHr = dcTarget->BindDC(memDc, &bindRect);
+            if (FAILED(bindHr)) {
+                const bool canImmediateRetry = (attempt == 0) && shouldDiscardDeviceResourcesForHr(bindHr);
+                if (shouldDiscardDeviceResourcesForHr(bindHr)) {
+                    discardDeviceResources();
+                }
+                if (canImmediateRetry) {
+                    continue;
+                }
+                commitThemeFallback(memDc);
+                return;
+            }
+
+            dcTarget->BeginDraw();
+            dcTarget->SetTransform(identityMatrix());
+            dcTarget->Clear(toD2dColor(palette.cardBg));
+
+            D2D1_MATRIX_3X2_F scrollMat = identityMatrix();
+            scrollMat._32 = -std::round(scrollYPx);
+            dcTarget->SetTransform(scrollMat);
+
+            const float visTop = scrollYPx - 40.0f * s;
+            const float visBot = scrollYPx + static_cast<float>(curH) + 40.0f * s;
+
+            drawVisualsToTarget(dcTarget.get(), brush.get(), s, visTop, visBot, false);
+
+            const HRESULT endHr = dcTarget->EndDraw();
+            if (FAILED(endHr)) {
+                // 非空文档 EndDraw 失败：不将缓冲标为有效、不发布可能残缺的失败帧；
+                // 按错误类型清理/重建设备资源，对设备丢失错误允许同帧原地重试一次，否则回退主题色并有限异步重试。
+                backbufferValid = false;
+                backbufferOpaque = false;
+                const bool lost = isDeviceLostHr(endHr);
+                if (shouldDiscardDeviceResourcesForHr(endHr)) {
+                    discardDeviceResources();
+                }
+                if (lost && attempt == 0) {
+                    continue;
+                }
+                commitThemeFallback(memDc);
+                return;
+            }
+
             if (ensureOpaqueAlpha) backbuffer.makeOpaque(curW, curH);
-            BitBlt(targetDc, 0, 0, curW, curH, memDc, 0, 0, SRCCOPY);
+            if (BitBlt(targetDc, destX, destY, curW, curH, memDc, 0, 0, SRCCOPY) != FALSE) {
+                backbufferValid = true;
+                backbufferOpaque = ensureOpaqueAlpha;
+                backbufferW = curW;
+                backbufferH = curH;
+                backbufferScrollY = scrollYPx;
+                if (forWindowPaint) {
+                    resetPaintRetry();
+                    lastPaintCommitted = true;
+                    lastPaintFallback = false;
+                    lastPaintedW = curW;
+                    lastPaintedH = curH;
+                    ++committedPaintSeq;
+                }
+            } else {
+                commitThemeFallback(nullptr);
+            }
             return;
         }
 
-        const float s = currentDpi() / 96.0f;
-
-        dcTarget->BeginDraw();
-        dcTarget->SetTransform(identityMatrix());
-        dcTarget->Clear(toD2dColor(palette.cardBg));
-
-        D2D1_MATRIX_3X2_F scrollMat = identityMatrix();
-        scrollMat._32 = -std::round(scrollYPx);
-        dcTarget->SetTransform(scrollMat);
-
-        const float visTop = scrollYPx - 40.0f * s;
-        const float visBot = scrollYPx + static_cast<float>(curH) + 40.0f * s;
-
-        drawVisualsToTarget(dcTarget.get(), brush.get(), s, visTop, visBot, false);
-
-        const HRESULT endHr = dcTarget->EndDraw();
-        if (endHr == D2DERR_RECREATE_TARGET) {
-            discardDeviceResources();
-        }
-
-        if (ensureOpaqueAlpha) backbuffer.makeOpaque(curW, curH);
-        backbufferValid = true;
-        backbufferW = curW;
-        backbufferH = curH;
-        backbufferScrollY = scrollYPx;
-        BitBlt(targetDc, 0, 0, curW, curH, memDc, 0, 0, SRCCOPY);
+        commitThemeFallback(memDc);
     }
 
     // Win32 预览子窗口消息处理核心：统一分发重绘、滚动条/滚轮（含图表画布锚点缩放与触控板识别）、
@@ -5525,17 +5657,30 @@ struct MarkdownPreview::Impl {
         case WM_ERASEBKGND:
             return 1;
 
-        case WM_SIZE:
+        case WM_SIZE: {
+            RECT rc{};
+            GetClientRect(wnd, &rc);
+            const int curW = static_cast<int>(rc.right - rc.left);
+            const int curH = static_cast<int>(rc.bottom - rc.top);
+            if (curW != lastPaintedW || curH != lastPaintedH) {
+                lastPaintCommitted = false;
+            }
+            if (curW != backbufferW || curH != backbufferH) {
+                backbufferValid = false;
+                backbufferOpaque = false;
+            }
+            resetPaintRetry();
             syncLayoutAndScrollBar();
             InvalidateRect(wnd, nullptr, FALSE);
             return 0;
+        }
 
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC paintDc = BeginPaint(wnd, &ps);
             RECT rc{};
             GetClientRect(wnd, &rc);
-            paintToDc(paintDc, rc.right - rc.left, rc.bottom - rc.top, false);
+            paintToDc(paintDc, rc.right - rc.left, rc.bottom - rc.top, false, true);
             EndPaint(wnd, &ps);
             return 0;
         }
@@ -5543,7 +5688,7 @@ struct MarkdownPreview::Impl {
         case WM_PRINTCLIENT: {
             RECT rc{};
             GetClientRect(wnd, &rc);
-            paintToDc(reinterpret_cast<HDC>(wParam), rc.right - rc.left, rc.bottom - rc.top, true);
+            paintToDc(reinterpret_cast<HDC>(wParam), rc.right - rc.left, rc.bottom - rc.top, true, false);
             return 0;
         }
 
@@ -5554,6 +5699,11 @@ struct MarkdownPreview::Impl {
                 KillTimer(wnd, kCopyFeedbackTimerId);
                 copiedBlock = -1;
                 InvalidateRect(wnd, nullptr, FALSE);
+            } else if (wParam == kPaintRetryTimerId) {
+                KillTimer(wnd, kPaintRetryTimerId);
+                if (IsWindowVisible(wnd)) {
+                    InvalidateRect(wnd, nullptr, FALSE);
+                }
             }
             return 0;
 
@@ -6107,6 +6257,7 @@ struct MarkdownPreview::Impl {
         case WM_DESTROY:
             cancelSmoothScroll();
             KillTimer(wnd, kCopyFeedbackTimerId);
+            KillTimer(wnd, kPaintRetryTimerId);
             discardDeviceResources();
             backbuffer.reset();
             return 0;
@@ -6160,7 +6311,10 @@ bool MarkdownPreview::create(HWND parent, HINSTANCE instance, int controlId, con
         wc.hInstance = instance;
         wc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
         wc.lpszClassName = kPreviewClass;
-        RegisterClassExW(&wc);
+        SetLastError(0);
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return false;
+        }
         registered = true;
     }
 
@@ -6190,6 +6344,7 @@ void MarkdownPreview::setMarkdown(std::string_view utf8) {
     if (impl_->hasParsedSource && impl_->sourceUtf8 == utf8) {
         if (impl_->hwnd && (impl_->blocksDirty || impl_->reflowDirty)) {
             impl_->backbufferValid = false;
+            impl_->resetPaintRetry();
             impl_->syncLayoutAndScrollBar();
             InvalidateRect(impl_->hwnd, nullptr, FALSE);
         }
@@ -6210,6 +6365,7 @@ void MarkdownPreview::setMarkdown(std::string_view utf8) {
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
+    impl_->resetPaintRetry();
     if (impl_->hwnd) {
         impl_->syncLayoutAndScrollBar();
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -6222,6 +6378,7 @@ void MarkdownPreview::setTheme(const MaterialPalette& palette) {
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
+    impl_->resetPaintRetry();
     if (impl_->hwnd) {
         SetWindowTheme(impl_->hwnd, palette.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         impl_->syncLayoutAndScrollBar();
@@ -6236,6 +6393,7 @@ void MarkdownPreview::setEnglishUi(bool english) {
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
+    impl_->resetPaintRetry();
     if (impl_->hwnd) {
         impl_->syncLayoutAndScrollBar();
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -6247,6 +6405,7 @@ void MarkdownPreview::setLimitLineWidth(bool limit) {
     impl_->limitLineWidth = limit;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
+    impl_->resetPaintRetry();
     if (impl_->hwnd) {
         impl_->syncLayoutAndScrollBar();
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -6261,6 +6420,7 @@ void MarkdownPreview::setFontSizePt(int pt) {
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
+    impl_->resetPaintRetry();
     if (impl_->hwnd) {
         impl_->syncLayoutAndScrollBar();
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -6273,6 +6433,7 @@ void MarkdownPreview::setFonts(const ResolvedFonts& fonts) {
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
+    impl_->resetPaintRetry();
     if (impl_->hwnd) {
         impl_->syncLayoutAndScrollBar();
         InvalidateRect(impl_->hwnd, nullptr, FALSE);
@@ -6345,6 +6506,8 @@ void MarkdownPreview::onDpiChanged() {
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
+    impl_->lastPaintCommitted = false;
+    impl_->resetPaintRetry();
     impl_->syncLayoutAndScrollBar();
     InvalidateRect(impl_->hwnd, nullptr, FALSE);
 }
@@ -6375,6 +6538,38 @@ bool MarkdownPreview::blitBackbuffer(HDC destDc, int destX, int destY, int srcX,
     if (w <= 0 || h <= 0) return false;
     GdiFlush();
     return BitBlt(destDc, destX, destY, w, h, memDc, srcX, srcY, SRCCOPY) != FALSE;
+}
+
+bool MarkdownPreview::renderToDc(HDC destDc, int destX, int destY, int width, int height, bool ensureOpaqueAlpha) {
+    if (!impl_ || !destDc || width <= 0 || height <= 0) return false;
+    if (impl_->backbufferValid && !impl_->blocksDirty && !impl_->reflowDirty &&
+        impl_->backbufferW == width && impl_->backbufferH == height &&
+        std::abs(impl_->backbufferScrollY - impl_->scrollYPx) <= 0.5f) {
+        HDC memDc = impl_->backbuffer.dc();
+        if (memDc) {
+            if (ensureOpaqueAlpha && !impl_->backbufferOpaque) {
+                impl_->backbuffer.makeOpaque(width, height);
+                impl_->backbufferOpaque = true;
+            }
+            GdiFlush();
+            if (BitBlt(destDc, destX, destY, width, height, memDc, 0, 0, SRCCOPY) != FALSE) {
+                return true;
+            }
+        }
+    }
+    impl_->paintToDc(destDc, width, height, ensureOpaqueAlpha, false, destX, destY);
+    return true;
+}
+
+uint64_t MarkdownPreview::committedPaintSeq() const {
+    return impl_ ? impl_->committedPaintSeq : 0;
+}
+
+bool MarkdownPreview::hasCommittedFrameForSize(int width, int height) const {
+    if (!impl_ || !impl_->hwnd || width <= 0 || height <= 0) return false;
+    return impl_->lastPaintCommitted &&
+           impl_->lastPaintedW == width &&
+           impl_->lastPaintedH == height;
 }
 
 // ---------------------------------------------------------------------------

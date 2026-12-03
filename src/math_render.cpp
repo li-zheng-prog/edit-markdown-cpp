@@ -495,6 +495,8 @@ public:
     std::shared_ptr<MathBox> build(const MathNode& node, float em, bool displayStyle, int depth = 0) {
         if (!dwrite_ || depth > 36) return std::make_shared<EmptyBox>(0.0f, em * 0.7f, em * 0.2f);
         em = std::max(7.5f * scale_, em);
+        if (node.displayOverride == 1) displayStyle = true;
+        else if (node.displayOverride == 0) displayStyle = false;
 
         switch (node.kind) {
         case MathNodeKind::Space:
@@ -710,11 +712,12 @@ private:
                 cb = build(childNode, em, displayStyle, depth + 1);
             }
 
-            // Thin breathing space BEFORE upright named functions (\sin, \log, \exp) when preceded by a variable/number/script
+            // Thin breathing space BEFORE upright named functions (\sin, \cos^n, \log_2, \exp) when preceded by a variable/number/script
             auto isNamedFunc = [](const MathNode& m) {
-                return m.kind == MathNodeKind::Text &&
-                    (m.style == MathStyle::Roman || m.style == MathStyle::BigOp) &&
-                    m.text.size() >= 2 && m.text[0] >= L'a' && m.text[0] <= L'z';
+                const MathNode& base = (m.kind == MathNodeKind::Scripts && !m.children.empty()) ? m.children[0] : m;
+                return base.kind == MathNodeKind::Text &&
+                    (base.style == MathStyle::Roman || base.style == MathStyle::BigOp) &&
+                    base.text.size() >= 2 && base.text[0] >= L'a' && base.text[0] <= L'z';
             };
             if (i > 0 && isNamedFunc(childNode)) {
                 const auto& prev = node.children[i - 1];
@@ -727,9 +730,15 @@ private:
                 }
             }
 
-            // Thin breathing space AFTER upright named functions like \sin x, \log n
+            // Thin breathing space AFTER upright named functions like \sin x, \cos^3 x, \log n
             if (i > 0 && isNamedFunc(node.children[i - 1])) {
-                if (!(childNode.kind == MathNodeKind::Text && (childNode.text == L"(" || childNode.text == L"["))) {
+                const bool nextIsCloseOrOp = (childNode.kind == MathNodeKind::Text &&
+                    (childNode.style == MathStyle::Operator || childNode.style == MathStyle::Punct ||
+                     childNode.text == L"(" || childNode.text == L"[" ||
+                     childNode.text == L")" || childNode.text == L"]" || childNode.text == L"}" ||
+                     childNode.text == L"|" || childNode.text == L".")) ||
+                    childNode.kind == MathNodeKind::Space;
+                if (!nextIsCloseOrOp) {
                     x += em * 0.15f;
                 }
             }
@@ -1056,13 +1065,19 @@ private:
             }
         }
 
-        const float colGap = node.isAligned ? (cellEm * 0.22f) : (node.isSmall ? cellEm * 0.55f : cellEm * 0.85f);
+        auto gapAfterCol = [&](size_t c) -> float {
+            if (node.isAligned) {
+                // Keep r/l equation pair tight (operators already provide symmetric padding), wide gap between pairs
+                return (c % 2 == 0) ? (cellEm * 0.04f) : (cellEm * 1.10f);
+            }
+            return node.isSmall ? (cellEm * 0.55f) : (cellEm * 0.85f);
+        };
         const float rowGap = node.isSmall ? (cellEm * 0.25f) : (cellEm * 0.38f);
 
         float totalW = 0.0f;
         for (size_t c = 0; c < numCols; ++c) {
             totalW += colW[c];
-            if (c + 1 < numCols) totalW += colGap;
+            if (c + 1 < numCols) totalW += gapAfterCol(c);
         }
         float totalH = 0.0f;
         for (size_t r = 0; r < numRows; ++r) {
@@ -1090,7 +1105,7 @@ private:
                     else if (align == 'r') dx += (colW[c] - grid[r][c]->width);
                     comp->items.push_back({grid[r][c], dx, rowBaseY});
                 }
-                xCursor += colW[c] + colGap;
+                xCursor += colW[c] + ((c + 1 < numCols) ? gapAfterCol(c) : 0.0f);
             }
             yCursor += rowA[r] + rowD[r] + rowGap;
         }

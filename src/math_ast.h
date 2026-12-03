@@ -33,6 +33,27 @@ struct MathPreprocessResult {
 // blockquotes, tables, CJK adjacency, and currency ($5 / $10).
 MathPreprocessResult extractMarkdownMath(std::string_view utf8);
 
+// 共享的块级公式行首前缀与定界符扫描辅助（供预览预处理与编辑器语法高亮保持完全一致）
+struct MathLinePrefix {
+    int quoteDepth = 0;         // 剥离的引用层数 '>'（不超过 maxQuoteDepth）
+    size_t afterQuotes = 0;     // 最后一个被剥离的 '>'（含可选单空格）后的字节偏移
+    size_t firstNonSpace = 0;   // 引用前缀之后首个非空白字符的字节偏移
+    size_t indentAfterQuotes = 0;
+};
+
+// 剥离行首最多 maxQuoteDepth 层 '>' 引用前缀（maxQuoteDepth < 0 表示不限制层数）
+MathLinePrefix scanMathLinePrefix(std::string_view line, int maxQuoteDepth = -1);
+
+// 查找从 from 起第一个未被奇数个反斜杠转义的 "$$"，未找到返回 npos
+size_t findUnescapedDoubleDollar(std::string_view s, size_t from = 0);
+
+// 查找位于行尾（其后仅允许空格/Tab）且未被转义的闭合 "$$"，未找到返回 npos
+size_t findTrailingClosingDoubleDollar(std::string_view s);
+
+// 判断在 openQuoteDepth 层引用块内打开的多行 $$ 公式遇到当前行时是否应中止向后扫描
+// （兼容 Obsidian 风格懒续行，仅在浅层空行、围栏代码块、ATX 标题、分隔线或新 Callout 时中止）
+bool breaksBlockquoteMathContinuation(std::string_view line, int openQuoteDepth);
+
 // ---------------------------------------------------------------------------
 // LaTeX 数学公式 AST 定义（纯 C++ 数据结构）
 // LaTeX Math AST (pure C++, headless and unit-testable)

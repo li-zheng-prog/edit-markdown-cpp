@@ -460,6 +460,14 @@ AppSettings loadSettings() {
     s.accentIndex = (accentRaw >= 0 && static_cast<size_t>(accentRaw) < kAccentPresetCount) ? accentRaw : 0;
     const int viewRaw = static_cast<int>(readRegDword(key, L"ViewMode", 0));
     s.viewMode = (viewRaw >= 0 && viewRaw <= 2) ? static_cast<ViewMode>(viewRaw) : ViewMode::Split;
+    const int previewPosRaw = static_cast<int>(readRegDword(key, L"PreviewPosition", 0));
+    s.previewPosition = (previewPosRaw >= 0 && previewPosRaw <= 1)
+        ? static_cast<PreviewPosition>(previewPosRaw)
+        : PreviewPosition::Left;
+    const int railPosRaw = static_cast<int>(readRegDword(key, L"RailPosition", static_cast<DWORD>(RailPosition::Bottom)));
+    s.railPosition = (railPosRaw >= 0 && railPosRaw <= 2)
+        ? static_cast<RailPosition>(railPosRaw)
+        : RailPosition::Bottom;
     s.fontSizePt = std::clamp(static_cast<int>(readRegDword(key, L"FontSizePt", 12)), 10, 20);
     s.splitPercent = std::clamp(static_cast<int>(readRegDword(key, L"SplitPercent", 50)), 20, 80);
     s.fonts.zh = readRegString(key, L"FontZh");
@@ -489,6 +497,8 @@ void saveSettings(const AppSettings& settings) {
     writeRegDword(key, L"LanguageMode", static_cast<DWORD>(settings.languageMode));
     writeRegDword(key, L"AccentIndex", static_cast<DWORD>(settings.accentIndex));
     writeRegDword(key, L"ViewMode", static_cast<DWORD>(settings.viewMode));
+    writeRegDword(key, L"PreviewPosition", static_cast<DWORD>(settings.previewPosition));
+    writeRegDword(key, L"RailPosition", static_cast<DWORD>(settings.railPosition));
     writeRegDword(key, L"FontSizePt", static_cast<DWORD>(settings.fontSizePt));
     writeRegDword(key, L"SplitPercent", static_cast<DWORD>(settings.splitPercent));
     writeRegString(key, L"FontZh", settings.fonts.zh);

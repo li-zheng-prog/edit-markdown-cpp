@@ -1,6 +1,7 @@
 #pragma once
 // Markdown 实时预览子窗口与 PDF 导出接口：基于 md4c + Direct2D/DirectWrite 渲染富文本、公式、思维导图与流程图。
 #include <windows.h>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -49,6 +50,12 @@ public:
 
     // Fast copy from the already-rendered preview backbuffer (returns false if uninitialized/dirty).
     bool blitBackbuffer(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const;
+    // Render current preview at the requested size and BitBlt directly into destDc (for atomic single-surface drag compositing).
+    bool renderToDc(HDC destDc, int destX, int destY, int width, int height, bool ensureOpaqueAlpha = true);
+
+    // 窗口实际 WM_PAINT 提交像素的递增序号与尺寸确认（用于启动首帧同步呈现校验，不只信 RedrawWindow 返回值）
+    uint64_t committedPaintSeq() const;
+    bool hasCommittedFrameForSize(int width, int height) const;
 
 private:
     struct Impl;

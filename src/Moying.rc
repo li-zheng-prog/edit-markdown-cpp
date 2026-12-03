@@ -2,8 +2,8 @@
 1 RT_MANIFEST "Moying.manifest"
 101 ICON "Moying.ico"
 1 VERSIONINFO
- FILEVERSION 2,0,0,0
- PRODUCTVERSION 2,0,0,0
+ FILEVERSION 2,1,0,0
+ PRODUCTVERSION 2,1,0,0
  FILEFLAGSMASK 0x3fL
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
@@ -13,10 +13,10 @@ BEGIN
   BLOCK "040904b0"
   BEGIN
    VALUE "FileDescription", "Edit Markdown"
-   VALUE "FileVersion", "2.0.0"
+   VALUE "FileVersion", "2.1.0"
    VALUE "OriginalFilename", "EditMarkdown.exe"
    VALUE "ProductName", "Edit Markdown"
-   VALUE "ProductVersion", "2.0.0"
+   VALUE "ProductVersion", "2.1.0"
   END
  END
  BLOCK "VarFileInfo"

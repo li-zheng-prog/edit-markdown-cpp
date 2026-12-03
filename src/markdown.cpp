@@ -11,6 +11,7 @@
 
 #include "markdown.h"
 #include "document.h"
+#include "math_ast.h"
 #include "syntax.h"
 #include "theme.h"
 #include "md4c.h"
@@ -69,7 +70,7 @@ bool isTableSeparatorLine(std::string_view line, size_t first) {
     return hasDash && hasPipe;
 }
 
-// 检测引用块内的 GitHub/VS Code 风格提示标签（不区分大小写）
+// 检测引用块内的 GitHub/Obsidian 风格提示标签（不区分大小写，兼容 [!tip]+ / [!tip]-）
 bool looksCalloutTag(std::string_view s) {
     static constexpr std::string_view kTags[] = {
         "[!NOTE]", "[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"
@@ -82,10 +83,45 @@ bool looksCalloutTag(std::string_view s) {
                 if (a >= 'a' && a <= 'z') a = static_cast<char>(a - 'a' + 'A');
                 if (a != tag[i]) { eq = false; break; }
             }
-            if (eq && (s.size() == tag.size() || space(s[tag.size()]))) return true;
+            if (eq) {
+                size_t next = tag.size();
+                if (next < s.size() && (s[next] == '+' || s[next] == '-')) ++next;
+                if (next == s.size() || space(s[next])) return true;
+            }
         }
     }
     return false;
+}
+
+Syntax mathSyntaxFromCodeToken(CodeToken tok) {
+    switch (tok) {
+    case CodeToken::Comment:  return MathComment;
+    case CodeToken::Keyword:  return MathCommand;
+    case CodeToken::Control:  return MathKeyword;
+    case CodeToken::Type:     return MathEnv;
+    case CodeToken::Function: return MathBracket;
+    case CodeToken::Escape:   return MathEscape;
+    case CodeToken::Number:   return MathNumber;
+    case CodeToken::Operator: return MathOperator;
+    default:                  return Math;
+    }
+}
+
+void paintLatexSpan(
+    std::vector<unsigned char>& styles,
+    size_t absStart,
+    std::string_view latexBody) {
+    if (latexBody.empty() || absStart >= styles.size()) return;
+    const size_t clampedLen = std::min(latexBody.size(), styles.size() - absStart);
+    std::fill(styles.begin() + absStart, styles.begin() + absStart + clampedLen, Math);
+    const auto tokens = tokenizeCode(latexBody.substr(0, clampedLen), "latex");
+    for (const auto& sp : tokens) {
+        const size_t s0 = absStart + sp.start;
+        const size_t s1 = std::min(absStart + clampedLen, s0 + sp.length);
+        if (s1 > s0) {
+            std::fill(styles.begin() + s0, styles.begin() + s1, mathSyntaxFromCodeToken(sp.token));
+        }
+    }
 }
 
 // 源码中的单行字节范围切片
@@ -217,9 +253,9 @@ void paintInlineSpans(
                     ++j;
                 }
                 if (closeAt != line.npos) {
-                    paint(i, i + dollars, Fence);
-                    paint(i + dollars, closeAt, Math);
-                    paint(closeAt, closeAt + dollars, Fence);
+                    paint(i, i + dollars, MathDelim);
+                    paintLatexSpan(styles, lineStart + i + dollars, line.substr(i + dollars, closeAt - (i + dollars)));
+                    paint(closeAt, closeAt + dollars, MathDelim);
                     i = closeAt + dollars;
                     continue;
                 }
@@ -424,61 +460,118 @@ std::vector<unsigned char> highlight(std::string_view source) {
             continue;
         }
 
-        // 2. Display Math Block ($$ ... $$ single-line or multi-line)
+        // 2. Display Math Block ($$ ... $$ single-line or multi-line; shares exact matching rules with extractMarkdownMath)
         if (q.indent <= 3 && c == '$' && first + 1 < line.size() && line[first + 1] == '$') {
             const std::string_view afterOpen = line.substr(first + 2);
-            const size_t sameClose = afterOpen.rfind("$$");
-            if (sameClose != std::string_view::npos &&
-                afterOpen.find_first_not_of(" \t", sameClose + 2) == std::string_view::npos) {
-                paintAbs(ls.start + first, ls.start + first + 2, Fence);
-                paintAbs(ls.start + first + 2, ls.start + first + 2 + sameClose, Math);
-                paintAbs(ls.start + first + 2 + sameClose, ls.start + first + 4 + sameClose, Fence);
-                prevBlankOrIndentedCode = false;
-                prevParaStart = prevParaEnd = ls.end;
-                continue;
-            }
-            // Look ahead for closing $$
-            size_t closeIdx = lines.size();
-            size_t closeCol = 0;
-            for (size_t k = li + 1; k < lines.size(); ++k) {
-                const std::string_view kl = source.substr(lines[k].start, lines[k].end - lines[k].start);
-                const auto kq = scanQuotePrefix(kl);
-                if (kq.depth < q.depth) break;
-                const size_t kf = kq.firstNonSpace;
-                if (kf + 1 < kl.size() && kl[kf] == '$' && kl[kf + 1] == '$' &&
-                    kl.find_first_not_of(" \t", kf + 2) == std::string_view::npos) {
-                    closeIdx = k;
-                    closeCol = kf;
-                    break;
+            const size_t firstClose = findUnescapedDoubleDollar(afterOpen);
+            if (firstClose != std::string_view::npos) {
+                if (afterOpen.find_first_not_of(" \t", firstClose + 2) == std::string_view::npos) {
+                    paintAbs(ls.start + first, ls.start + first + 2, MathDelim);
+                    paintLatexSpan(styles, ls.start + first + 2, afterOpen.substr(0, firstClose));
+                    paintAbs(ls.start + first + 2 + firstClose, ls.start + first + 4 + firstClose, MathDelim);
+                    prevBlankOrIndentedCode = false;
+                    prevParaStart = prevParaEnd = ls.end;
+                    continue;
                 }
-                const size_t tail = kl.rfind("$$");
-                if (tail != std::string_view::npos && tail >= kf &&
-                    kl.find_first_not_of(" \t", tail + 2) == std::string_view::npos &&
-                    (tail == 0 || kl[tail - 1] != '\\')) {
-                    closeIdx = k;
-                    closeCol = tail;
-                    break;
-                }
-            }
-            if (closeIdx < lines.size()) {
-                paintAbs(ls.start + first, ls.start + first + 2, Fence);
-                paintAbs(ls.start + first + 2, ls.end, Math);
-                for (size_t k = li + 1; k <= closeIdx; ++k) {
-                    const auto& ks = lines[k];
-                    const std::string_view kl = source.substr(ks.start, ks.end - ks.start);
-                    const auto kq = scanQuotePrefix(kl);
-                    if (kq.depth > 0) paintAbs(ks.start, ks.start + kq.contentStart, Quote);
-                    if (k == closeIdx) {
-                        paintAbs(ks.start + kq.contentStart, ks.start + closeCol, Math);
-                        paintAbs(ks.start + closeCol, ks.start + closeCol + 2, Fence);
-                    } else {
-                        paintAbs(ks.start + kq.contentStart, ks.end, Math);
+                // Otherwise (e.g. `$$a$$ and $$b$$` or `$$a$$ trailing`), fall through to inline math highlighting.
+            } else {
+                // Look ahead for closing $$ (supports Obsidian-style lazy continuation inside blockquotes / Callouts)
+                size_t closeIdx = lines.size();
+                size_t closeCol = 0;
+                for (size_t k = li + 1; k < lines.size(); ++k) {
+                    const std::string_view kl = source.substr(lines[k].start, lines[k].end - lines[k].start);
+                    if (breaksBlockquoteMathContinuation(kl, q.depth)) break;
+                    const auto kp = scanMathLinePrefix(kl, q.depth);
+                    const std::string_view kb = kl.substr(kp.firstNonSpace);
+                    if (kb.size() >= 2 && kb[0] == '$' && kb[1] == '$' &&
+                        kb.find_first_not_of(" \t", 2) == std::string_view::npos) {
+                        closeIdx = k;
+                        closeCol = kp.firstNonSpace;
+                        break;
+                    }
+                    const size_t tailInBody = findTrailingClosingDoubleDollar(kb);
+                    if (tailInBody != std::string_view::npos) {
+                        closeIdx = k;
+                        closeCol = kp.firstNonSpace + tailInBody;
+                        break;
                     }
                 }
-                li = closeIdx;
-                prevBlankOrIndentedCode = false;
-                prevParaStart = prevParaEnd = lines[li].end;
-                continue;
+                if (closeIdx < lines.size()) {
+                    struct MathLineMap {
+                        size_t srcStart = 0;
+                        size_t srcLen = 0;
+                        size_t bufStart = 0;
+                    };
+                    std::vector<MathLineMap> mapLines;
+                    std::string mathBuf;
+
+                    paintAbs(ls.start + first, ls.start + first + 2, MathDelim);
+                    if (first + 2 < line.size()) {
+                        const size_t openBodyOff = ls.start + first + 2;
+                        const size_t openBodyLen = ls.end - openBodyOff;
+                        mapLines.push_back({openBodyOff, openBodyLen, mathBuf.size()});
+                        mathBuf.append(source.substr(openBodyOff, openBodyLen));
+                        mathBuf.push_back('\n');
+                    }
+
+                    for (size_t k = li + 1; k <= closeIdx; ++k) {
+                        const auto& ks = lines[k];
+                        const std::string_view kl = source.substr(ks.start, ks.end - ks.start);
+                        const auto kp = scanMathLinePrefix(kl, q.depth);
+                        if (kp.quoteDepth > 0) {
+                            paintAbs(ks.start, ks.start + kp.afterQuotes, Quote);
+                        }
+                        if (k == closeIdx) {
+                            if (closeCol > kp.afterQuotes) {
+                                const size_t bodyOff = ks.start + kp.afterQuotes;
+                                const size_t bodyLen = closeCol - kp.afterQuotes;
+                                mapLines.push_back({bodyOff, bodyLen, mathBuf.size()});
+                                mathBuf.append(source.substr(bodyOff, bodyLen));
+                                mathBuf.push_back('\n');
+                            }
+                            paintAbs(ks.start + closeCol, ks.start + closeCol + 2, MathDelim);
+                        } else {
+                            const size_t bodyOff = ks.start + kp.afterQuotes;
+                            const size_t bodyLen = ks.end - bodyOff;
+                            mapLines.push_back({bodyOff, bodyLen, mathBuf.size()});
+                            mathBuf.append(source.substr(bodyOff, bodyLen));
+                            mathBuf.push_back('\n');
+                        }
+                    }
+
+                    for (const auto& ml : mapLines) {
+                        paintAbs(ml.srcStart, ml.srcStart + ml.srcLen, Math);
+                    }
+                    const auto tokens = tokenizeCode(mathBuf, "latex");
+                    size_t lineIdx = 0;
+                    for (const auto& sp : tokens) {
+                        const size_t tStart = sp.start;
+                        const size_t tEnd = static_cast<size_t>(sp.start) + sp.length;
+                        const Syntax syn = mathSyntaxFromCodeToken(sp.token);
+                        while (lineIdx < mapLines.size() &&
+                               mapLines[lineIdx].bufStart + mapLines[lineIdx].srcLen <= tStart) {
+                            ++lineIdx;
+                        }
+                        for (size_t m = lineIdx; m < mapLines.size(); ++m) {
+                            const size_t lBufStart = mapLines[m].bufStart;
+                            const size_t lBufEnd = lBufStart + mapLines[m].srcLen;
+                            if (lBufStart >= tEnd) break;
+                            const size_t ov0 = std::max(tStart, lBufStart);
+                            const size_t ov1 = std::min(tEnd, lBufEnd);
+                            if (ov1 > ov0) {
+                                paintAbs(
+                                    mapLines[m].srcStart + (ov0 - lBufStart),
+                                    mapLines[m].srcStart + (ov1 - lBufStart),
+                                    syn);
+                            }
+                        }
+                    }
+
+                    li = closeIdx;
+                    prevBlankOrIndentedCode = false;
+                    prevParaStart = prevParaEnd = lines[li].end;
+                    continue;
+                }
             }
         }
 
@@ -495,11 +588,13 @@ std::vector<unsigned char> highlight(std::string_view source) {
             paintAbs(ls.start + first, ls.end, Quote);
         }
 
-        // 5. GitHub/VS Code Callout header inside blockquote (> [!NOTE], > [!WARNING], ...)
+        // 5. GitHub/Obsidian Callout header inside blockquote (> [!NOTE], > [!TIP]+, > [!WARNING], ...)
         if (q.depth > 0 && looksCalloutTag(line.substr(first))) {
             const size_t closeBr = line.find(']', first);
             if (closeBr != std::string_view::npos) {
-                paintAbs(ls.start + first, ls.start + closeBr + 1, Heading);
+                size_t tagEnd = closeBr + 1;
+                if (tagEnd < line.size() && (line[tagEnd] == '+' || line[tagEnd] == '-')) ++tagEnd;
+                paintAbs(ls.start + first, ls.start + tagEnd, Heading);
             }
             prevBlankOrIndentedCode = false;
             prevParaStart = prevParaEnd = ls.end;
