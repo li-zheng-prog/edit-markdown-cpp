@@ -211,6 +211,8 @@ private:
     int lastLayoutClientW_ = 0;
     int lastLayoutClientH_ = 0;
     bool previewPendingSync_ = false;
+    // 上一次预览重建（解析 + 重排）的实测耗时（毫秒），用于让编辑防抖随文档实际开销自适应
+    double lastPreviewRebuildMs_ = 0.0;
     bool themeRefreshPosted_ = false;
     bool exportingPdf_ = false;
     bool syncingScroll_ = false;

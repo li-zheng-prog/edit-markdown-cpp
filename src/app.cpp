@@ -10095,7 +10095,16 @@ void Application::refreshPreview() {
     previewPendingSync_ = false;
     previewView_.setFonts(resolvedFonts_);
     previewView_.setFontSizePt(settings_.fontSizePt);
+    // 测量本次预览重建（解析 + 重排）的实际耗时，供 schedulePreviewRefresh 自适应防抖
+    LARGE_INTEGER rebuildT0{}, rebuildT1{}, rebuildFreq{};
+    QueryPerformanceFrequency(&rebuildFreq);
+    QueryPerformanceCounter(&rebuildT0);
     previewView_.setMarkdown(tab->document.utf8);
+    QueryPerformanceCounter(&rebuildT1);
+    if (rebuildFreq.QuadPart > 0) {
+        lastPreviewRebuildMs_ = static_cast<double>(rebuildT1.QuadPart - rebuildT0.QuadPart) * 1000.0 /
+            static_cast<double>(rebuildFreq.QuadPart);
+    }
     if (settings_.syncScroll) {
         syncPreviewToEditor();
     }
@@ -10111,7 +10120,10 @@ void Application::schedulePreviewRefresh() {
     }
     const TabState* tab = activeTabPtr();
     const size_t bytes = tab ? tab->document.utf8.size() : 0;
-    const UINT delayMs = (bytes <= 2048u) ? 25u : ((bytes <= 16384u) ? 60u : 110u);
+    const UINT sizeDelayMs = (bytes <= 2048u) ? 25u : ((bytes <= 16384u) ? 60u : 110u);
+    // 防抖时长随上次重建的实测耗时自适应：重建越慢等待越久，上限 400ms，避免连续输入时逐字重建阻塞主线程
+    const UINT adaptiveDelayMs = static_cast<UINT>(std::clamp(lastPreviewRebuildMs_ * 2.0, 0.0, 400.0));
+    const UINT delayMs = std::max(sizeDelayMs, adaptiveDelayMs);
     SetTimer(window_, TIMER_PREVIEW_DEBOUNCE, delayMs, nullptr);
 }
 

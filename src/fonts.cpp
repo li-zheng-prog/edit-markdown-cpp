@@ -321,6 +321,27 @@ std::atomic<bool> g_prewarmRunning{false};
 std::atomic<bool> g_prewarmCancel{false};
 std::thread g_prewarmThread;
 
+// 字体回退链构建后不可变，按 (工厂, CJK 字体, 数学字体) 缓存，避免预览每次重建都为每个文本格式重复构建。
+// 持有工厂与回退对象的引用，使指针比较安全；字体集合变化（WM_FONTCHANGE）时清空。
+std::mutex g_fallbackMutex;
+IDWriteFactory* g_fallbackFactory = nullptr;
+IDWriteFontFallback* g_fallbackObj = nullptr;
+std::wstring g_fallbackCjk;
+std::wstring g_fallbackMath;
+
+void clearFallbackCacheLocked() {
+    if (g_fallbackObj) {
+        g_fallbackObj->Release();
+        g_fallbackObj = nullptr;
+    }
+    if (g_fallbackFactory) {
+        g_fallbackFactory->Release();
+        g_fallbackFactory = nullptr;
+    }
+    g_fallbackCjk.clear();
+    g_fallbackMath.clear();
+}
+
 const std::wstring& cachedSystemDefaultFontFamily() {
     if (!g_sysDefaultFontCached) {
         g_cachedSysDefaultFont = readSystemDefaultFontFamily();
@@ -489,6 +510,10 @@ const std::vector<InstalledFontInfo>& cachedSystemFonts() {
 }
 
 void invalidateSystemFontCache() {
+    {
+        std::lock_guard<std::mutex> fallbackLock(g_fallbackMutex);
+        clearFallbackCacheLocked();
+    }
     g_fontCache.clear();
     g_fontCacheReady = false;
     g_cachedSysDefaultFont.clear();
@@ -514,7 +539,10 @@ void prewarmSystemFontsAsync() {
     g_prewarmRunning.store(true, std::memory_order_release);
     try {
         g_prewarmThread = std::thread([targetGen]() {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            // 后台模式同时降低 CPU / I/O / 内存优先级，避免冷启动时字体扫描的磁盘读取与主线程争用
+            if (!SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)) {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             auto scanned = enumerateSystemFontsInternal(&g_prewarmCancel);
             if (!g_prewarmCancel.load(std::memory_order_acquire) && !scanned.empty()) {
                 std::lock_guard<std::mutex> lock(g_prewarmMutex);
@@ -537,6 +565,8 @@ void shutdownSystemFontPrewarm() {
         g_prewarmThread.join();
     }
     g_prewarmRunning.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> fallbackLock(g_fallbackMutex);
+    clearFallbackCacheLocked();
 }
 
 // 按用途类别（中文/英文/代码/数学）过滤可用字体并按内置推荐表排序：
@@ -934,6 +964,16 @@ void applyFontFallback(
         return;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(g_fallbackMutex);
+        if (g_fallbackObj && g_fallbackFactory == dwriteFactory &&
+            std::wstring_view(g_fallbackCjk) == cjkFamily &&
+            std::wstring_view(g_fallbackMath) == mathFallbackFamily) {
+            format1->SetFontFallback(g_fallbackObj);
+            return;
+        }
+    }
+
     LocalComPtr<IDWriteFontFallbackBuilder> builder;
     if (FAILED(factory2->CreateFontFallbackBuilder(builder.put())) || !builder) {
         return;
@@ -990,6 +1030,14 @@ void applyFontFallback(
     LocalComPtr<IDWriteFontFallback> customFallback;
     if (SUCCEEDED(builder->CreateFontFallback(customFallback.put())) && customFallback) {
         format1->SetFontFallback(customFallback.get());
+        std::lock_guard<std::mutex> lock(g_fallbackMutex);
+        clearFallbackCacheLocked();
+        g_fallbackFactory = dwriteFactory;
+        g_fallbackFactory->AddRef();
+        g_fallbackObj = customFallback.get();
+        g_fallbackObj->AddRef();
+        g_fallbackCjk.assign(cjkFamily.data(), cjkFamily.size());
+        g_fallbackMath.assign(mathFallbackFamily.data(), mathFallbackFamily.size());
     }
 }
 

@@ -2290,9 +2290,20 @@ struct MarkdownPreview::Impl {
         const D2D1_COLOR_F linkColor = toD2dColor(palette.primary);
         const D2D1_COLOR_F mutedColor = toD2dColor(palette.onSurfaceVariant);
 
-        auto codeFmt = createTextFormat(monoFont, codeFontPx, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        if (codeFmt) codeFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        // 仅当本块含行内代码时才创建等宽字体格式，避免无代码的段落/标题白白构建字体回退链
+        bool blockHasInlineCode = false;
+        for (const auto& cr : runs) {
+            if (cr.code && !cr.text.empty()) {
+                blockHasInlineCode = true;
+                break;
+            }
+        }
+        ComPtr<IDWriteTextFormat> codeFmt;
+        if (blockHasInlineCode) {
+            codeFmt = createTextFormat(monoFont, codeFontPx, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            if (codeFmt) codeFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
 
         struct SpanStyle {
             uint32_t start = 0;
@@ -2495,8 +2506,19 @@ struct MarkdownPreview::Impl {
         auto bodyFmt = createTextFormat(bodyFont, fontPx,
             cell.isHeader ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        auto codeFmt = createTextFormat(monoFont, codeFontPx,
-            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        // 仅当单元格含行内代码时才创建等宽字体格式，避免无代码单元格白白构建字体回退链
+        bool cellHasInlineCode = false;
+        for (const auto& cr : cell.runs) {
+            if (cr.code && !cr.text.empty()) {
+                cellHasInlineCode = true;
+                break;
+            }
+        }
+        ComPtr<IDWriteTextFormat> codeFmt;
+        if (cellHasInlineCode) {
+            codeFmt = createTextFormat(monoFont, codeFontPx,
+                DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        }
         if (bodyFmt) bodyFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         if (codeFmt) codeFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
