@@ -2812,9 +2812,30 @@ int Application::panelGapPx(int dpi) const {
 // 短条两侧保持对称留白（常规 7dp + 6dp + 7dp = 20dp，紧凑 5dp + 6dp + 5dp = 16dp），
 // 使短条完全落在白色工作区卡片与滚动条之外。
 int Application::railGutterPx(int dpi) const {
-    const int collapsedThick = std::max(4, px::dpiScale(6, dpi));
+    const int collapsedThick = railStripThickPx(dpi);
     const int sidePad = px::dpiScale(compactRail_ ? 5 : 7, dpi);
     return sidePad + collapsedThick + sidePad;
+}
+
+// 返回悬浮胶囊内边距（实心白边）：三个停靠位统一 4.8dp（小数需走 dpiScaleF 再取整）。
+// 布局与绘制必须共用同一取值，否则内容裁切框会与卡片内缘错位。
+int Application::railIslandPadPx(int dpi) const {
+    return static_cast<int>(std::lround(px::dpiScaleF(4.8f, dpi)));
+}
+
+// 收起态短条的厚度（贴停靠窗缘的那根 6dp 粗条）
+int Application::railStripThickPx(int dpi) const {
+    return std::max(4, px::dpiScale(6, dpi));
+}
+
+// 收起态短条距停靠窗缘的间距：底部停靠取 5dp（紧凑 4dp）
+int Application::railBottomPadPx(int dpi) const {
+    return px::dpiScale(compactRail_ ? 4 : 5, dpi);
+}
+
+// 图标与文字的间距：三个停靠位统一 5dp，布局与绘制共用
+int Application::railIconGapPx(int dpi) const {
+    return px::dpiScale(5, dpi);
 }
 
 // 返回顶栏方形按钮（下拉 / 新建 / 窗口控制）统一边长（像素）
@@ -2909,34 +2930,68 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
     railIslandRect_ = RECT{0, 0, 0, 0};
     railClipRect_ = RECT{0, 0, 0, 0};
 
-    const int islandPad = px::dpiScale(apple::kRailIslandPadDp, dpi);
+    const bool isBottom = (settings_.railPosition == RailPosition::Bottom);
+    const bool isLeft = (settings_.railPosition == RailPosition::Left);
+    const int islandPad = railIslandPadPx(dpi);
 
     const bool eng = isEnglishUi();
     if (cachedRailLabelDpi_ != dpi || cachedRailLabelEng_ != eng || cachedRailLabelW_ <= 0) {
         int measuredW = px::dpiScale(26, dpi);
+        int charW = px::dpiScale(13, dpi);
+        int lineH = px::dpiScale(17, dpi);
+        int lines = 2;
         if (window_) {
             HDC tdc = GetDC(window_);
             if (tdc) {
-                const int editW = px::measureTextWidth(tdc, tr(L"\u7F16\u8F91", L"Edit"), uiMicroFont_);
-                const int setW = px::measureTextWidth(tdc, tr(L"\u8BBE\u7F6E", L"Settings"), uiMicroFont_);
+                const std::wstring_view editLbl = tr(L"\u7F16\u8F91", L"Edit");
+                const std::wstring_view setLbl = tr(L"\u8BBE\u7F6E", L"Settings");
+                const int editW = px::measureTextWidth(tdc, editLbl, uiSmallFont_);
+                const int setW = px::measureTextWidth(tdc, setLbl, uiSmallFont_);
                 measuredW = std::max(editW, setW);
+                // 竖排（左 / 右停靠）度量：单字最大宽度、单行行高、最大的逐字堆叠行数
+                int widestChar = 0;
+                int tallest = 0;
+                for (const std::wstring_view lbl : {editLbl, setLbl}) {
+                    for (const wchar_t ch : lbl) {
+                        const std::wstring one(1, ch);
+                        widestChar = std::max(widestChar, px::measureTextWidth(tdc, one, uiSmallFont_));
+                    }
+                    tallest = std::max(tallest, px::measureTextHeight(tdc, lbl, uiSmallFont_));
+                    lines = std::max(lines, static_cast<int>(lbl.size()));
+                }
+                if (widestChar > 0) charW = widestChar;
+                if (tallest > 0) lineH = tallest;
                 ReleaseDC(window_, tdc);
             }
         }
         cachedRailLabelDpi_ = dpi;
         cachedRailLabelEng_ = eng;
         cachedRailLabelW_ = measuredW;
+        cachedRailLabelCharW_ = charW;
+        cachedRailLabelLineH_ = lineH;
+        cachedRailLabelLines_ = lines;
     }
     const int maxLabelW = cachedRailLabelW_;
-    const int minExpandedW = px::dpiScale(compactRail_ ? 48 : 54, dpi);
-    const int maxExpandedW = px::dpiScale(74, dpi);
-    const int expandedItemW = std::clamp(std::max(minExpandedW, maxLabelW + px::dpiScale(14, dpi)),
-        minExpandedW, maxExpandedW);
-    const int expandedTileH = px::dpiScale(compactRail_ ? 44 : 48, dpi);
+    const int iconPx = px::dpiScale(compactRail_ ? 17 : 19, dpi);
+    int expandedItemW = 0;
+    int expandedTileH = 0;
+    if (isBottom) {
+        // 底栏横排：图标 + 间距 + 文字，按实际内容收紧后整体放宽一档
+        const int minExpandedW = px::dpiScale(compactRail_ ? 64 : 72, dpi);
+        const int maxExpandedW = px::dpiScale(96, dpi);
+        expandedItemW = std::clamp(std::max(minExpandedW, maxLabelW + px::dpiScale(34, dpi)),
+            minExpandedW, maxExpandedW);
+        expandedTileH = px::dpiScale(compactRail_ ? 34 : 38, dpi);
+    } else {
+        // 左右侧栏竖排：汉字不旋转、逐字上下堆叠，图标置于文字上方。
+        // 条目留白按底栏比例取，避免图标 + 两行文字把胶囊塞满（显得逼仄、没有底栏那种从容感）。
+        const int iconGapPx = railIconGapPx(dpi);
+        const int itemVPadPx = px::dpiScale(9, dpi);
+        const int lineHPx = std::max(px::dpiScale(10, dpi), cachedRailLabelLineH_);
+        expandedItemW = std::max(iconPx, cachedRailLabelCharW_) + px::dpiScale(18, dpi);
+        expandedTileH = iconPx + iconGapPx + cachedRailLabelLines_ * lineHPx + itemVPadPx * 2;
+    }
     const int tileGap = px::dpiScale(4, dpi);
-
-    const bool isBottom = (settings_.railPosition == RailPosition::Bottom);
-    const bool isLeft = (settings_.railPosition == RailPosition::Left);
 
     const int expandedW = isBottom
         ? (expandedItemW * 2 + tileGap + islandPad * 2)
@@ -2945,7 +3000,7 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
         ? (expandedTileH + islandPad * 2)
         : (expandedTileH * 2 + tileGap + islandPad * 2);
 
-    const int collapsedThick = std::max(4, px::dpiScale(6, dpi));
+    const int collapsedThick = railStripThickPx(dpi);
     const int collapsedW = isBottom
         ? px::dpiScale(compactRail_ ? 54 : 64, dpi)
         : collapsedThick;
@@ -2975,8 +3030,9 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
     const int curH = collapsedH + static_cast<int>(std::lround((expandedH - collapsedH) * animT));
 
     if (isBottom) {
-        // 横条垂直居中置于底部独立留白通道 [H - railGutter, H] 内，水平居中于窗口
-        const int cardBottomClient = std::max(expandedH, H - sidePad);
+        // 横条贴近底部停靠边放置，只保留 5dp（紧凑 4dp）呼吸间距，减少窗口底缘的空白
+        const int bottomPad = railBottomPadPx(dpi);
+        const int cardBottomClient = std::max(expandedH, H - bottomPad);
         const int centerXClient = W / 2;
         railOverlayClientPos_.x = centerXClient - expandedW / 2 - railOverlayShadowL_;
         railOverlayClientPos_.y = cardBottomClient - expandedH - railOverlayShadowT_;
@@ -2992,7 +3048,7 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
             std::max(0, colLeft - hitCrossPad),
             std::max(0, static_cast<int>(railCollapsedRect_.top) - hitInnerPad),
             std::min(railOverlayW_, colLeft + collapsedW + hitCrossPad),
-            std::min(railOverlayH_, static_cast<int>(railCollapsedRect_.bottom) + sidePad)
+            std::min(railOverlayH_, static_cast<int>(railCollapsedRect_.bottom) + bottomPad)
         };
 
         const int curLeft = railExpandedRect_.left + (expandedW - curW) / 2;
@@ -3139,6 +3195,22 @@ int Application::hitTestRailOverlay(int x, int y) const {
     return 0;
 }
 
+// 图标入场用的 easeOutBack 曲线：0 -> 1，途中约 6% 过冲，落地即停，形成 Google 相册底栏那种弹入感
+static float railPopEase(float p) {
+    const float c = std::clamp(p, 0.0f, 1.0f);
+    constexpr float c1 = 1.30f;
+    constexpr float c3 = c1 + 1.0f;
+    const float u = c - 1.0f;
+    return 1.0f + c3 * u * u * u + c1 * u * u;
+}
+
+// 逐个入场的分段揭示：delay 越大越晚起跑，返回 0..1 的平滑进度
+static float railStaggerReveal(float base, float delay) {
+    const float span = std::max(0.05f, 1.0f - delay);
+    const float raw = std::clamp((base - delay) / span, 0.0f, 1.0f);
+    return raw * raw * (3.0f - 2.0f * raw);
+}
+
 void Application::renderRailOverlay() {
     if (!railOverlay_ || !window_ || railOverlayW_ <= 0 || railOverlayH_ <= 0) return;
     if (!IsWindowVisible(window_) || IsIconic(window_)) return;
@@ -3194,11 +3266,15 @@ void Application::renderRailOverlay() {
     const float collapsedR = static_cast<float>(std::min(
         railCollapsedRect_.right - railCollapsedRect_.left,
         railCollapsedRect_.bottom - railCollapsedRect_.top)) * 0.5f;
-    const float expandedR = px::dpiScaleF(apple::kRailIslandRadiusDp, dpi);
+    const bool isBottom = settings_.railPosition == RailPosition::Bottom;
+    // 外框统一为胶囊：圆角取展开矩形短边的一半（底栏看高度，侧栏看宽度），三处停靠位形状一致
+    const float expandedR = (isBottom
+        ? static_cast<float>(railExpandedRect_.bottom - railExpandedRect_.top)
+        : static_cast<float>(railExpandedRect_.right - railExpandedRect_.left)) * 0.5f;
     const float cardR = std::min(std::min(curW, curH) * 0.5f,
         collapsedR + (expandedR - collapsedR) * expandT);
 
-    // 实心浮层胶囊表面：常态（缩成加粗短条）跟随主题主色，悬停展开时平滑过渡为完全不透明的实心浮层卡片
+    // 主色短条在展开时过渡到停靠位置对应的浮层表面。
     const COLORREF expandedBg = palette_.dark ? palette_.toolbarBg : palette_.cardBg;
     const COLORREF collapsedTint = railHovered_
         ? blendColor(palette_.primary, RGB(255, 255, 255), palette_.dark ? 0.14f : 0.12f)
@@ -3213,13 +3289,14 @@ void Application::renderRailOverlay() {
         : palette_.outlineVariant;
     const COLORREF cardRim = blendColor(collapsedRim, expandedRim, expandT);
 
+    // 实心表面：展开态不再采样并模糊底层内容，collapsedTint -> expandedBg 的实色渐变在展开过程中平滑完成
     px::drawFloatingSurface(dc, railCurCardRect_, cardR, cardFill, cardRim, palette_.dark, dpi);
 
-    // 悬停展开达到阈值后平滑浮现完整的两个按钮（编辑 / 设置 + 物理弹簧实心滑块）
+    // 悬停展开达到阈值后平滑浮现完整的两个按钮（编辑 / 设置 + 物理弹簧滑块）
     const float rawContentT = std::clamp((expandT - 0.26f) / 0.74f, 0.0f, 1.0f);
     const float contentT = rawContentT * rawContentT * (3.0f - 2.0f * rawContentT);
     if (contentT > 0.01f) {
-        const int islandPad = px::dpiScale(apple::kRailIslandPadDp, dpi);
+        const int islandPad = railIslandPadPx(dpi);
         const float innerR = apple::concentricRadius(expandedR, static_cast<float>(islandPad),
             px::dpiScaleF(apple::kMinNestedRadiusDp, dpi));
         const RECT clipRect{
@@ -3268,49 +3345,92 @@ void Application::renderRailOverlay() {
             const UINT activeId = settingsPageVisible_ ? ID_NAV_SETTINGS : ID_NAV_EDIT;
             const bool activeHov = !navAnimActive_ && railOverlayHoverId_ == static_cast<int>(activeId);
             const bool activePre = !navAnimActive_ && railOverlayPressId_ == static_cast<int>(activeId);
-            COLORREF indFill = palette_.secondaryContainer;
-            if (activePre) indFill = blendColor(indFill, palette_.onSecondaryContainer, 0.12f);
-            else if (activeHov) indFill = blendColor(indFill, palette_.onSecondaryContainer, 0.06f);
-            px::fillRoundRectAlpha(dc, indRect, innerR, indFill, contentAlpha);
+            const COLORREF activeFg = palette_.onPrimaryContainer;
+            COLORREF indFill = palette_.primaryContainer;
+            if (activePre) indFill = blendColor(indFill, activeFg, 0.12f);
+            else if (activeHov) indFill = blendColor(indFill, activeFg, 0.06f);
+            px::fillRoundRectAlpha(dc, indRect, innerR, indFill, 255);
 
-            const int targetIconDp = compactRail_ ? 15 : 16;
-            const int labelGap = px::dpiScale(2, dpi);
-            const int labelBoxH = px::dpiScale(13, dpi);
+            // 图标占条目高度的比重刻意压低（19dp / 紧凑 17dp），与文字基线和内边距更平衡
+            const int targetIconDp = compactRail_ ? 17 : 19;
+            const HFONT labelFont = uiSmallFont_;
             const BYTE fgAlpha = contentAlpha;
 
-            const auto drawNavContent = [&](const RECT& itemRect, UINT id, float activeWeight,
-                                            px::Icon icon, std::wstring_view label) {
+            const auto drawNavContent = [&](const RECT& itemRect, float activeWeight,
+                                            px::Icon icon, std::wstring_view label, float itemReveal) {
                 const int itemW = static_cast<int>(itemRect.right - itemRect.left);
                 const int itemH = static_cast<int>(itemRect.bottom - itemRect.top);
                 if (itemW <= 4 || itemH <= 4) return;
-                const bool hovered = railOverlayHoverId_ == static_cast<int>(id);
-                const COLORREF inactiveFg = hovered ? palette_.onSurface : palette_.onSurfaceVariant;
-                const COLORREF fg = blendColor(inactiveFg, palette_.onSecondaryContainer, activeWeight);
+                const COLORREF fg = blendColor(palette_.onSurface, activeFg, activeWeight);
 
                 const int maxFit = std::min(itemW, itemH) - px::dpiScale(8, dpi);
                 const int iconSz = std::min(px::dpiScale(targetIconDp, dpi), std::max(px::dpiScale(12, dpi), maxFit));
                 const int cx = (itemRect.left + itemRect.right) / 2;
-                const int contentBlockH = iconSz + labelGap + labelBoxH;
-                const int topPad = std::max(px::dpiScale(4, dpi), (itemH - contentBlockH) / 2);
-                const int iconTop = itemRect.top + topPad;
-                const RECT iconRc{cx - iconSz / 2, iconTop, cx - iconSz / 2 + iconSz, iconTop + iconSz};
-                px::drawIcon(dc, iconRc, icon, fg, 1.75f + 0.22f * activeWeight, fgAlpha);
+                const int cy = (itemRect.top + itemRect.bottom) / 2;
+                const BYTE itemAlpha = static_cast<BYTE>(std::lround(static_cast<float>(fgAlpha) * itemReveal));
 
-                if (!label.empty()) {
-                    const int labelTop = iconRc.bottom + labelGap;
-                    const int labelBottom = std::min(static_cast<int>(itemRect.bottom) - px::dpiScale(2, dpi),
-                        labelTop + labelBoxH + px::dpiScale(1, dpi));
-                    if (labelBottom > labelTop + 4) {
-                        const RECT labelRc{itemRect.left + px::dpiScale(2, dpi), labelTop,
-                            itemRect.right - px::dpiScale(2, dpi), labelBottom};
-                        px::drawTextAlpha(dc, labelRc, label, fg, fgAlpha, uiMicroFont_,
-                            DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                // 布局进度 layoutT 严格单调（activeWeight 与 itemReveal 都不回弹），文字因此只朝一个方向移动；
+                // 回弹曲线 railPopEase 只作用在图标本体的绘制尺寸上、不参与布局，收尾时不会把文字拽回去。
+                const float layoutT = std::min(activeWeight, itemReveal);
+                // 图标槽位与其后的间距都按 layoutT 等比收缩到 0：跨过 0 时文字不会整块跳位
+                const float slotF = static_cast<float>(iconSz) * layoutT;
+                const int glyphSz = static_cast<int>(std::lround(static_cast<float>(iconSz) * railPopEase(layoutT)));
+                const BYTE iconAlpha = static_cast<BYTE>(std::lround(
+                    static_cast<float>(itemAlpha) * std::clamp(layoutT * 1.6f, 0.0f, 1.0f)));
+
+                if (isBottom) {
+                    // 底栏横排：图标在左、文字在右，只有选中项显示图标
+                    const int gap = railIconGapPx(dpi);
+                    const int labelW = std::min(px::measureTextWidth(dc, label, labelFont),
+                        std::max(0, itemW - iconSz - gap - px::dpiScale(10, dpi)));
+                    const float gapF = static_cast<float>(gap) * layoutT;
+                    const float leftF = static_cast<float>(cx) -
+                        (slotF + gapF + static_cast<float>(labelW)) * 0.5f;
+                    if (glyphSz >= 2 && slotF > 0.5f) {
+                        // 图标在槽位内居中绘制，过冲只让它这一帧稍微大一点，不会推动文字
+                        const int glyphLeft = static_cast<int>(std::lround(
+                            leftF + slotF * 0.5f - static_cast<float>(glyphSz) * 0.5f));
+                        const int iconTop = itemRect.top + (itemH - glyphSz) / 2;
+                        const RECT iconRc{glyphLeft, iconTop, glyphLeft + glyphSz, iconTop + glyphSz};
+                        px::drawIcon(dc, iconRc, icon, fg, 1.75f, iconAlpha);
                     }
+                    if (labelW > 0) {
+                        const int labelLeft = static_cast<int>(std::lround(leftF + slotF + gapF));
+                        const RECT labelRc{labelLeft, itemRect.top, labelLeft + labelW, itemRect.bottom};
+                        px::drawTextAlpha(dc, labelRc, label, fg, itemAlpha, labelFont,
+                            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                    }
+                    return;
+                }
+
+                // 左右侧栏竖排：图标在上、文字逐字上下堆叠（汉字保持正向不旋转），只有选中项显示图标
+                const int lineH = std::max(px::dpiScale(10, dpi), cachedRailLabelLineH_);
+                const int lines = static_cast<int>(label.size());
+                if (lines <= 0) return;
+                const int gap = railIconGapPx(dpi);
+                const float gapF = static_cast<float>(gap) * layoutT;
+                const float textHF = static_cast<float>(lines * lineH);
+                const float topF = static_cast<float>(cy) - (slotF + gapF + textHF) * 0.5f;
+                if (glyphSz >= 2 && slotF > 0.5f) {
+                    const int glyphTop = static_cast<int>(std::lround(
+                        topF + slotF * 0.5f - static_cast<float>(glyphSz) * 0.5f));
+                    const RECT iconRc{cx - glyphSz / 2, glyphTop, cx - glyphSz / 2 + glyphSz, glyphTop + glyphSz};
+                    px::drawIcon(dc, iconRc, icon, fg, 1.75f, iconAlpha);
+                }
+                int lineTop = static_cast<int>(std::lround(topF + slotF + gapF));
+                for (int i = 0; i < lines; ++i) {
+                    const RECT lineRc{itemRect.left, lineTop, itemRect.right, lineTop + lineH};
+                    px::drawTextAlpha(dc, lineRc, std::wstring_view(&label[i], 1), fg, itemAlpha, labelFont,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                    lineTop += lineH;
                 }
             };
 
-            drawNavContent(editRc, ID_NAV_EDIT, editWeight, px::Icon::Edit, tr(L"\u7F16\u8F91", L"Edit"));
-            drawNavContent(setRc, ID_NAV_SETTINGS, settingsWeight, px::Icon::Settings, tr(L"\u8BBE\u7F6E", L"Settings"));
+            // 展开入场时两项依次浮现，后者略滞后于前者
+            const float editReveal = railStaggerReveal(contentT, 0.0f);
+            const float setReveal = railStaggerReveal(contentT, 0.18f);
+            drawNavContent(editRc, editWeight, px::Icon::Edit, tr(L"\u7F16\u8F91", L"Edit"), editReveal);
+            drawNavContent(setRc, settingsWeight, px::Icon::Settings, tr(L"\u8BBE\u7F6E", L"Settings"), setReveal);
         }
     }
 
@@ -3854,7 +3974,13 @@ void Application::layout() {
     workLeft_ = insets.left;
     workRight_ = std::max(workLeft_ + px::dpiScale(140, dpi), W - insets.right);
     cardsTop_ = th;
-    bodyBottom_ = std::max(cardsTop_ + px::dpiScale(100, dpi), H - insets.bottom);
+    // 底部停靠：收起短条上下留白必须等宽 —— 距窗缘 bottomPad，距卡片底边同样 bottomPad，
+    // 因此卡片底边让出 2×bottomPad + 短条厚度；展开态胶囊仍按设计浮在页面之上。左右停靠沿用 railGutter 通道。
+    const int railBottomPad = railBottomPadPx(dpi);
+    const int bottomInset = settings_.railPosition == RailPosition::Bottom
+        ? std::max(gap, railBottomPad * 2 + railStripThickPx(dpi))
+        : insets.bottom;
+    bodyBottom_ = std::max(cardsTop_ + px::dpiScale(100, dpi), H - bottomInset);
 
     topBarRect_ = RECT{0, 0, W, th};
     ultraCompactTopBar_ = ultraCompact;

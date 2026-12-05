@@ -1704,7 +1704,7 @@ void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COL
 // 叠加半透明毛玻璃色调、顶部镜面高光渐变、内圈亮边与外圈细描边；
 // glassMix 在收起态主色竖线（0）与展开态通透毛玻璃（1）之间平滑插值阴影、高光与内描边。
 void drawFrostedGlassSurface(HDC dc, const RECT& r, float radius,
-    const CachedBuffer& blurredBackdrop, float backdropOriginX, float backdropOriginY,
+    const CachedBuffer* blurredBackdrop, float backdropOriginX, float backdropOriginY,
     COLORREF tintColor, BYTE tintAlpha, COLORREF outline, bool dark, int dpi,
     float glassMix, COLORREF shadowTint) {
     const float w = static_cast<float>(r.right - r.left);
@@ -1747,14 +1747,11 @@ void drawFrostedGlassSurface(HDC dc, const RECT& r, float radius,
     buildRoundRectPath(cardPath, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, cr);
 
     // 1. Clipped Gaussian-blurred underlying app content via anti-aliased TextureBrush
-    if (tintAlpha < 255) {
-        if (auto* bmp = static_cast<Gdiplus::Bitmap*>(blurredBackdrop.gdipBitmap())) {
+    if (tintAlpha < 255 && blurredBackdrop) {
+        if (auto* bmp = static_cast<Gdiplus::Bitmap*>(blurredBackdrop->gdipBitmap())) {
             Gdiplus::TextureBrush texBrush(bmp, Gdiplus::WrapModeClamp);
             texBrush.TranslateTransform(backdropOriginX, backdropOriginY);
             g.FillPath(&texBrush, &cardPath);
-        } else {
-            Gdiplus::SolidBrush fallbackBrush(toGdip(tintColor, 235));
-            g.FillPath(&fallbackBrush, &cardPath);
         }
     }
 
@@ -2478,6 +2475,31 @@ int measureTextWidth(HDC dc, std::wstring_view text, HFONT font, bool useUiMixed
     }
     SelectObject(dc, old);
     return total;
+}
+
+// 测量单行文本像素高度：混排时取各分段字体的较大行高，供竖排逐字堆叠计算行距
+int measureTextHeight(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts) {
+    if (text.empty()) return 0;
+    if (!useUiMixedFonts || !hasDistinctGlobalUiFonts()) {
+        const auto old = SelectObject(dc, font);
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &sz);
+        SelectObject(dc, old);
+        return sz.cy;
+    }
+    const auto runs = splitScriptFontRuns(text);
+    if (runs.empty()) return 0;
+    HFONT cjkFont = getCompanionCjkFont(font);
+    const auto old = SelectObject(dc, font);
+    int tallest = 0;
+    for (const auto& run : runs) {
+        SelectObject(dc, run.isCjk ? cjkFont : font);
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, text.data() + run.start, static_cast<int>(run.length), &sz);
+        tallest = std::max(tallest, static_cast<int>(sz.cy));
+    }
+    SelectObject(dc, old);
+    return tallest;
 }
 
 // ----------------------------------------------------------------------------

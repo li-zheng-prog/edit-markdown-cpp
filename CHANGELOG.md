@@ -3,6 +3,23 @@
 All notable changes to **Edit Markdown** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2026-12-05
+
+### Added
+- **Unified Floating Rail for All Dock Edges**: The hover-expandable navigation rail now shares one capsule design on the Left, Right and Bottom edges. The Bottom edge lays the two items out horizontally with the icon inline with the label; the Left/Right edges stack the characters vertically (upright, not rotated) with the icon above them. Either way only the active item shows an icon, and every capsule is a full stadium shape.
+- **Google Photos-Style Rail Motion**: Rail icons scale and fade in on hover-expand with a per-item staggered reveal, and cross-fade in sync with the sliding selection indicator when switching between Edit and Settings via an ease-out-back pop.
+
+### Changed
+- **Uniform Icon Weight**: Dropped the selected-item stroke thickening (`1.75 → 1.97`), so active and inactive rail icons share one weight and selection is conveyed by the capsule fill and foreground colour alone.
+- **Roomier Rail Proportions**: Rail icons are `19 dp` (compact `17 dp`) with a `4.8 dp` solid rim between the capsule edge and the selection fill, `4 dp` between the two items and `5 dp` between icon and label. The Bottom capsule measures roughly `160 × 50 dp`, the side capsule roughly `47 × 160 dp`.
+- **Symmetric Bottom Clearance**: The collapsed edge strip keeps equal spacing above and below (`5 dp` each) instead of the earlier asymmetric `3 dp / 5 dp`, so it no longer sits on the workspace card's lower edge.
+- **Workspace Reclaims the Bottom Rail Gutter**: The page bottom inset now follows the actual strip geometry instead of reserving a fixed `20 dp` channel.
+
+### Fixed
+- **Rail Label Stutter at the End of a Switch**: The rail label used to jump about `5 px` and rebound in the final frames; layout progress is now strictly monotonic and the pop overshoot is confined to the icon glyph.
+
+---
+
 ## [2.1.0] - 2026-12-03
 
 ### Added

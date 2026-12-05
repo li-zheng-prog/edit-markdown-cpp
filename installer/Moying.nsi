@@ -1,4 +1,4 @@
-﻿Unicode True
+Unicode True
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
@@ -6,7 +6,7 @@
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.1.0"
+  !define APP_VERSION "2.1.1"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "C:\edit-markdown-build\EditMarkdown.exe"

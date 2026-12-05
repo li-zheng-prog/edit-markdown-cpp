@@ -208,7 +208,7 @@ void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COL
 // Apple Frosted Glass Floating Surface (soft shadow + anti-aliased Gaussian-blurred backdrop + glass tint & specular rim)
 // glassMix: 0 = collapsed solid primary pill, 1 = full frosted glass island (smoothly interpolates shadow, sheen & bevel).
 void drawFrostedGlassSurface(HDC dc, const RECT& r, float radius,
-    const CachedBuffer& blurredBackdrop, float backdropOriginX, float backdropOriginY,
+    const CachedBuffer* blurredBackdrop, float backdropOriginX, float backdropOriginY,
     COLORREF tintColor, BYTE tintAlpha, COLORREF outline, bool dark, int dpi,
     float glassMix = 1.0f, COLORREF shadowTint = RGB(15, 23, 42));
 
@@ -221,6 +221,7 @@ void drawText(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, HFO
 void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, BYTE alpha, HFONT font,
     UINT format = DT_SINGLELINE | DT_VCENTER | DT_LEFT, bool useUiMixedFonts = true);
 int measureTextWidth(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts = true);
+int measureTextHeight(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts = true);
 
 // Classic macOS Continuous-Corner Push Button (pass cornerRadius >= 0 for explicit concentric radius)
 void drawPillButton(HDC dc, const RECT& r, std::wstring_view label, Icon icon, ButtonVariant variant,

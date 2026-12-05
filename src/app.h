@@ -283,6 +283,9 @@ private:
     int cachedRailLabelDpi_ = 0;
     bool cachedRailLabelEng_ = false;
     int cachedRailLabelW_ = 0;
+    int cachedRailLabelCharW_ = 0;
+    int cachedRailLabelLineH_ = 0;
+    int cachedRailLabelLines_ = 0;
     RECT railRect_{};
     RECT railIslandRect_{};
     RECT railClipRect_{};
@@ -701,6 +704,10 @@ private:
     LRESULT sciSend(UINT msg, WPARAM wParam = 0, LPARAM lParam = 0) const;
     int panelGapPx(int dpi) const;
     int railGutterPx(int dpi) const;
+    int railIslandPadPx(int dpi) const;
+    int railStripThickPx(int dpi) const;
+    int railBottomPadPx(int dpi) const;
+    int railIconGapPx(int dpi) const;
     int toastTopClientY(int dpi) const;
     int topBarBtnSizePx(int dpi, bool ultraCompact) const;
     int topBarTabTopPx(int dpi) const;
