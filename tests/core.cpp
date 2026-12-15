@@ -892,7 +892,23 @@ int main() {
         assert(flat.chordFor(HotkeyAction::ToggleBold) == (KeyChord{kModCtrl | kModAlt, 'B'}));
         assert(flat.chordFor(HotkeyAction::CloseTab).empty());
 
-        // Install directory path resolves to `<exe_dir>\hotkeys.json`
+        // Portable vs installed hotkeys.json path resolution and nested parent-dir creation
+        assert(resolveHotkeysFilePath(L"C:\\Portable\\EditMarkdown", L"C:\\Users\\Alice\\AppData\\Roaming", false) ==
+               L"C:\\Portable\\EditMarkdown\\hotkeys.json");
+        assert(resolveHotkeysFilePath(L"C:\\Program Files\\Edit Markdown", L"C:\\Users\\Alice\\AppData\\Roaming", true) ==
+               L"C:\\Users\\Alice\\AppData\\Roaming\\Edit Markdown\\hotkeys.json");
+        assert(resolveHotkeysFilePath(L"C:\\Program Files\\Edit Markdown", L"", true) ==
+               L"C:\\Program Files\\Edit Markdown\\hotkeys.json");
+
+        const auto nestedDir = std::filesystem::temp_directory_path() / "moying-hotkeys-nested-test";
+        const auto nestedHkFile = nestedDir / "sub" / "hotkeys.json";
+        std::filesystem::remove_all(nestedDir);
+        std::wstring nestedErr;
+        assert(hk.saveToFile(nestedHkFile.wstring(), &nestedErr));
+        assert(std::filesystem::exists(nestedHkFile));
+        std::filesystem::remove_all(nestedDir);
+
+        // Active process default path always resolves to `...\hotkeys.json`
         const std::wstring defaultPath = defaultHotkeysFilePath();
         assert(defaultPath.size() > 12);
         assert(defaultPath.rfind(L"\\hotkeys.json") == defaultPath.size() - 13);
@@ -1274,23 +1290,28 @@ int main() {
     // 15. Single-instance CLI argument parsing, WM_COPYDATA payload codec, mutex lock & live window IPC tests
     // [测试组 15] 单实例启动协调：参数解析与相对路径归一化、WM_COPYDATA 负载编解码/异常拦截、互斥锁及窗口消息往返。
     {
-        // Argument parsing: --new-window, -- separator, and literal dashed file names
+        // Argument parsing: --new-window, --profile-startup, -- separator, and literal dashed file names
         const auto req1 = parseLaunchArguments(
-            {L"--NEW-WINDOW", L"C:\\docs\\a.md", L"--", L"--new-window"},
+            {L"--NEW-WINDOW", L"--profile-startup", L"C:\\docs\\a.md", L"--", L"--new-window", L"--profile-startup"},
             /*resolveFullPaths=*/false);
         assert(req1.forceNewWindow);
-        assert(req1.files.size() == 2);
+        assert(req1.profileStartup);
+        assert(req1.files.size() == 3);
         assert(req1.files[0] == L"C:\\docs\\a.md");
         assert(req1.files[1] == L"--new-window");
+        assert(req1.files[2] == L"--profile-startup");
 
         const auto req2 = parseLaunchArguments({L"", L"note.markdown", L"draft.mkd"}, /*resolveFullPaths=*/false);
         assert(!req2.forceNewWindow);
+        assert(!req2.profileStartup);
         assert(req2.files.size() == 2);
         assert(req2.files[0] == L"note.markdown");
         assert(req2.files[1] == L"draft.mkd");
 
-        // Relative path normalization produces an absolute path
+        // Relative path normalization produces an absolute path (both fast and expanded modes)
+        const std::wstring absFast = resolveLaunchFilePath(L"relative-sample.mdown", /*expandLongPath=*/false);
         const std::wstring absResolved = resolveLaunchFilePath(L"relative-sample.mdown");
+        assert(absFast == absResolved);
         assert(absResolved.size() > std::wstring_view(L"relative-sample.mdown").size());
         assert(absResolved.find(L":\\") != std::wstring::npos || absResolved.rfind(L"\\\\", 0) == 0);
 
@@ -1419,6 +1440,21 @@ int main() {
         assert(insLeft.left == 20 && insLeft.right == 8 && insLeft.bottom == 8);
         const auto insBottom = computeWorkspaceInsets(RailPosition::Bottom, 8, 20);
         assert(insBottom.left == 8 && insBottom.right == 8 && insBottom.bottom == 20);
+
+        // 双栏滚动条轨道区间：贴外边时与卡片右缘保留 1px，轨道宽 11px，内容右留白 12px
+        const auto outerGutter = computePaneScrollGutter(1000, 12, 1, 5, false, true);
+        assert(outerGutter.trackLeft == 988 && outerGutter.trackRight == 999 && outerGutter.contentRightPad == 12);
+
+        // 双栏中缝且限制行宽（不可拖拽分栏）：轨道紧邻分割线 1px，与外侧滚动条完全对称
+        const auto seamLockedGutter = computePaneScrollGutter(500, 12, 1, 5, true, false);
+        assert(seamLockedGutter.trackLeft == 488 && seamLockedGutter.trackRight == 499 && seamLockedGutter.contentRightPad == 12);
+
+        // 双栏中缝且可拖拽分栏：轨道右缘止于 splitX - splitHitHalf(5)，与分栏手柄热区零重叠且保持同宽 11px
+        const auto seamDraggableGutter = computePaneScrollGutter(500, 12, 1, 5, true, true);
+        assert(seamDraggableGutter.trackRight == 495);
+        assert(seamDraggableGutter.trackLeft == 484);
+        assert(seamDraggableGutter.trackRight - seamDraggableGutter.trackLeft == 11);
+        assert(seamDraggableGutter.contentRightPad == 16);
     }
     return 0;
 }

@@ -380,6 +380,109 @@ std::wstring formatWinError(DWORD err) {
     return out;
 }
 
+std::wstring joinPath(std::wstring base, const wchar_t* child) {
+    if (!base.empty() && base.back() != L'\\' && base.back() != L'/') {
+        base.push_back(L'\\');
+    }
+    base += child;
+    return base;
+}
+
+std::wstring readEnvVar(const wchar_t* name) {
+    const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0) return {};
+    std::wstring buf(static_cast<size_t>(needed), L'\0');
+    const DWORD written = GetEnvironmentVariableW(name, buf.data(), needed);
+    if (written == 0 || written >= needed) return {};
+    buf.resize(static_cast<size_t>(written));
+    return buf;
+}
+
+bool startsWithPathPrefixIgnoreCase(const std::wstring& path, const std::wstring& prefix) {
+    if (prefix.empty() || path.size() < prefix.size()) return false;
+    size_t prefixLen = prefix.size();
+    while (prefixLen > 0 && (prefix[prefixLen - 1] == L'\\' || prefix[prefixLen - 1] == L'/')) {
+        --prefixLen;
+    }
+    if (prefixLen == 0 || path.size() < prefixLen) return false;
+    for (size_t i = 0; i < prefixLen; ++i) {
+        wchar_t a = path[i];
+        wchar_t b = prefix[i];
+        if (a == L'/') a = L'\\';
+        if (b == L'/') b = L'\\';
+        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
+        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
+        if (a != b) return false;
+    }
+    return path.size() == prefixLen || path[prefixLen] == L'\\' || path[prefixLen] == L'/';
+}
+
+bool ensureParentDirectoryExists(const std::wstring& filePath) {
+    const size_t lastSlash = filePath.find_last_of(L"\\/");
+    if (lastSlash == std::wstring::npos || lastSlash == 0) return true;
+    std::wstring dir = filePath.substr(0, lastSlash);
+    if (dir.size() == 2 && dir[1] == L':') return true;
+
+    const DWORD existing = GetFileAttributesW(dir.c_str());
+    if (existing != INVALID_FILE_ATTRIBUTES && (existing & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return true;
+    }
+
+    size_t start = 0;
+    if (dir.size() >= 3 && dir[1] == L':' && (dir[2] == L'\\' || dir[2] == L'/')) {
+        start = 3;
+    } else if (dir.size() >= 2 && (dir[0] == L'\\' || dir[0] == L'/') && (dir[1] == L'\\' || dir[1] == L'/')) {
+        // UNC path \\server\share\...
+        size_t sep = dir.find_first_of(L"\\/", 2);
+        if (sep == std::wstring::npos) return true;
+        sep = dir.find_first_of(L"\\/", sep + 1);
+        if (sep == std::wstring::npos) return true;
+        start = sep + 1;
+    }
+
+    for (size_t i = start; i <= dir.size(); ++i) {
+        if (i == dir.size() || dir[i] == L'\\' || dir[i] == L'/') {
+            if (i > start) {
+                std::wstring sub = dir.substr(0, i);
+                if (!CreateDirectoryW(sub.c_str(), nullptr)) {
+                    const DWORD err = GetLastError();
+                    if (err != ERROR_ALREADY_EXISTS) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool detectInstalledMode(const std::wstring& exeDir) {
+    const std::wstring uninstallerPath = joinPath(exeDir, L"uninstall.exe");
+    const DWORD attrs = GetFileAttributesW(uninstallerPath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return true;
+    }
+    const std::wstring pf = readEnvVar(L"ProgramFiles");
+    if (!pf.empty() && startsWithPathPrefixIgnoreCase(exeDir, pf)) {
+        return true;
+    }
+    const std::wstring pf86 = readEnvVar(L"ProgramFiles(x86)");
+    if (!pf86.empty() && startsWithPathPrefixIgnoreCase(exeDir, pf86)) {
+        return true;
+    }
+    return false;
+}
+
+std::wstring readRoamingAppDataDir() {
+    std::wstring appData = readEnvVar(L"APPDATA");
+    if (!appData.empty()) return appData;
+    std::wstring profile = readEnvVar(L"USERPROFILE");
+    if (!profile.empty()) {
+        return joinPath(std::move(profile), L"AppData\\Roaming");
+    }
+    return {};
+}
+
 } // namespace
 
 // 全局内置快捷键规格表：采用 Obsidian 风格默认键位，分为文件与标签、视图与外观、
@@ -928,8 +1031,13 @@ bool HotkeyManager::loadFromFile(const std::wstring& path) {
     return loadFromJson(content);
 }
 
-// 原子保存快捷键配置：先写入同目录 .tmp 临时文件并 FlushFileBuffers 落盘，再通过 MoveFileExW 替换目标文件。
+// 原子保存快捷键配置：先确保父目录存在，再写入同目录 .tmp 临时文件并 FlushFileBuffers 落盘，最后通过 MoveFileExW 替换目标文件。
 bool HotkeyManager::saveToFile(const std::wstring& path, std::wstring* errorOut) const {
+    if (!ensureParentDirectoryExists(path)) {
+        if (errorOut) *errorOut = formatWinError(GetLastError());
+        return false;
+    }
+
     const std::string json = toJson();
     const std::wstring tempPath = path + L".tmp";
 
@@ -991,13 +1099,20 @@ std::wstring executableDirectory() {
     return buf.substr(0, slash);
 }
 
-std::wstring defaultHotkeysFilePath() {
-    std::wstring dir = executableDirectory();
-    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') {
-        dir.push_back(L'\\');
+std::wstring resolveHotkeysFilePath(
+    const std::wstring& exeDir,
+    const std::wstring& roamingAppDataDir,
+    bool installedMode) {
+    if (installedMode && !roamingAppDataDir.empty()) {
+        return joinPath(joinPath(roamingAppDataDir, L"Edit Markdown"), L"hotkeys.json");
     }
-    dir += L"hotkeys.json";
-    return dir;
+    return joinPath(exeDir, L"hotkeys.json");
+}
+
+std::wstring defaultHotkeysFilePath() {
+    const std::wstring exeDir = executableDirectory();
+    const bool installed = detectInstalledMode(exeDir);
+    return resolveHotkeysFilePath(exeDir, installed ? readRoamingAppDataDir() : std::wstring{}, installed);
 }
 
 } // namespace moying

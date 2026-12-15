@@ -492,7 +492,7 @@ void drawTextInternal(HDC dc, const RECT& r, std::wstring_view text, HFONT font,
 }
 
 void loadSystemFontInfo() {
-    const std::wstring face = readSystemDefaultFontFamily();
+    const std::wstring& face = systemDefaultFontFamilyCached();
     wcsncpy_s(g_systemFontFace, LF_FACESIZE, face.c_str(), _TRUNCATE);
     const std::wstring locale = readSystemDefaultLocaleName();
     wcsncpy_s(g_systemLocale, LOCALE_NAME_MAX_LENGTH, locale.c_str(), _TRUNCATE);
@@ -604,18 +604,18 @@ void CachedBuffer::reset() {
     activeDirtyRect_ = RECT{0, 0, 0, 0};
 }
 
-// 开始一帧离屏绘制：按 128px 步进按需扩容/缩容 DIB，并同步设置 GDI 与 GDI+ 的脏区裁剪
+// 开始一帧离屏绘制：按 64px 步进按需扩容/缩容 DIB，并同步设置 GDI 与 GDI+ 的脏区裁剪
 HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware, HRGN updateRgn) {
     const int reqW = std::max(1, width);
     const int reqH = std::max(1, height);
     const bool needAlloc = !memDc_ || !bitmap_ || alphaAware != alphaAware_ || reqW > capW_ || reqH > capH_ ||
-        (capW_ > 1024 && reqW * 2 < capW_) || (capH_ > 1024 && reqH * 2 < capH_);
+        (capW_ > 512 && reqW * 3 < capW_ * 2) || (capH_ > 512 && reqH * 3 < capH_ * 2);
     if (needAlloc) {
         reset();
         memDc_ = CreateCompatibleDC(targetDc);
         if (memDc_) {
-            const int allocW = ((reqW + 127) / 128) * 128;
-            const int allocH = ((reqH + 127) / 128) * 128;
+            const int allocW = ((reqW + 63) / 64) * 64;
+            const int allocH = ((reqH + 63) / 64) * 64;
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             bmi.bmiHeader.biWidth = allocW;
@@ -1002,130 +1002,49 @@ bool CachedBuffer::blitSubRectTo(HDC destDc, int destX, int destY, int srcX, int
     return BitBlt(destDc, destX, destY, w, h, memDc_, srcX, srcY, SRCCOPY) != FALSE;
 }
 
-// 3-pass 分离滑动窗口均值滤波逼近精确二维高斯模糊（O(W*H) 与半径无关，边缘钳位无黑边），
-// 可选叠加轻度毛玻璃饱和度提亮（vibrancy > 1）以还原 Apple 风格通透毛玻璃质感。
-void CachedBuffer::applyGaussianBlur(int w, int h, float sigma, float vibrancy) {
-    if (!bits_ || capW_ <= 0 || capH_ <= 0) return;
-    const int bw = std::min(w, capW_);
-    const int bh = std::min(h, capH_);
-    if (bw <= 0 || bh <= 0) return;
-    GdiFlush();
+void CachedBuffer::blendTextScratch(const RECT& dstRect, int srcW, int srcH, const uint32_t* srcPixels,
+    int srcStride, COLORREF color, BYTE alpha, bool darkText, uint32_t bgFill) {
+    if (!bits_ || !srcPixels || capW_ <= 0 || capH_ <= 0 || srcW <= 0 || srcH <= 0 || alpha == 0) return;
+    const int x0 = std::max<int>({static_cast<int>(dstRect.left), static_cast<int>(activeDirtyRect_.left), 0});
+    const int y0 = std::max<int>({static_cast<int>(dstRect.top), static_cast<int>(activeDirtyRect_.top), 0});
+    const int x1 = std::min<int>({static_cast<int>(dstRect.right), static_cast<int>(activeDirtyRect_.right),
+        static_cast<int>(dstRect.left) + srcW, capW_});
+    const int y1 = std::min<int>({static_cast<int>(dstRect.bottom), static_cast<int>(activeDirtyRect_.bottom),
+        static_cast<int>(dstRect.top) + srcH, capH_});
+    if (x1 <= x0 || y1 <= y0) return;
 
-    auto* pixels = static_cast<uint32_t*>(bits_);
-    if (bw <= 1 || bh <= 1 || sigma < 0.3f) {
-        for (int y = 0; y < bh; ++y) {
-            uint32_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
-            for (int x = 0; x < bw; ++x) row[x] |= 0xFF000000u;
-        }
-        return;
-    }
+    const uint32_t cr = GetRValue(color);
+    const uint32_t cg = GetGValue(color);
+    const uint32_t cb = GetBValue(color);
+    const uint32_t opaquePx = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+    auto* dstPixels = static_cast<uint32_t*>(bits_);
+    const int srcOffX = x0 - static_cast<int>(dstRect.left);
+    const int countX = x1 - x0;
 
-    const double s2 = static_cast<double>(sigma) * static_cast<double>(sigma);
-    const double wIdeal = std::sqrt((12.0 * s2 / 3.0) + 1.0);
-    int wl = static_cast<int>(std::floor(wIdeal));
-    if ((wl & 1) == 0) --wl;
-    if (wl < 1) wl = 1;
-    const int wu = wl + 2;
-    const double mIdeal = (12.0 * s2 - 3.0 * wl * wl - 12.0 * wl - 9.0) / (-4.0 * wl - 4.0);
-    const int m = std::clamp(static_cast<int>(std::lround(mIdeal)), 0, 3);
-    const int radii[3] = {
-        (m >= 1 ? wl : wu) / 2,
-        (m >= 2 ? wl : wu) / 2,
-        (m >= 3 ? wl : wu) / 2,
-    };
-
-    const size_t total = static_cast<size_t>(bw) * static_cast<size_t>(bh);
-    if (blurScratchA_.size() < total) blurScratchA_.resize(total);
-    if (blurScratchB_.size() < total) blurScratchB_.resize(total);
-    std::vector<uint32_t>& bufA = blurScratchA_;
-    std::vector<uint32_t>& bufB = blurScratchB_;
-    for (int y = 0; y < bh; ++y) {
-        const uint32_t* srcRow = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
-        uint32_t* dstRow = bufA.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
-        for (int x = 0; x < bw; ++x) {
-            dstRow[x] = srcRow[x] | 0xFF000000u;
-        }
-    }
-
-    for (int pass = 0; pass < 3; ++pass) {
-        const int r = radii[pass];
-        if (r <= 0) continue;
-        const int diam = r * 2 + 1;
-        const int half = diam / 2;
-
-        // Horizontal pass: bufA -> bufB
-        for (int y = 0; y < bh; ++y) {
-            const uint32_t* srcRow = bufA.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
-            uint32_t* dstRow = bufB.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
-            const uint32_t first = srcRow[0];
-            int sumB = static_cast<int>(first & 0xFFu) * (r + 1);
-            int sumG = static_cast<int>((first >> 8) & 0xFFu) * (r + 1);
-            int sumR = static_cast<int>((first >> 16) & 0xFFu) * (r + 1);
-            for (int i = 1; i <= r; ++i) {
-                const uint32_t px = srcRow[std::min(i, bw - 1)];
-                sumB += static_cast<int>(px & 0xFFu);
-                sumG += static_cast<int>((px >> 8) & 0xFFu);
-                sumR += static_cast<int>((px >> 16) & 0xFFu);
+    for (int y = y0; y < y1; ++y) {
+        const uint32_t* sRow = srcPixels +
+            static_cast<size_t>(y - static_cast<int>(dstRect.top)) * static_cast<size_t>(srcStride) + srcOffX;
+        uint32_t* dRow = dstPixels + static_cast<size_t>(y) * static_cast<size_t>(capW_) + x0;
+        for (int col = 0; col < countX; ++col) {
+            const uint32_t v = sRow[col] & 0x00FFFFFFu;
+            if (v == bgFill) continue;
+            const uint32_t b = v & 0xFFu;
+            const uint32_t g = (v >> 8) & 0xFFu;
+            const uint32_t rr = (v >> 16) & 0xFFu;
+            const uint32_t luma = (77u * rr + 150u * g + 29u * b + 128u) >> 8;
+            uint32_t a = darkText ? (255u - luma) : luma;
+            if (alpha < 255u) {
+                a = (a * static_cast<uint32_t>(alpha) + 127u) / 255u;
             }
-            for (int x = 0; x < bw; ++x) {
-                const uint32_t b = static_cast<uint32_t>((sumB + half) / diam);
-                const uint32_t g = static_cast<uint32_t>((sumG + half) / diam);
-                const uint32_t rv = static_cast<uint32_t>((sumR + half) / diam);
-                dstRow[x] = 0xFF000000u | (rv << 16) | (g << 8) | b;
-
-                const uint32_t outPx = srcRow[std::clamp(x - r, 0, bw - 1)];
-                const uint32_t inPx = srcRow[std::clamp(x + 1 + r, 0, bw - 1)];
-                sumB += static_cast<int>(inPx & 0xFFu) - static_cast<int>(outPx & 0xFFu);
-                sumG += static_cast<int>((inPx >> 8) & 0xFFu) - static_cast<int>((outPx >> 8) & 0xFFu);
-                sumR += static_cast<int>((inPx >> 16) & 0xFFu) - static_cast<int>((outPx >> 16) & 0xFFu);
-            }
-        }
-
-        // Vertical pass: bufB -> bufA
-        for (int x = 0; x < bw; ++x) {
-            const uint32_t first = bufB[static_cast<size_t>(x)];
-            int sumB = static_cast<int>(first & 0xFFu) * (r + 1);
-            int sumG = static_cast<int>((first >> 8) & 0xFFu) * (r + 1);
-            int sumR = static_cast<int>((first >> 16) & 0xFFu) * (r + 1);
-            for (int i = 1; i <= r; ++i) {
-                const uint32_t px = bufB[static_cast<size_t>(std::min(i, bh - 1)) * static_cast<size_t>(bw) + static_cast<size_t>(x)];
-                sumB += static_cast<int>(px & 0xFFu);
-                sumG += static_cast<int>((px >> 8) & 0xFFu);
-                sumR += static_cast<int>((px >> 16) & 0xFFu);
-            }
-            for (int y = 0; y < bh; ++y) {
-                const uint32_t b = static_cast<uint32_t>((sumB + half) / diam);
-                const uint32_t g = static_cast<uint32_t>((sumG + half) / diam);
-                const uint32_t rv = static_cast<uint32_t>((sumR + half) / diam);
-                bufA[static_cast<size_t>(y) * static_cast<size_t>(bw) + static_cast<size_t>(x)] =
-                    0xFF000000u | (rv << 16) | (g << 8) | b;
-
-                const uint32_t outPx = bufB[static_cast<size_t>(std::clamp(y - r, 0, bh - 1)) * static_cast<size_t>(bw) + static_cast<size_t>(x)];
-                const uint32_t inPx = bufB[static_cast<size_t>(std::clamp(y + 1 + r, 0, bh - 1)) * static_cast<size_t>(bw) + static_cast<size_t>(x)];
-                sumB += static_cast<int>(inPx & 0xFFu) - static_cast<int>(outPx & 0xFFu);
-                sumG += static_cast<int>((inPx >> 8) & 0xFFu) - static_cast<int>((outPx >> 8) & 0xFFu);
-                sumR += static_cast<int>((inPx >> 16) & 0xFFu) - static_cast<int>((outPx >> 16) & 0xFFu);
-            }
-        }
-    }
-
-    const bool boostSat = std::abs(vibrancy - 1.0f) > 0.01f;
-    for (int y = 0; y < bh; ++y) {
-        const uint32_t* srcRow = bufA.data() + static_cast<size_t>(y) * static_cast<size_t>(bw);
-        uint32_t* dstRow = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
-        if (!boostSat) {
-            for (int x = 0; x < bw; ++x) dstRow[x] = srcRow[x];
-        } else {
-            for (int x = 0; x < bw; ++x) {
-                const uint32_t px = srcRow[x];
-                const float b = static_cast<float>(px & 0xFFu);
-                const float g = static_cast<float>((px >> 8) & 0xFFu);
-                const float r = static_cast<float>((px >> 16) & 0xFFu);
-                const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
-                const uint32_t nr = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(luma + (r - luma) * vibrancy)), 0, 255));
-                const uint32_t ng = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(luma + (g - luma) * vibrancy)), 0, 255));
-                const uint32_t nb = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(luma + (b - luma) * vibrancy)), 0, 255));
-                dstRow[x] = 0xFF000000u | (nr << 16) | (ng << 8) | nb;
+            if (a == 0u) continue;
+            if (a == 255u) {
+                dRow[col] = opaquePx;
+            } else {
+                const uint32_t pr = (cr * a + 127u) / 255u;
+                const uint32_t pg = (cg * a + 127u) / 255u;
+                const uint32_t pb = (cb * a + 127u) / 255u;
+                const uint32_t s = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                dRow[col] = blendPremulOverPixel(s, dRow[col], 255u - a);
             }
         }
     }
@@ -1201,6 +1120,7 @@ ScopedClip::~ScopedClip() {
 // ----------------------------------------------------------------------------
 
 void refreshSystemDefaultFont() {
+    refreshSystemDefaultFontCache();
     loadSystemFontInfo();
     clearCompanionCjkFonts();
 }
@@ -1323,6 +1243,37 @@ void fillSolid(HDC dc, const RECT& r, COLORREF color) {
     const COLORREF prev = SetBkColor(dc, color);
     ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &r, nullptr, 0, nullptr);
     SetBkColor(dc, prev);
+}
+
+bool fillSolidOpaque(HDC dc, const RECT& r, COLORREF color) {
+    if (!dc || r.right <= r.left || r.bottom <= r.top) return false;
+    HDC memDc = CreateCompatibleDC(dc);
+    if (!memDc) return false;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = 1;
+    bmi.bmiHeader.biHeight = -1;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    bool ok = false;
+    if (bmp && bits) {
+        *static_cast<uint32_t*>(bits) = 0xFF000000u |
+            (static_cast<uint32_t>(GetRValue(color)) << 16) |
+            (static_cast<uint32_t>(GetGValue(color)) << 8) |
+            static_cast<uint32_t>(GetBValue(color));
+        HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+        const int prevMode = SetStretchBltMode(dc, COLORONCOLOR);
+        ok = (StretchBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+            memDc, 0, 0, 1, 1, SRCCOPY) != FALSE);
+        if (prevMode != 0) SetStretchBltMode(dc, prevMode);
+        SelectObject(memDc, oldBmp);
+    }
+    if (bmp) DeleteObject(bmp);
+    DeleteDC(memDc);
+    return ok;
 }
 
 void fillSolidAlpha(HDC dc, const RECT& r, COLORREF color, BYTE alpha) {
@@ -1700,96 +1651,8 @@ void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COL
     g.DrawPath(&rimPen, &cardPath);
 }
 
-// 绘制应用内实时高斯模糊毛玻璃浮层：先绘多层柔和环境投影，再以 TextureBrush 按连续曲率圆角抗锯齿裁切模糊背板，
-// 叠加半透明毛玻璃色调、顶部镜面高光渐变、内圈亮边与外圈细描边；
-// glassMix 在收起态主色竖线（0）与展开态通透毛玻璃（1）之间平滑插值阴影、高光与内描边。
-void drawFrostedGlassSurface(HDC dc, const RECT& r, float radius,
-    const CachedBuffer* blurredBackdrop, float backdropOriginX, float backdropOriginY,
-    COLORREF tintColor, BYTE tintAlpha, COLORREF outline, bool dark, int dpi,
-    float glassMix, COLORREF shadowTint) {
-    const float w = static_cast<float>(r.right - r.left);
-    const float h = static_cast<float>(r.bottom - r.top);
-    if (w <= 2.0f || h <= 2.0f) return;
-
-    const float gMix = std::clamp(glassMix, 0.0f, 1.0f);
-    const float rad = std::min(radius, std::min(w, h) * 0.5f);
-    const float x = static_cast<float>(r.left);
-    const float y = static_cast<float>(r.top);
-    const float s = static_cast<float>(std::max(96, dpi)) / 96.0f;
-
-    ScopedGraphics sg(dc);
-    Gdiplus::Graphics& g = sg.get();
-
-    // Multi-layered soft floating drop shadow (blends from primary-tinted pill shadow to neutral glass ambient shadow)
-    const COLORREF baseShadow = dark ? RGB(0, 0, 0) : RGB(15, 23, 42);
-    const COLORREF effShadow = blendColor(shadowTint, baseShadow, gMix);
-    const float spreadScale = 0.55f + 0.45f * gMix;
-    const float offsetScale = 0.60f + 0.40f * gMix;
-    const struct ShadowLayer {
-        float offsetY;
-        float spread;
-        BYTE alpha;
-    } layers[] = {
-        {3.5f * s * offsetScale, 3.0f * s * spreadScale, static_cast<BYTE>(dark ? 26 : 12)},
-        {1.8f * s * offsetScale, 1.2f * s * spreadScale, static_cast<BYTE>(dark ? 36 : 18)},
-        {0.6f * s * offsetScale, 0.0f,                   static_cast<BYTE>(dark ? 44 : 22)},
-    };
-    for (const auto& ly : layers) {
-        Gdiplus::GraphicsPath sp;
-        buildRoundRectPath(sp, x - ly.spread, y + ly.offsetY - ly.spread * 0.4f,
-            w + ly.spread * 2.0f, h + ly.spread * 1.4f, rad + ly.spread);
-        Gdiplus::SolidBrush sb(toGdip(effShadow, ly.alpha));
-        g.FillPath(&sb, &sp);
-    }
-
-    const float cr = std::max(0.5f, rad - 0.5f);
-    Gdiplus::GraphicsPath cardPath;
-    buildRoundRectPath(cardPath, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, cr);
-
-    // 1. Clipped Gaussian-blurred underlying app content via anti-aliased TextureBrush
-    if (tintAlpha < 255 && blurredBackdrop) {
-        if (auto* bmp = static_cast<Gdiplus::Bitmap*>(blurredBackdrop->gdipBitmap())) {
-            Gdiplus::TextureBrush texBrush(bmp, Gdiplus::WrapModeClamp);
-            texBrush.TranslateTransform(backdropOriginX, backdropOriginY);
-            g.FillPath(&texBrush, &cardPath);
-        }
-    }
-
-    // 2. Translucent frosted glass tint (or rich solid primary fill when collapsed)
-    if (tintAlpha > 0) {
-        Gdiplus::SolidBrush tintBrush(toGdip(tintColor, tintAlpha));
-        g.FillPath(&tintBrush, &cardPath);
-    }
-
-    // 3. Subtle vertical top-down sheen highlight
-    {
-        const BYTE sheenTopA = static_cast<BYTE>(std::lround(
-            (dark ? (18.0f + 12.0f * gMix) : (32.0f + 32.0f * gMix))));
-        const BYTE sheenBotA = static_cast<BYTE>(std::lround(dark ? 0.0f : (4.0f * gMix)));
-        Gdiplus::LinearGradientBrush sheen(
-            Gdiplus::PointF(x, y),
-            Gdiplus::PointF(x, y + h),
-            Gdiplus::Color(sheenTopA, 255, 255, 255),
-            Gdiplus::Color(sheenBotA, 255, 255, 255));
-        g.FillPath(&sheen, &cardPath);
-    }
-
-    // 4. Inner luminous glass specular bevel (fades in as pill expands into frosted glass island)
-    if (w > 8.0f && h > 8.0f && gMix > 0.04f) {
-        const BYTE innerAlpha = static_cast<BYTE>(std::lround((dark ? 42.0f : 156.0f) * gMix));
-        if (innerAlpha > 0) {
-            Gdiplus::GraphicsPath innerRim;
-            buildRoundRectPath(innerRim, x + 1.5f, y + 1.5f, w - 3.0f, h - 3.0f, std::max(0.5f, cr - 1.0f));
-            Gdiplus::Pen innerPen(Gdiplus::Color(innerAlpha, 255, 255, 255), 1.0f);
-            g.DrawPath(&innerPen, &innerRim);
-        }
-    }
-
-    // 5. Crisp hairline outer border (harmonized with primary color when collapsed, frosted rim when expanded)
-    const BYTE rimAlpha = static_cast<BYTE>(std::lround((dark ? 118.0f : 128.0f) * (0.76f + 0.24f * gMix)));
-    const COLORREF rimCol = (dark && gMix > 0.01f) ? blendColor(outline, RGB(255, 255, 255), 0.24f * gMix) : outline;
-    Gdiplus::Pen rimPen(toGdip(rimCol, rimAlpha), 1.0f);
-    g.DrawPath(&rimPen, &cardPath);
+void trimScratchBuffers() {
+    t_textScratch.reset();
 }
 
 // ----------------------------------------------------------------------------
@@ -2411,6 +2274,10 @@ void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color
             drawTextInternal(sdc, localRc, text, font, format, useUiMixedFonts);
             GdiFlush();
 
+            if (dc == t_activeDc && t_activeBuffer && t_activeClipDepth == 0 && t_activeBuffer->canDirectPixelWrite()) {
+                t_activeBuffer->blendTextScratch(r, rw, rh, pixels, stride, color, alpha, darkText, bgFill);
+                return;
+            }
             for (int row = 0; row < rh; ++row) {
                 uint32_t* pxRow = pixels + static_cast<size_t>(row) * static_cast<size_t>(stride);
                 for (int col = 0; col < rw; ++col) {

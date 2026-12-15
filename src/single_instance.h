@@ -20,14 +20,18 @@ inline constexpr wchar_t kPrimaryWindowClass[] = L"MoyingPixelWindow";
 struct LaunchRequest {
     std::vector<std::wstring> files;
     bool forceNewWindow = false;
+    bool profileStartup = false;
 };
 
-// 将单个命令行路径规范化为完整绝对路径（文件存在时同时展开 8.3 短路径）。
-std::wstring resolveLaunchFilePath(std::wstring_view rawPath);
+// 将单个命令行路径规范化为完整绝对路径（expandLongPath 为 true 且文件存在时展开 8.3 短路径）。
+std::wstring resolveLaunchFilePath(std::wstring_view rawPath, bool expandLongPath = true);
 
 // 解析启动参数（不含程序路径 argv[0]）：
-// 支持 `--new-window`（强制新开窗口）与 `--`（终止选项解析，后续参数均按文件路径处理）。
-LaunchRequest parseLaunchArguments(const std::vector<std::wstring>& args, bool resolveFullPaths = true);
+// 支持 `--new-window`（强制新开窗口）、`--profile-startup`（冷启动诊断埋点）与 `--`（终止选项解析，后续参数均按文件路径处理）。
+LaunchRequest parseLaunchArguments(
+    const std::vector<std::wstring>& args,
+    bool resolveFullPaths = true,
+    bool expandLongPaths = false);
 
 // 将文件路径列表编码为带版本号与长度前缀的二进制负载，用于 WM_COPYDATA 跨进程投递。
 // 允许空列表（表示仅激活并置前已有窗口）。

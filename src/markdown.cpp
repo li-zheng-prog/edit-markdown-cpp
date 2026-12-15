@@ -317,10 +317,10 @@ void paintInlineSpans(
 
 } // namespace
 
-// 对整篇 Markdown 源码生成逐字节样式数组（供 Scintilla/编辑器着色使用）
-std::vector<unsigned char> highlight(std::string_view source) {
-    std::vector<unsigned char> styles(source.size(), Normal);
-    if (source.empty()) return styles;
+// 对整篇 Markdown 源码生成逐字节样式数组（原地写入 outStyles 以复用高水位容量）
+void highlightInto(std::string_view source, std::vector<unsigned char>& styles) {
+    styles.assign(source.size(), Normal);
+    if (source.empty()) return;
 
     // Split into lines with exact byte ranges
     std::vector<LineSlice> lines;
@@ -674,7 +674,11 @@ std::vector<unsigned char> highlight(std::string_view source) {
 
         prevBlankOrIndentedCode = false;
     }
+}
 
+std::vector<unsigned char> highlight(std::string_view source) {
+    std::vector<unsigned char> styles;
+    highlightInto(source, styles);
     return styles;
 }
 

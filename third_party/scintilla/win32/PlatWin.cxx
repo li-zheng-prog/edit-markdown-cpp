@@ -3092,7 +3092,7 @@ public:
 		}
 
 		D2D1_RENDER_TARGET_PROPERTIES drtp {};
-		drtp.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+		drtp.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
 		drtp.usage = D2D1_RENDER_TARGET_USAGE_NONE;
 		drtp.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
 		drtp.dpiX = 96.f;
@@ -3678,7 +3678,7 @@ void ListBoxX::Draw(DRAWITEMSTRUCT *pDrawItem) {
 			} else {
 #if defined(USE_D2D)
 				const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-					D2D1_RENDER_TARGET_TYPE_DEFAULT,
+					D2D1_RENDER_TARGET_TYPE_SOFTWARE,
 					D2D1::PixelFormat(
 						DXGI_FORMAT_B8G8R8A8_UNORM,
 						D2D1_ALPHA_MODE_IGNORE),

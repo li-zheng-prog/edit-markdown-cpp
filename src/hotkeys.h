@@ -169,7 +169,15 @@ private:
 // Returns the directory containing the running executable (installation directory).
 std::wstring executableDirectory();
 
-// Returns `<install_dir>\hotkeys.json`.
+// Resolves `hotkeys.json` path: installed builds store user bindings under
+// `<roamingAppDataDir>\Edit Markdown\hotkeys.json` (writable without admin privileges),
+// while portable builds keep `<exeDir>\hotkeys.json` beside the executable.
+std::wstring resolveHotkeysFilePath(
+    const std::wstring& exeDir,
+    const std::wstring& roamingAppDataDir,
+    bool installedMode);
+
+// Returns the active `hotkeys.json` path for the current process (installed or portable).
 std::wstring defaultHotkeysFilePath();
 
 } // namespace moying

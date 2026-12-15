@@ -78,6 +78,24 @@ inline constexpr double previewRatioFromLeftPaneRatio(PreviewPosition previewPos
     return (previewPos == PreviewPosition::Left) ? clamped : (1.0 - clamped);
 }
 
+// 单个工作区窗格右侧滚动进度条轨道的水平区间及内容区右内边距（像素）
+struct PaneScrollGutterLayout {
+    int trackLeft = 0;
+    int trackRight = 0;
+    int contentRightPad = 0;
+};
+
+// 计算窗格右侧滚动条轨道区间：贴外边时紧邻卡片右缘；贴中缝且可拖拽分栏时避开分栏拖拽热区 splitHitHalf，避免命中冲突与滑块遮挡。
+inline constexpr PaneScrollGutterLayout computePaneScrollGutter(
+    int paneRight, int scrollGutterW, int outerRightInset, int splitHitHalf, bool atSplitSeam, bool splitDraggable) {
+    const int safeOuter = (outerRightInset > 0) ? outerRightInset : 1;
+    const int trackW = (scrollGutterW - safeOuter > 1) ? (scrollGutterW - safeOuter) : 1;
+    const int rightMargin = (atSplitSeam && splitDraggable && splitHitHalf > safeOuter) ? splitHitHalf : safeOuter;
+    const int trackRight = paneRight - rightMargin;
+    const int trackLeft = trackRight - trackW;
+    return PaneScrollGutterLayout{trackLeft, trackRight, paneRight - trackLeft};
+}
+
 // 预设强调色方案及其三分区色板预览颜色
 struct AccentPreset {
     const wchar_t* name;

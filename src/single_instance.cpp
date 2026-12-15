@@ -60,7 +60,7 @@ BOOL CALLBACK enumPrimaryWindowsProc(HWND hwnd, LPARAM lParam) {
 
 } // namespace
 
-std::wstring resolveLaunchFilePath(std::wstring_view rawPath) {
+std::wstring resolveLaunchFilePath(std::wstring_view rawPath, bool expandLongPath) {
     if (rawPath.empty()) return {};
 
     std::wstring input(rawPath);
@@ -76,20 +76,25 @@ std::wstring resolveLaunchFilePath(std::wstring_view rawPath) {
         }
     }
 
-    const DWORD longNeeded = GetLongPathNameW(full.c_str(), nullptr, 0);
-    if (longNeeded > 0) {
-        std::wstring longBuf(static_cast<size_t>(longNeeded), L'\0');
-        const DWORD longWritten = GetLongPathNameW(full.c_str(), longBuf.data(), longNeeded);
-        if (longWritten > 0 && longWritten < longNeeded) {
-            longBuf.resize(static_cast<size_t>(longWritten));
-            full = std::move(longBuf);
+    if (expandLongPath) {
+        const DWORD longNeeded = GetLongPathNameW(full.c_str(), nullptr, 0);
+        if (longNeeded > 0) {
+            std::wstring longBuf(static_cast<size_t>(longNeeded), L'\0');
+            const DWORD longWritten = GetLongPathNameW(full.c_str(), longBuf.data(), longNeeded);
+            if (longWritten > 0 && longWritten < longNeeded) {
+                longBuf.resize(static_cast<size_t>(longWritten));
+                full = std::move(longBuf);
+            }
         }
     }
 
     return full;
 }
 
-LaunchRequest parseLaunchArguments(const std::vector<std::wstring>& args, bool resolveFullPaths) {
+LaunchRequest parseLaunchArguments(
+    const std::vector<std::wstring>& args,
+    bool resolveFullPaths,
+    bool expandLongPaths) {
     LaunchRequest req{};
     bool optionsEnded = false;
 
@@ -105,9 +110,13 @@ LaunchRequest parseLaunchArguments(const std::vector<std::wstring>& args, bool r
                 req.forceNewWindow = true;
                 continue;
             }
+            if (equalsIgnoreCaseAscii(arg, L"--profile-startup")) {
+                req.profileStartup = true;
+                continue;
+            }
         }
 
-        std::wstring path = resolveFullPaths ? resolveLaunchFilePath(arg) : arg;
+        std::wstring path = resolveFullPaths ? resolveLaunchFilePath(arg, expandLongPaths) : arg;
         if (!path.empty()) {
             req.files.push_back(std::move(path));
         }
@@ -285,9 +294,21 @@ bool forwardLaunchToExistingInstance(
     ctx.className = targetWindowClass;
     ctx.selfPid = GetCurrentProcessId();
     EnumWindows(enumPrimaryWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.windows.empty()) {
+        return false;
+    }
+
+    // 确认存在可转发的目标实例后，再按需展开 8.3 长路径，避免无已有实例时的冷启动建窗前磁盘元数据 I/O
+    std::vector<std::wstring> canonicalFiles;
+    canonicalFiles.reserve(files.size());
+    for (const auto& f : files) {
+        if (!f.empty()) {
+            canonicalFiles.push_back(resolveLaunchFilePath(f, /*expandLongPath=*/true));
+        }
+    }
 
     for (HWND hwnd : ctx.windows) {
-        if (sendOpenFilesToWindow(hwnd, files, timeoutMs)) {
+        if (sendOpenFilesToWindow(hwnd, canonicalFiles, timeoutMs)) {
             return true;
         }
     }

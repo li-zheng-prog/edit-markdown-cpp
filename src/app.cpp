@@ -8,11 +8,13 @@
 // ============================================================================
 
 #include "app.h"
+#include "dx_loader.h"
 #include "math_render.h"
 #include "pixel_dialog.h"
 #include "syntax.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <cstring>
@@ -23,6 +25,12 @@
 #include <shobjidl.h>
 #include <uxtheme.h>
 #include <windowsx.h>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#define MOYING_APP_HAS_SSE2 1
+#else
+#define MOYING_APP_HAS_SSE2 0
+#endif
 #include "Scintilla.h"
 
 namespace moying {
@@ -123,6 +131,16 @@ constexpr UINT ID_HK_RESOLVE_BASE = 3700; // + HotkeyAction index
 // 自定义消息与动画/节流定时器 ID
 constexpr UINT WM_REFRESH_THEME = WM_APP + 1;
 constexpr UINT WM_OPEN_EXTERNAL_FILES = WM_APP + 2;
+constexpr UINT WM_APPLY_BACKDROP = WM_APP + 3;
+constexpr UINT WM_DEFERRED_STARTUP = WM_APP + 4;
+constexpr UINT WM_APPBAR_EDGE_READY = WM_APP + 5;
+constexpr UINT WM_FONT_VERIFY_READY = WM_APP + 6;
+constexpr UINT WM_STARTUP_FILE_READY = WM_APP + 7;
+constexpr UINT WM_STARTUP_PREVIEW_READY = WM_APP + 8;
+constexpr UINT WM_HOTKEYS_LOADED = WM_APP + 9;
+constexpr UINT WM_STARTUP_FILES_DONE = WM_APP + 10;
+constexpr UINT SCI_WIN_SET_OPAQUE_ALPHA = WM_APP + 0x201;
+constexpr UINT SCI_WIN_INIT_DRAGDROP = WM_APP + 0x202;
 constexpr UINT_PTR TIMER_TOAST = 101;
 constexpr UINT_PTR TIMER_SETTINGS_SCROLL = 102;
 constexpr UINT_PTR TIMER_NAV_ANIM = 103;
@@ -143,10 +161,11 @@ constexpr UINT_PTR TIMER_SYNTAX_ANIM = 117;
 constexpr UINT_PTR TIMER_RAIL_ANIM = 118;
 constexpr UINT_PTR TIMER_RAIL_COLLAPSE = 119;
 constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 121;
-constexpr UINT_PTR TIMER_PREWARM_FONTS = 122;
 constexpr UINT_PTR TIMER_PANE_REVEAL = 123;
 constexpr UINT_PTR TIMER_PREVIEW_POS_ANIM = 124;
 constexpr UINT_PTR TIMER_RAIL_POS_ANIM = 125;
+constexpr UINT_PTR TIMER_RESTYLE_DEBOUNCE = 126;
+constexpr UINT_PTR TIMER_THEME_REFRESH = 127;
 constexpr UINT_PTR kEditorPaintSubclassId = 1;
 constexpr int kMaxPaneRevealRetries = 4;
 
@@ -190,6 +209,7 @@ double qpcSeconds(LONGLONG from, LONGLONG to) {
 }
 
 // DWM 窗口属性常量（兼容不同版本 Windows SDK 头文件）
+constexpr DWORD kDwmCloak = 13; // DWMWA_CLOAK
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
 constexpr DWORD kDwmBorderColor = 34;
@@ -197,7 +217,7 @@ constexpr DWORD kDwmCaptionColor = 35;
 constexpr DWORD kDwmTextColor = 36;
 constexpr DWORD kDwmSystemBackdropType = 38;
 constexpr DWORD kDwmCornerRound = 2;
-constexpr DWORD kDwmBackdropTransientWindow = 3; // Windows 11 native Acrylic backdrop
+constexpr DWORD kDwmBackdropTransientWindow = 3; // DWMSBT_TRANSIENTWINDOW (Windows 11 native Acrylic backdrop)
 constexpr COLORREF kDwmColorDefault = 0xFFFFFFFFu;
 
 constexpr int kPanelGap = 8;
@@ -389,12 +409,16 @@ struct Application::FontPreviewSurface {
 
     bool ensureResources(HDC refDc, int w, int h) {
         if (!d2dFactory) {
-            if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2dFactory)) || !d2dFactory) {
+            if (FAILED(createD2D1FactoryDynamic(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    __uuidof(ID2D1Factory),
+                    nullptr,
+                    reinterpret_cast<void**>(&d2dFactory))) || !d2dFactory) {
                 return false;
             }
         }
         if (!dwriteFactory) {
-            if (FAILED(DWriteCreateFactory(
+            if (FAILED(createDWriteFactoryDynamic(
                     DWRITE_FACTORY_TYPE_SHARED,
                     __uuidof(IDWriteFactory),
                     reinterpret_cast<IUnknown**>(&dwriteFactory))) || !dwriteFactory) {
@@ -403,7 +427,7 @@ struct Application::FontPreviewSurface {
         }
         if (!dcTarget) {
             D2D1_RENDER_TARGET_PROPERTIES props{};
-            props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+            props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
             props.pixelFormat = D2D1_PIXEL_FORMAT{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
             props.dpiX = 96.0f;
             props.dpiY = 96.0f;
@@ -452,9 +476,15 @@ struct Application::FontPreviewSurface {
 // ---------------------------------------------------------------------------
 
 Application::RuntimeGuard::RuntimeGuard(HINSTANCE instance) {
-    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    comInitialized = SUCCEEDED(hr);
+    // 延迟 COM 初始化到 WM_DEFERRED_STARTUP / 文件对话框 / PDF 导出前，避免建窗前触发 COM/RPC。
     scintillaRegistered = (Scintilla_RegisterClasses(instance) != 0);
+}
+
+void Application::RuntimeGuard::ensureCom() {
+    if (!comInitialized) {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        comInitialized = SUCCEEDED(hr);
+    }
 }
 
 Application::RuntimeGuard::~RuntimeGuard() {
@@ -477,8 +507,17 @@ LRESULT Application::sciSend(UINT msg, WPARAM wParam, LPARAM lParam) const {
     return editor_ ? SendMessageW(editor_, msg, wParam, lParam) : 0;
 }
 
-// 载入用户配置、快捷键、调色板与默认动画状态（COM / Scintilla 由 runtime_ 守卫提前初始化）
-Application::Application(HINSTANCE instance) : runtime_(instance), instance_(instance) {
+// 载入用户配置、默认快捷键、调色板与默认动画状态（COM 与 hotkeys.json 磁盘读取延后至首帧之后）
+Application::Application(HINSTANCE instance, bool profileStartup, LONGLONG entryQpc, LONGLONG argsQpc)
+    : runtime_(instance), instance_(instance) {
+    if (profileStartup) {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        startupProfile_.enabled = true;
+        startupProfile_.freq = freq.QuadPart;
+        startupProfile_.tEntry = entryQpc > 0 ? entryQpc : qpcNow();
+        startupProfile_.tArgs = argsQpc > 0 ? argsQpc : startupProfile_.tEntry;
+    }
     settings_ = loadSettings();
     lastEditViewMode_ = (settings_.viewMode == ViewMode::Preview) ? ViewMode::Split : settings_.viewMode;
     railExpanded_ = false;
@@ -488,7 +527,6 @@ Application::Application(HINSTANCE instance) : runtime_(instance), instance_(ins
     syntaxBarAnimPos_ = syntaxBarExpanded_ ? 1.0 : 0.0;
     syntaxBarAnimTarget_ = syntaxBarAnimPos_;
     hotkeysPath_ = defaultHotkeysFilePath();
-    hotkeys_.loadFromFile(hotkeysPath_);
     splitRatio_ = std::clamp(settings_.splitPercent / 100.0, 0.20, 0.80);
     fontSliderVisualT_ = std::clamp((static_cast<double>(settings_.fontSizePt) - 10.0) / 10.0, 0.0, 1.0);
     fontSliderTargetT_ = fontSliderVisualT_;
@@ -513,8 +551,11 @@ Application::Application(HINSTANCE instance) : runtime_(instance), instance_(ins
     lineWidthSwitchAnim_.pos = settings_.limitLineWidth ? 1.0 : 0.0;
     lineWidthSwitchAnim_.target = lineWidthSwitchAnim_.pos;
     palette_ = buildPaletteForSettings(settings_);
-    updateResolvedFonts();
-    loadAppIcons(GetDpiForSystem());
+    resolvedFonts_ = resolveFontConfigFast(settings_.fonts);
+    px::setGlobalUiFonts(resolvedFonts_.zh, resolvedFonts_.en);
+    if (startupProfile_.enabled) {
+        startupProfile_.tCtor = qpcNow();
+    }
 }
 
 // 按当前 DPI 加载并更新大/小窗口图标，同 DPI 下跳过重复解码
@@ -557,7 +598,21 @@ void Application::loadAppIcons(UINT dpi) {
 }
 
 Application::~Application() {
+    shutdownRequested_.store(true, std::memory_order_release);
+    if (startupWorkerThread_.joinable()) {
+        startupWorkerThread_.join();
+    }
+    if (autoHideThread_.joinable()) {
+        autoHideThread_.join();
+    }
+    if (fontVerifyThread_.joinable()) {
+        fontVerifyThread_.join();
+    }
+    if (startupProfile_.enabled && !startupProfile_.logged) {
+        flushStartupProfileLog();
+    }
     shutdownSystemFontPrewarm();
+    releaseEditorNcDib();
     fontPreviewSurface_.reset();
     auto killFont = [](HFONT& f) {
         if (f) { DeleteObject(f); f = nullptr; }
@@ -617,22 +672,32 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     // 允许跨权限/外部进程投递 WM_COPYDATA，随后释放启动互斥锁以便并发启动的实例立即发现本窗口并转发文件
     ChangeWindowMessageFilterEx(window_, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     startupLock.release();
-
-    const UINT winDpi = static_cast<UINT>(px::windowDpi(window_));
-    if (winDpi != loadedIconDpi_) {
-        loadAppIcons(winDpi);
+    if (startupProfile_.enabled) {
+        startupProfile_.tCreateWnd = qpcNow();
     }
-    DragAcceptFiles(window_, TRUE);
 
     // Ensure native titlebar and DWM frame attributes apply cleanly before initial display
     SetWindowPos(window_, nullptr, 0, 0, 0, 0,
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
-    // 在主窗口变为可见前完成空文档状态与布局；空白启动提前就绪空预览态，避免 ShowWindow 后多余重排
+    // 在主窗口变为可见前完成空文档状态与布局；空白启动提前就绪空预览态，有初始文件时置预览为纯色加载占位，避免 ShowWindow 后多余重排
     updateTitle();
     updateMetrics();
-    if (initialFiles.empty() && preview_) {
-        previewView_.setMarkdown("");
+    pendingStartupFiles_.clear();
+    for (const auto& f : initialFiles) {
+        if (!f.empty()) {
+            pendingStartupFiles_.push_back(f);
+        }
+    }
+    if (startupProfile_.enabled) {
+        startupProfile_.initialFileCount = pendingStartupFiles_.size();
+    }
+    if (preview_) {
+        if (pendingStartupFiles_.empty()) {
+            previewView_.setMarkdown("");
+        } else {
+            previewView_.setLoadingPlaceholder(true);
+        }
     }
     if (!initialLayoutDone_) {
         layout();
@@ -640,25 +705,69 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     // Acrylic 路径在主窗显示前将目标分层窗格保持为 alpha=0，非 Acrylic 路径不新增分层样式
     preparePaneReveal(false);
 
+    struct ScopedWindowCloak {
+        HWND hwnd = nullptr;
+        bool cloaked = false;
+        ScopedWindowCloak(HWND target, bool enable) noexcept : hwnd(target) {
+            if (enable && hwnd && IsWindow(hwnd)) {
+                const BOOL cloakTrue = TRUE;
+                cloaked = SUCCEEDED(DwmSetWindowAttribute(hwnd, kDwmCloak, &cloakTrue, sizeof(cloakTrue)));
+            }
+        }
+        void uncloak() noexcept {
+            if (cloaked && hwnd && IsWindow(hwnd)) {
+                const BOOL cloakFalse = FALSE;
+                DwmSetWindowAttribute(hwnd, kDwmCloak, &cloakFalse, sizeof(cloakFalse));
+            }
+            cloaked = false;
+        }
+        ~ScopedWindowCloak() { uncloak(); }
+        ScopedWindowCloak(const ScopedWindowCloak&) = delete;
+        ScopedWindowCloak& operator=(const ScopedWindowCloak&) = delete;
+    };
+
+    const bool shouldCloak = (show != SW_HIDE && show != SW_SHOWMINIMIZED &&
+                              show != SW_MINIMIZE && show != SW_SHOWMINNOACTIVE);
+    ScopedWindowCloak cloakGuard(window_, shouldCloak);
+
     inStartupShowWindow_ = true;
     ShowWindow(window_, show);
     inStartupShowWindow_ = false;
 
-    // 跳过最小化启动；窗口可见且非最小化时，按最终客户区尺寸先提交主窗主题背景，再同步首绘可见窗格
+    // 跳过最小化启动；窗口可见且非最小化时，按最终客户区尺寸提交主窗背景与可见窗格首帧，解除 Cloak 后再异步挂接材质与悬浮栏
     if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
-        completePaneReveal(false);
+        RECT client{};
+        if (GetClientRect(window_, &client) && client.right > 0 && client.bottom > 0) {
+            if (!initialLayoutDone_ || lastLayoutClientW_ != client.right || lastLayoutClientH_ != client.bottom) {
+                layout();
+            }
+            InvalidateRect(window_, nullptr, FALSE);
+            UpdateWindow(window_);
+        }
+        completePaneReveal(false, false);
+        if (startupProfile_.enabled) {
+            startupProfile_.tFirstPaint = qpcNow();
+        }
     }
 
-    if (!initialFiles.empty()) {
-        bool openedAny = false;
-        for (const auto& f : initialFiles) {
-            if (!f.empty() && openFile(f)) {
-                openedAny = true;
+    if (cloakGuard.cloaked) {
+        cloakGuard.uncloak();
+    }
+    if (startupProfile_.enabled) {
+        startupProfile_.tUncloak = qpcNow();
+        if (startupProfile_.tFirstPaint == 0) {
+            startupProfile_.tFirstPaint = startupProfile_.tUncloak;
+        }
+    }
+
+    if (window_ && IsWindow(window_)) {
+        if (backdropSupported_ && !backdropApplied_) {
+            if (startupProfile_.enabled) {
+                startupProfile_.backdropExpected = true;
             }
+            PostMessageW(window_, WM_APPLY_BACKDROP, 0, 0);
         }
-        if (!openedAny && preview_) {
-            previewView_.setMarkdown("");
-        }
+        PostMessageW(window_, WM_DEFERRED_STARTUP, 0, 0);
     }
 
     externalOpenReady_ = true;
@@ -667,14 +776,15 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     }
 
     if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
-        repositionRailOverlay();
         if (previewUnavailable_ && !previewUnavailableNotified_) {
             notifyPreviewUnavailable();
         }
     }
 
-    // 首帧稳定后再异步预热系统字体目录，冷启动零阻塞且后续打开字体设置页秒开
-    SetTimer(window_, TIMER_PREWARM_FONTS, 600, nullptr);
+    if (startupProfile_.enabled) {
+        startupProfile_.tMsgLoop = qpcNow();
+        recordStartupModulesAtMsgLoop();
+    }
 
     // 主消息循环：依次优先拦截快捷键录制、全局快捷键分发，以及页面转场动画中的按键打断
     MSG message{};
@@ -683,8 +793,11 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
         if (dispatchHotkeyMessage(message)) continue;
         if (message.message == WM_MOUSEWHEEL && !settingsPageVisible_ &&
             (message.hwnd == editor_ || message.hwnd == preview_) &&
-            (GetKeyState(VK_CONTROL) & 0x8000) == 0 && wsScrollCanScroll_) {
-            wakeWorkspaceScrollbar(true);
+            (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
+            const ScrollPane pane = (message.hwnd == preview_) ? ScrollPane::Preview : ScrollPane::Editor;
+            if (paneScrollbar(pane).canScroll) {
+                wakePaneScrollbar(pane, true);
+            }
         }
         if (pageAnimActive_ && message.message == WM_KEYDOWN && message.hwnd == window_ &&
             (GetKeyState(VK_MENU) & 0x8000) == 0 &&
@@ -823,6 +936,12 @@ LRESULT CALLBACK Application::editorSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
         }
         return res;
     }
+    if (msg == WM_NCPAINT && app && app->acrylicBackdrop_ && !app->settings_.wordWrap &&
+        (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_HSCROLL) != 0) {
+        const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        app->fixEditorNcHScrollAlpha(hwnd);
+        return res;
+    }
     if (msg == WM_NCDESTROY) {
         if (app) {
             app->editorSubclassInstalled_ = false;
@@ -832,114 +951,194 @@ LRESULT CALLBACK Application::editorSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+void Application::releaseEditorNcDib() {
+    if (editorNcMemDc_) {
+        if (editorNcOldBmp_) {
+            SelectObject(editorNcMemDc_, editorNcOldBmp_);
+            editorNcOldBmp_ = nullptr;
+        }
+        DeleteDC(editorNcMemDc_);
+        editorNcMemDc_ = nullptr;
+    }
+    if (editorNcDib_) {
+        DeleteObject(editorNcDib_);
+        editorNcDib_ = nullptr;
+    }
+    editorNcBits_ = nullptr;
+    editorNcW_ = 0;
+    editorNcH_ = 0;
+}
+
+void Application::fixEditorNcHScrollAlpha(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    RECT winRc{};
+    RECT cliRc{};
+    if (!GetWindowRect(hwnd, &winRc) || !GetClientRect(hwnd, &cliRc)) return;
+    const int winW = static_cast<int>(winRc.right - winRc.left);
+    const int winH = static_cast<int>(winRc.bottom - winRc.top);
+    const int cliH = static_cast<int>(cliRc.bottom - cliRc.top);
+    POINT cliOrigin{0, 0};
+    ClientToScreen(hwnd, &cliOrigin);
+    const int ncTop = static_cast<int>(cliOrigin.y - winRc.top);
+    const int hScrollTop = ncTop + cliH;
+    const int hScrollH = winH - hScrollTop;
+    if (winW <= 0 || hScrollH <= 0) return;
+
+    HDC winDc = GetWindowDC(hwnd);
+    if (!winDc) return;
+
+    if (!editorNcMemDc_ || !editorNcDib_ || !editorNcBits_ || winW > editorNcW_ || hScrollH > editorNcH_) {
+        releaseEditorNcDib();
+        editorNcMemDc_ = CreateCompatibleDC(winDc);
+        if (editorNcMemDc_) {
+            const int allocW = ((winW + 63) / 64) * 64;
+            const int allocH = ((hScrollH + 31) / 32) * 32;
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = allocW;
+            bmi.bmiHeader.biHeight = -allocH;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            editorNcDib_ = CreateDIBSection(editorNcMemDc_, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (editorNcDib_ && bits) {
+                editorNcOldBmp_ = static_cast<HBITMAP>(SelectObject(editorNcMemDc_, editorNcDib_));
+                editorNcBits_ = static_cast<uint32_t*>(bits);
+                editorNcW_ = allocW;
+                editorNcH_ = allocH;
+            } else {
+                releaseEditorNcDib();
+            }
+        }
+    }
+
+    if (editorNcMemDc_ && editorNcBits_) {
+        if (BitBlt(editorNcMemDc_, 0, 0, winW, hScrollH, winDc, 0, hScrollTop, SRCCOPY) != FALSE) {
+            GdiFlush();
+#if MOYING_APP_HAS_SSE2
+            const __m128i alphaOr = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+#endif
+            for (int y = 0; y < hScrollH; ++y) {
+                uint32_t* row = editorNcBits_ + static_cast<size_t>(y) * static_cast<size_t>(editorNcW_);
+                int x = 0;
+#if MOYING_APP_HAS_SSE2
+                for (; x + 4 <= winW; x += 4) {
+                    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x), _mm_or_si128(v, alphaOr));
+                }
+#endif
+                for (; x < winW; ++x) {
+                    row[x] |= 0xFF000000u;
+                }
+            }
+            BitBlt(winDc, 0, hScrollTop, winW, hScrollH, editorNcMemDc_, 0, 0, SRCCOPY);
+        }
+    }
+    ReleaseDC(hwnd, winDc);
+}
+
 // ---------------------------------------------------------------------------
-// DWM 无边框材质与子窗口透明层同步
+// DWM 无边框材质与子窗口满不透明输出同步
 // ---------------------------------------------------------------------------
 
-// 根据当前深浅色主题与系统版本配置无边框窗口暗色模式、Win11 圆角与原生亚克力背景，
+// 根据当前深浅色主题与系统版本配置无边框窗口暗色模式与 Win11 圆角；
+// 首帧保持纯色背景与 1px 顶部边框扩展，待首帧上屏后再通过 WM_APPLY_BACKDROP 异步挂接 Win11 原生亚克力模糊（DWMSBT_TRANSIENTWINDOW），
 // 同时禁止系统在非客户区绘制标题文字与图标（保留任务栏 / Alt+Tab 标题与图标）。
 void Application::applyDwmAttributes() {
     if (!window_) return;
-    WTA_OPTIONS wta{};
-    wta.dwFlags = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
-    wta.dwMask = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
-    SetWindowThemeAttribute(window_, WTA_NONCLIENT, &wta, sizeof(wta));
-
-    const BOOL useDark = palette_.dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(window_, kDwmUseImmersiveDarkMode, &useDark, sizeof(useDark));
-    const DWORD corner = kDwmCornerRound;
-    const HRESULT cornerHr = DwmSetWindowAttribute(window_, kDwmWindowCornerPreference, &corner, sizeof(corner));
-    if (FAILED(cornerHr)) {
-        // Windows 10: extend 1px top DWM frame so native shadow and crisp top border remain intact with frameless WM_NCCALCSIZE
-        acrylicBackdrop_ = false;
-        const MARGINS margins{0, 0, 1, 0};
-        DwmExtendFrameIntoClientArea(window_, &margins);
-        syncChildWindowAlphaLayer();
+    const bool needInit = !appliedDwmInit_;
+    const bool darkChanged = (palette_.dark != appliedDwmDark_);
+    const bool acrylicChanged = (acrylicBackdrop_ != appliedDwmAcrylic_);
+    if (!needInit && !darkChanged && !acrylicChanged) {
+        previewView_.setRequireOpaqueAlpha(acrylicBackdrop_);
+        if (editor_) {
+            sciSend(SCI_WIN_SET_OPAQUE_ALPHA, acrylicBackdrop_ ? 1 : 0, 0);
+        }
         return;
     }
 
+    if (needInit) {
+        WTA_OPTIONS wta{};
+        wta.dwFlags = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
+        wta.dwMask = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
+        SetWindowThemeAttribute(window_, WTA_NONCLIENT, &wta, sizeof(wta));
+    }
+
+    if (needInit || darkChanged) {
+        const BOOL useDark = palette_.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(window_, kDwmUseImmersiveDarkMode, &useDark, sizeof(useDark));
+    }
+
+    if (needInit || acrylicChanged) {
+        const DWORD corner = kDwmCornerRound;
+        const HRESULT cornerHr = DwmSetWindowAttribute(window_, kDwmWindowCornerPreference, &corner, sizeof(corner));
+        if (FAILED(cornerHr)) {
+            // Windows 10: extend 1px top DWM frame so native shadow and crisp top border remain intact with frameless WM_NCCALCSIZE
+            backdropSupported_ = false;
+            backdropApplied_ = false;
+            acrylicBackdrop_ = false;
+            const MARGINS margins{0, 0, 1, 0};
+            DwmExtendFrameIntoClientArea(window_, &margins);
+        } else {
+            backdropSupported_ = true;
+            if (!backdropApplied_) {
+                // 首帧使用纯色背景并保留 1px 顶部边框扩展以维持原生圆角与阴影，避免 ShowWindow 前初始化 DWM 材质着色器
+                acrylicBackdrop_ = false;
+                const MARGINS margins{0, 0, 1, 0};
+                DwmExtendFrameIntoClientArea(window_, &margins);
+            }
+        }
+    }
+
+    appliedDwmInit_ = true;
+    appliedDwmDark_ = palette_.dark;
+    appliedDwmAcrylic_ = acrylicBackdrop_;
+    previewView_.setRequireOpaqueAlpha(acrylicBackdrop_);
+    if (editor_) {
+        sciSend(SCI_WIN_SET_OPAQUE_ALPHA, acrylicBackdrop_ ? 1 : 0, 0);
+    }
+}
+
+void Application::applyDeferredBackdrop() {
+    if (!window_ || !IsWindow(window_) || windowClosing_ || !backdropSupported_ || backdropApplied_) {
+        return;
+    }
     // Windows 11 (22H2+): enable native system Acrylic backdrop (DWMSBT_TRANSIENTWINDOW)
     // seamlessly across the entire frameless client area.
     const DWORD backdrop = kDwmBackdropTransientWindow;
     const HRESULT backdropHr = DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
-    acrylicBackdrop_ = SUCCEEDED(backdropHr);
-    if (acrylicBackdrop_) {
+    if (SUCCEEDED(backdropHr)) {
         const COLORREF defColor = kDwmColorDefault;
         DwmSetWindowAttribute(window_, kDwmCaptionColor, &defColor, sizeof(defColor));
         DwmSetWindowAttribute(window_, kDwmTextColor, &defColor, sizeof(defColor));
         const MARGINS margins{-1, -1, -1, -1};
         DwmExtendFrameIntoClientArea(window_, &margins);
+        backdropApplied_ = true;
+        acrylicBackdrop_ = true;
+        appliedDwmAcrylic_ = true;
+        previewView_.setRequireOpaqueAlpha(true);
+        if (editor_) {
+            sciSend(SCI_WIN_SET_OPAQUE_ALPHA, 1, 0);
+        }
+        InvalidateRect(window_, nullptr, FALSE);
+        UpdateWindow(window_);
+        if (editor_ && IsWindowVisible(editor_)) {
+            RedrawWindow(editor_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+        }
+        if (preview_ && IsWindowVisible(preview_)) {
+            InvalidateRect(preview_, nullptr, FALSE);
+            UpdateWindow(preview_);
+        }
+        if (settingsPage_ && IsWindowVisible(settingsPage_)) {
+            InvalidateRect(settingsPage_, nullptr, FALSE);
+            UpdateWindow(settingsPage_);
+        }
     } else {
-        // Windows 11 21H2 fallback: keep native rounded corners & drop shadow via 1px top frame extension
-        const MARGINS margins{0, 0, 1, 0};
-        DwmExtendFrameIntoClientArea(window_, &margins);
-    }
-    syncChildWindowAlphaLayer();
-}
-
-// 亚克力开启时为编辑器/预览子窗口附加 WS_EX_LAYERED，防止 DWM 透明帧合成穿透造成透明破洞或残影；
-// 在冷启动首帧或视图切换门控期间保持 alpha=0，确保显示与布局消息不会提前恢复 255；非 Acrylic 路径不新增分层样式。
-void Application::syncChildWindowAlphaLayer() {
-    auto syncChild = [this](HWND child, bool& alphaGated) {
-        if (!child || !IsWindow(child)) {
-            alphaGated = false;
-            return;
-        }
-        const LONG_PTR ex = GetWindowLongPtrW(child, GWL_EXSTYLE);
-        const bool hasLayered = (ex & WS_EX_LAYERED) != 0;
-        if (acrylicBackdrop_) {
-            if (!hasLayered) {
-                SetLastError(0);
-                if (SetWindowLongPtrW(child, GWL_EXSTYLE, ex | WS_EX_LAYERED) == 0 && GetLastError() != 0) {
-                    alphaGated = false;
-                    return;
-                }
-            }
-            const bool holdTransparent = paneRevealPending_ || alphaGated;
-            const BYTE targetAlpha = holdTransparent ? static_cast<BYTE>(0) : static_cast<BYTE>(255);
-            if (SetLayeredWindowAttributes(child, 0, targetAlpha, LWA_ALPHA)) {
-                alphaGated = holdTransparent;
-            } else {
-                // 透明度设置失败：显式降级移除 WS_EX_LAYERED，避免窗格卡在异常或永久透明状态。
-                fallbackRemoveLayeredStyle(child, alphaGated);
-            }
-        } else {
-            alphaGated = false;
-            if (hasLayered) {
-                SetWindowLongPtrW(child, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
-            }
-        }
-    };
-    syncChild(editor_, editorAlphaGated_);
-    syncChild(preview_, previewAlphaGated_);
-}
-
-bool Application::setPaneLayeredAlpha(HWND pane, BYTE alpha, bool& gatedFlag) {
-    if (!pane || !IsWindow(pane)) {
-        gatedFlag = false;
-        return false;
-    }
-    const LONG_PTR ex = GetWindowLongPtrW(pane, GWL_EXSTYLE);
-    if ((ex & WS_EX_LAYERED) == 0) {
-        SetLastError(0);
-        if (SetWindowLongPtrW(pane, GWL_EXSTYLE, ex | WS_EX_LAYERED) == 0 && GetLastError() != 0) {
-            gatedFlag = false;
-            return false;
-        }
-    }
-    if (!SetLayeredWindowAttributes(pane, 0, alpha, LWA_ALPHA)) {
-        return false;
-    }
-    gatedFlag = (alpha == 0);
-    return true;
-}
-
-void Application::fallbackRemoveLayeredStyle(HWND pane, bool& gatedFlag) {
-    gatedFlag = false;
-    if (!pane || !IsWindow(pane)) return;
-    const LONG_PTR ex = GetWindowLongPtrW(pane, GWL_EXSTYLE);
-    if ((ex & WS_EX_LAYERED) != 0) {
-        SetWindowLongPtrW(pane, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+        // Windows 11 21H2 fallback: keep solid canvas & 1px top frame extension
+        backdropSupported_ = false;
+        acrylicBackdrop_ = false;
+        appliedDwmAcrylic_ = false;
     }
 }
 
@@ -949,19 +1148,22 @@ bool Application::fillPaneThemeFallback(HWND pane) const {
     if (!GetClientRect(pane, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return false;
     HDC dc = GetDC(pane);
     if (!dc) return false;
-    const COLORREF prevBg = SetBkColor(dc, palette_.cardBg);
     bool ok = false;
-    if (prevBg != CLR_INVALID) {
-        ok = (ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &rc, nullptr, 0, nullptr) != FALSE);
-        SetBkColor(dc, prevBg);
+    if (acrylicBackdrop_) {
+        ok = px::fillSolidOpaque(dc, rc, palette_.cardBg);
+    } else {
+        const COLORREF prevBg = SetBkColor(dc, palette_.cardBg);
+        if (prevBg != CLR_INVALID) {
+            ok = (ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &rc, nullptr, 0, nullptr) != FALSE);
+            SetBkColor(dc, prevBg);
+        }
     }
     ReleaseDC(pane, dc);
     return ok;
 }
 
 // 为冷启动首帧或视图模式切换准备窗格呈现门控：
-// Acrylic 路径在移动/缩放或显示目标窗格前先将其设为 alpha=0（防止重分配重定向表面或初次露出时闪黑）；
-// 当前视图模式不需要显示的窗格按需静默隐藏并恢复 255，避免后续切换时残留透明；非 Acrylic 路径不新增分层样式。
+// 当前视图模式不需要显示的窗格按需静默隐藏；editor_ 与 preview_ 均直接向父表面输出满不透明像素。
 void Application::preparePaneReveal(bool hideUnusedPanes) {
     if (window_) {
         KillTimer(window_, TIMER_PANE_REVEAL);
@@ -976,9 +1178,8 @@ void Application::preparePaneReveal(bool hideUnusedPanes) {
     const bool wantPreview = !settingsPageVisible_ && settings_.viewMode != ViewMode::Editor &&
         preview_ && IsWindow(preview_);
 
-    auto preparePane = [this, hideUnusedPanes](HWND pane, bool wanted, bool& alphaGated, bool& revealDone) {
+    auto preparePane = [hideUnusedPanes](HWND pane, bool wanted, bool& revealDone) {
         if (!pane || !IsWindow(pane)) {
-            alphaGated = false;
             revealDone = true;
             return;
         }
@@ -987,28 +1188,12 @@ void Application::preparePaneReveal(bool hideUnusedPanes) {
                 SetWindowPos(pane, nullptr, 0, 0, 0, 0,
                     SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             }
-            // 当前视图模式下该窗格已隐藏，无需门控，同时确保其不残留 alpha=0
             revealDone = true;
-            if (acrylicBackdrop_ && alphaGated) {
-                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
-                    fallbackRemoveLayeredStyle(pane, alphaGated);
-                }
-            } else if (!acrylicBackdrop_) {
-                alphaGated = false;
-            }
-            return;
-        }
-        if (acrylicBackdrop_) {
-            if (!setPaneLayeredAlpha(pane, 0, alphaGated)) {
-                fallbackRemoveLayeredStyle(pane, alphaGated);
-            }
-        } else {
-            alphaGated = false;
         }
     };
 
-    preparePane(editor_, wantEditor, editorAlphaGated_, editorRevealDone_);
-    preparePane(preview_, wantPreview, previewAlphaGated_, previewRevealDone_);
+    preparePane(editor_, wantEditor, editorRevealDone_);
+    preparePane(preview_, wantPreview, previewRevealDone_);
 }
 
 bool Application::paintAndVerifyPane(HWND pane, bool isPreview) {
@@ -1034,10 +1219,6 @@ bool Application::paintAndVerifyPane(HWND pane, bool isPreview) {
         return false;
     }
 
-    // Acrylic 分层透明阶段预先垫一层主题色底板（不可见，无闪烁），防止 Scintilla 首帧或缩放重绘偶发跳过露黑
-    if (editorAlphaGated_) {
-        fillPaneThemeFallback(pane);
-    }
     const uint64_t beforeSeq = editorPaintSeq_;
     const BOOL rwOk = RedrawWindow(pane, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
     const bool noPendingUpdate = (GetUpdateRect(pane, nullptr, FALSE) == FALSE);
@@ -1051,24 +1232,13 @@ bool Application::paintAndVerifyPane(HWND pane, bool isPreview) {
     return false;
 }
 
-void Application::completePaneReveal(bool isRetry) {
+void Application::completePaneReveal(bool isRetry, bool repaintMainFrame) {
     if (!paneRevealPending_) return;
     if (!window_ || !IsWindow(window_) || !IsWindowVisible(window_) || IsIconic(window_)) return;
     KillTimer(window_, TIMER_PANE_REVEAL);
 
-    // 若已切入设置页或页面转场，清理门控（恢复非活跃子窗 alpha=255）且不干扰正常转场逻辑
+    // 若已切入设置页或页面转场，清理门控且不干扰正常转场逻辑
     if (settingsPageVisible_ || pageAnimActive_) {
-        if (acrylicBackdrop_) {
-            if (editorAlphaGated_ && !setPaneLayeredAlpha(editor_, 255, editorAlphaGated_)) {
-                fallbackRemoveLayeredStyle(editor_, editorAlphaGated_);
-            }
-            if (previewAlphaGated_ && !setPaneLayeredAlpha(preview_, 255, previewAlphaGated_)) {
-                fallbackRemoveLayeredStyle(preview_, previewAlphaGated_);
-            }
-        } else {
-            editorAlphaGated_ = false;
-            previewAlphaGated_ = false;
-        }
         paneRevealPending_ = false;
         paneRevealRetries_ = 0;
         return;
@@ -1080,8 +1250,8 @@ void Application::completePaneReveal(bool isRetry) {
         layout();
     }
 
-    // 先提交主窗主题背景与工作区卡片，再对实际可见窗格执行同步重绘
-    if (!isRetry) {
+    // 视图切换等需要重绘主窗外壳时先提交主窗主题背景与工作区卡片，冷启动首帧跳过重复全窗重绘
+    if (!isRetry && repaintMainFrame) {
         InvalidateRect(window_, nullptr, FALSE);
         UpdateWindow(window_);
     }
@@ -1091,30 +1261,13 @@ void Application::completePaneReveal(bool isRetry) {
     const bool wantPreview = (settings_.viewMode != ViewMode::Editor) &&
         preview_ && IsWindow(preview_) && ((GetWindowLongPtrW(preview_, GWL_STYLE) & WS_VISIBLE) != 0);
 
-    auto releaseUnusedGate = [this](HWND pane, bool wanted, bool& alphaGated, bool& revealDone) {
-        if (wanted) return;
-        revealDone = true;
-        if (acrylicBackdrop_ && alphaGated) {
-            if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
-                fallbackRemoveLayeredStyle(pane, alphaGated);
-            }
-        } else {
-            alphaGated = false;
-        }
-    };
-    releaseUnusedGate(editor_, wantEditor, editorAlphaGated_, editorRevealDone_);
-    releaseUnusedGate(preview_, wantPreview, previewAlphaGated_, previewRevealDone_);
+    if (!wantEditor) editorRevealDone_ = true;
+    if (!wantPreview) previewRevealDone_ = true;
 
     bool allDone = true;
-    auto revealVisiblePane = [&](HWND pane, bool isPreview, bool wanted, bool& alphaGated, bool& revealDone) {
+    auto revealVisiblePane = [&](HWND pane, bool isPreview, bool wanted, bool& revealDone) {
         if (!wanted || revealDone) return;
         if (paintAndVerifyPane(pane, isPreview)) {
-            if (alphaGated) {
-                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
-                    fallbackRemoveLayeredStyle(pane, alphaGated);
-                    InvalidateRect(pane, nullptr, FALSE);
-                }
-            }
             revealDone = true;
         } else {
             allDone = false;
@@ -1122,8 +1275,8 @@ void Application::completePaneReveal(bool isRetry) {
     };
 
     // 优先同步完成编辑区，再同步完成预览区，兼顾输入响应与画面完整
-    revealVisiblePane(editor_, false, wantEditor, editorAlphaGated_, editorRevealDone_);
-    revealVisiblePane(preview_, true, wantPreview, previewAlphaGated_, previewRevealDone_);
+    revealVisiblePane(editor_, false, wantEditor, editorRevealDone_);
+    revealVisiblePane(preview_, true, wantPreview, previewRevealDone_);
 
     if (allDone) {
         paneRevealPending_ = false;
@@ -1145,22 +1298,17 @@ void Application::completePaneReveal(bool isRetry) {
         }
     }
 
-    // 达到有限重试上限或定时器不可用：执行明确的主题色回退并强制解除透明门控，绝不让窗格永久透明
-    auto forceRevealFallback = [this](HWND pane, bool wanted, bool& alphaGated, bool& revealDone) {
+    // 达到有限重试上限或定时器不可用：执行明确的主题色回退
+    auto forceRevealFallback = [this](HWND pane, bool wanted, bool& revealDone) {
         if (!wanted || revealDone) return;
         fillPaneThemeFallback(pane);
-        if (alphaGated) {
-            if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
-                fallbackRemoveLayeredStyle(pane, alphaGated);
-            }
-        }
         if (pane && IsWindow(pane)) {
             InvalidateRect(pane, nullptr, FALSE);
         }
         revealDone = true;
     };
-    forceRevealFallback(editor_, wantEditor, editorAlphaGated_, editorRevealDone_);
-    forceRevealFallback(preview_, wantPreview, previewAlphaGated_, previewRevealDone_);
+    forceRevealFallback(editor_, wantEditor, editorRevealDone_);
+    forceRevealFallback(preview_, wantPreview, previewRevealDone_);
     paneRevealPending_ = false;
     paneRevealRetries_ = 0;
     if (wantEditor && editor_ && GetActiveWindow() == window_ && GetFocus() != editor_) {
@@ -1191,7 +1339,12 @@ void Application::applyViewModeLayoutSynced() {
             previewPendingSync_ = false;
             previewView_.setFonts(resolvedFonts_);
             previewView_.setFontSizePt(settings_.fontSizePt);
-            previewView_.setMarkdown(tab->document.utf8);
+            std::string_view mdView = activeEditorView();
+            if (mdView.empty() && editor_ && sciSend(SCI_GETTEXTLENGTH, 0, 0) > 0) {
+                const_cast<Application*>(this)->readEditor();
+                mdView = tab->document.utf8;
+            }
+            previewView_.setMarkdown(mdView);
         } else {
             previewPendingSync_ = false;
         }
@@ -1203,15 +1356,338 @@ void Application::applyViewModeLayoutSynced() {
     if (settings_.viewMode != ViewMode::Editor && preview_ && editor_ && settings_.syncScroll) {
         const bool prevSyncing = syncingScroll_;
         syncingScroll_ = true;
-        const auto edPosPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELPOS, 0, 0));
-        const auto edMaxPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELMAX, 0, 0));
+        const auto edPosPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+        const auto edMaxPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0));
         const double ratio = edMaxPx > 0.5 ? std::clamp(edPosPx / edMaxPx, 0.0, 1.0) : 0.0;
         previewView_.setScrollRatio(ratio, false);
         syncingScroll_ = prevSyncing;
-        updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+        updateWorkspaceScrollbars(false);
     }
 
-    completePaneReveal(false);
+    completePaneReveal(false, true);
+}
+
+void Application::startDeferredFontVerification() {
+    if (!window_ || settings_.fonts.isAllDefault() || shutdownRequested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (fontVerifyThread_.joinable()) {
+        fontVerifyThread_.join();
+    }
+    const FontConfig cfg = settings_.fonts;
+    const uint64_t gen = ++fontVerifyGen_;
+    const HWND targetHwnd = window_;
+    fontVerifyThread_ = std::thread([this, targetHwnd, cfg, gen]() {
+        ResolvedFonts verified = resolveFontConfig(cfg);
+        if (shutdownRequested_.load(std::memory_order_acquire)) return;
+        {
+            std::lock_guard<std::mutex> lock(fontVerifyMutex_);
+            pendingVerifiedFonts_ = std::move(verified);
+        }
+        PostMessageW(targetHwnd, WM_FONT_VERIFY_READY, static_cast<WPARAM>(gen), 0);
+    });
+}
+
+void Application::startDeferredStartupIoWorker() {
+    if (!window_ || shutdownRequested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (startupWorkerThread_.joinable()) {
+        startupWorkerThread_.join();
+    }
+    std::vector<std::wstring> filesToLoad;
+    filesToLoad.swap(pendingStartupFiles_);
+    startupFilesAllDone_ = filesToLoad.empty();
+    const std::wstring hotkeysPath = hotkeysPath_;
+    const std::wstring legacyHotkeysPath = resolveHotkeysFilePath(executableDirectory(), {}, false);
+    const HWND targetHwnd = window_;
+    const bool englishUi = isEnglishUi();
+
+    startupWorkerThread_ = std::thread([this, targetHwnd, hotkeysPath, legacyHotkeysPath, files = std::move(filesToLoad), englishUi]() {
+        // 1. 后台读取 hotkeys.json，避免构造期冷盘 I/O 阻塞建窗；安装版首次迁移时回退读取同目录旧配置
+        if (!hotkeysPath.empty() && !shutdownRequested_.load(std::memory_order_acquire)) {
+            HANDLE file = CreateFileW(hotkeysPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE && !legacyHotkeysPath.empty() && legacyHotkeysPath != hotkeysPath) {
+                file = CreateFileW(legacyHotkeysPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            }
+            if (file != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz{};
+                if (GetFileSizeEx(file, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 4 * 1024 * 1024) {
+                    std::string content(static_cast<size_t>(sz.QuadPart), '\0');
+                    DWORD totalRead = 0;
+                    while (totalRead < content.size()) {
+                        DWORD chunk = 0;
+                        const DWORD toRead = static_cast<DWORD>(content.size() - totalRead);
+                        if (!ReadFile(file, content.data() + totalRead, toRead, &chunk, nullptr) || chunk == 0) {
+                            break;
+                        }
+                        totalRead += chunk;
+                    }
+                    content.resize(totalRead);
+                    if (!content.empty() && !shutdownRequested_.load(std::memory_order_acquire)) {
+                        {
+                            std::lock_guard<std::mutex> lock(startupIoMutex_);
+                            pendingHotkeysJson_ = std::move(content);
+                            hasPendingHotkeysJson_ = true;
+                        }
+                        PostMessageW(targetHwnd, WM_HOTKEYS_LOADED, 0, 0);
+                    }
+                }
+                CloseHandle(file);
+            }
+        }
+
+        // 2. 依次异步规范化长路径、读取文件并运行纯 C++ Markdown AST 预解析
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (shutdownRequested_.load(std::memory_order_acquire)) return;
+            StartupFileLoadResult res{};
+            res.requestId = static_cast<uint64_t>(i + 1);
+            res.rawPath = files[i];
+            res.canonicalPath = resolveLaunchFilePath(files[i], /*expandLongPath=*/true);
+            res.ok = readDocument(res.canonicalPath, res.doc, res.error);
+            if (shutdownRequested_.load(std::memory_order_acquire)) return;
+            if (res.ok) {
+                res.parsed = parseMarkdownDocument(res.doc.utf8, englishUi);
+            }
+            if (shutdownRequested_.load(std::memory_order_acquire)) return;
+            {
+                std::lock_guard<std::mutex> lock(startupIoMutex_);
+                completedStartupFiles_.push_back(std::move(res));
+            }
+            PostMessageW(targetHwnd, WM_STARTUP_FILE_READY, 0, 0);
+        }
+
+        if (!files.empty() && !shutdownRequested_.load(std::memory_order_acquire)) {
+            PostMessageW(targetHwnd, WM_STARTUP_FILES_DONE, 0, 0);
+        }
+    });
+}
+
+void Application::handleHotkeysLoaded() {
+    if (windowClosing_) return;
+    std::string json;
+    bool hasJson = false;
+    {
+        std::lock_guard<std::mutex> lock(startupIoMutex_);
+        if (hasPendingHotkeysJson_) {
+            json = std::move(pendingHotkeysJson_);
+            pendingHotkeysJson_.clear();
+            hasPendingHotkeysJson_ = false;
+            hasJson = true;
+        }
+    }
+    if (!hasJson || json.empty() || hotkeysUserModified_) return;
+    if (hotkeys_.loadFromJson(json) && settingsPageVisible_ && settingsPage_ && settingsSubPage_ == SettingsSubPage::Hotkeys) {
+        settingsBufClean_ = false;
+        RECT sc{};
+        GetClientRect(settingsPage_, &sc);
+        layoutSettings(sc);
+        InvalidateRect(settingsPage_, nullptr, FALSE);
+    }
+}
+
+void Application::handleStartupFileReady() {
+    if (windowClosing_) return;
+    StartupFileLoadResult res{};
+    bool hasItem = false;
+    {
+        std::lock_guard<std::mutex> lock(startupIoMutex_);
+        if (!completedStartupFiles_.empty()) {
+            res = std::move(completedStartupFiles_.front());
+            completedStartupFiles_.pop_front();
+            hasItem = true;
+        }
+    }
+    if (!hasItem) return;
+
+    if (!res.ok) {
+        if (preview_ && !pendingStartupPreviewDoc_ && tabs_.size() == 1 &&
+            tabs_[0].reusablePlaceholder && tabs_[0].path.empty()) {
+            previewView_.setLoadingPlaceholder(false);
+        }
+        PixelDialogSpec errSpec{tr(L"\u6253\u5F00\u5931\u8D25", L"Open Failed"), res.error, px::Icon::Info,
+            tr(L"\u77E5\u9053\u4E86", L"OK"), {}, {}, true};
+        showPixelDialog(window_, instance_, palette_, errSpec);
+        return;
+    }
+
+    const int existingIdx = findTabByPath(res.canonicalPath);
+    if (existingIdx >= 0) {
+        activateTab(existingIdx, /*exitSettings=*/false);
+        return;
+    }
+
+    applyOpenedDocument(res.canonicalPath, std::move(res.doc), &res.parsed, /*deferHeavyWork=*/true, nullptr);
+}
+
+void Application::handleStartupPreviewReady() {
+    if (windowClosing_ || !preview_) {
+        pendingStartupPreviewDoc_.reset();
+        return;
+    }
+    TabState* active = activeTabPtr();
+    if (active && active->id == pendingStartupPreviewTabId_ && pendingStartupPreviewDoc_) {
+        if (settings_.viewMode == ViewMode::Editor) {
+            previewPendingSync_ = true;
+            previewView_.setLoadingPlaceholder(false);
+        } else {
+            previewPendingSync_ = false;
+            previewView_.setFonts(resolvedFonts_);
+            previewView_.setFontSizePt(settings_.fontSizePt);
+            previewView_.setParsedMarkdown(active->document.utf8, std::move(pendingStartupPreviewDoc_));
+            if (settings_.syncScroll) {
+                syncPreviewToEditor();
+            }
+            InvalidateRect(preview_, nullptr, FALSE);
+        }
+    }
+    pendingStartupPreviewDoc_.reset();
+}
+
+void Application::handleStartupFilesDone() {
+    startupFilesAllDone_ = true;
+    if (windowClosing_ || !preview_) return;
+    if (!pendingStartupPreviewDoc_ && tabs_.size() == 1 &&
+        tabs_[0].reusablePlaceholder && tabs_[0].path.empty()) {
+        previewView_.setLoadingPlaceholder(false);
+        previewView_.setMarkdown("");
+    }
+}
+
+void Application::recordStartupModulesAtMsgLoop() {
+    if (!startupProfile_.enabled) return;
+    static constexpr const wchar_t* kMods[] = {
+        L"d2d1.dll", L"dwrite.dll", L"d3d11.dll", L"dxgi.dll",
+        L"d3d10warp.dll", L"ole32.dll", L"gdiplus.dll"
+    };
+    uint32_t mask = 0;
+    for (size_t i = 0; i < std::size(kMods); ++i) {
+        if (GetModuleHandleW(kMods[i]) != nullptr) {
+            mask |= (1u << i);
+        }
+    }
+    startupProfile_.modsAtMsgLoop = mask;
+}
+
+void Application::maybeFinishDeferredStartupProfile() {
+    if (!startupProfile_.enabled || startupProfile_.logged) return;
+    if (!startupProfile_.deferredDone) return;
+    if (startupProfile_.backdropExpected && !startupProfile_.backdropDone) return;
+    startupProfile_.tDeferredDone = qpcNow();
+    flushStartupProfileLog();
+}
+
+void Application::flushStartupProfileLog() {
+    if (!startupProfile_.enabled || startupProfile_.logged) return;
+    startupProfile_.logged = true;
+
+    const double invFreqMs = (startupProfile_.freq > 0)
+        ? (1000.0 / static_cast<double>(startupProfile_.freq))
+        : 0.0;
+    auto msSinceEntry = [&](LONGLONG qpc) -> double {
+        if (qpc <= 0 || startupProfile_.tEntry <= 0 || qpc < startupProfile_.tEntry) return 0.0;
+        return static_cast<double>(qpc - startupProfile_.tEntry) * invFreqMs;
+    };
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    const uint32_t m = startupProfile_.modsAtMsgLoop;
+
+    char buf[1024]{};
+    const int len = std::snprintf(
+        buf, sizeof(buf),
+        "[%04u-%02u-%02u %02u:%02u:%02u.%03u] pid=%lu files=%zu\r\n"
+        "t_args_ms=%.2f\r\n"
+        "t_ctor_ms=%.2f\r\n"
+        "t_create_wnd_ms=%.2f\r\n"
+        "t_first_paint_ms=%.2f\r\n"
+        "t_uncloak_ms=%.2f\r\n"
+        "t_msg_loop_ms=%.2f\r\n"
+        "t_deferred_done_ms=%.2f\r\n"
+        "modules_at_msg_loop: d2d1.dll=%u dwrite.dll=%u d3d11.dll=%u dxgi.dll=%u d3d10warp.dll=%u ole32.dll=%u gdiplus.dll=%u\r\n\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        startupProfile_.initialFileCount,
+        msSinceEntry(startupProfile_.tArgs),
+        msSinceEntry(startupProfile_.tCtor),
+        msSinceEntry(startupProfile_.tCreateWnd),
+        msSinceEntry(startupProfile_.tFirstPaint),
+        msSinceEntry(startupProfile_.tUncloak),
+        msSinceEntry(startupProfile_.tMsgLoop),
+        msSinceEntry(startupProfile_.tDeferredDone),
+        (m >> 0) & 1u, (m >> 1) & 1u, (m >> 2) & 1u, (m >> 3) & 1u,
+        (m >> 4) & 1u, (m >> 5) & 1u, (m >> 6) & 1u);
+
+    if (len <= 0) return;
+
+    std::wstring wideDebug(static_cast<size_t>(len) + 1, L'\0');
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, buf, len, wideDebug.data(), static_cast<int>(wideDebug.size()));
+    if (wlen > 0) {
+        wideDebug.resize(static_cast<size_t>(wlen));
+        OutputDebugStringW(wideDebug.c_str());
+    }
+
+    std::wstring baseDir;
+    wchar_t envBuf[MAX_PATH]{};
+    const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, MAX_PATH);
+    if (envLen > 0 && envLen < MAX_PATH) {
+        baseDir.assign(envBuf, envLen);
+    } else {
+        const DWORD profLen = GetEnvironmentVariableW(L"USERPROFILE", envBuf, MAX_PATH);
+        if (profLen > 0 && profLen < MAX_PATH) {
+            baseDir.assign(envBuf, profLen);
+            if (!baseDir.empty() && baseDir.back() != L'\\') baseDir.push_back(L'\\');
+            baseDir += L"AppData\\Local";
+        }
+    }
+    if (!baseDir.empty()) {
+        if (baseDir.back() != L'\\') baseDir.push_back(L'\\');
+        const std::wstring dir = baseDir + L"EditMarkdown";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        const std::wstring logPath = dir + L"\\startup_profile.log";
+        HANDLE hFile = CreateFileW(logPath.c_str(), FILE_APPEND_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(hFile, buf, static_cast<DWORD>(len), &written, nullptr);
+            CloseHandle(hFile);
+        }
+    }
+}
+
+void Application::requestAutoHideEdgeQueryAsync(HMONITOR mon, const RECT& monRect) {
+    if (!window_ || !mon || shutdownRequested_.load(std::memory_order_acquire)) return;
+    if (autoHideThread_.joinable()) {
+        autoHideThread_.join();
+    }
+    autoHideQueryInFlight_ = true;
+    const uint64_t gen = ++autoHideQueryGen_;
+    const HWND targetHwnd = window_;
+    autoHideThread_ = std::thread([this, targetHwnd, mon, monRect, gen]() {
+        UINT mask = 0;
+        APPBARDATA abd{};
+        abd.cbSize = sizeof(abd);
+        if ((SHAppBarMessage(ABM_GETSTATE, &abd) & ABS_AUTOHIDE) != 0) {
+            constexpr UINT kEdges[] = {ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM};
+            for (UINT edge : kEdges) {
+                APPBARDATA e{};
+                e.cbSize = sizeof(e);
+                e.uEdge = edge;
+                e.rc = monRect;
+                HWND tb = reinterpret_cast<HWND>(SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &e));
+                if (!tb) tb = reinterpret_cast<HWND>(SHAppBarMessage(ABM_GETAUTOHIDEBAR, &e));
+                if (tb && MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST) == mon) {
+                    mask |= (1u << edge);
+                }
+            }
+        }
+        if (!shutdownRequested_.load(std::memory_order_acquire)) {
+            const WPARAM wp = static_cast<WPARAM>((gen << 4) | (mask & 0xFu));
+            PostMessageW(targetHwnd, WM_APPBAR_EDGE_READY, wp, reinterpret_cast<LPARAM>(mon));
+        }
+    });
 }
 
 void Application::notifyPreviewUnavailable() {
@@ -1261,25 +1737,16 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 mi.cbSize = sizeof(mi);
                 if (mon && GetMonitorInfoW(mon, &mi)) {
                     top = std::max(top, static_cast<int>(mi.rcWork.top));
-                    // 自动隐藏任务栏时预留 1px 边缘，避免最大化全屏遮挡任务栏唤出热区
+                    // 自动隐藏任务栏时预留 1px 边缘，避免最大化全屏遮挡任务栏唤出热区（缓存命中直接扣减，未命中则异步查询）
                     if (mi.rcWork.left == mi.rcMonitor.left && mi.rcWork.top == mi.rcMonitor.top &&
                         mi.rcWork.right == mi.rcMonitor.right && mi.rcWork.bottom == mi.rcMonitor.bottom) {
-                        APPBARDATA abd{};
-                        abd.cbSize = sizeof(abd);
-                        if ((SHAppBarMessage(ABM_GETSTATE, &abd) & ABS_AUTOHIDE) != 0) {
-                            auto hasAutoHideAt = [&](UINT edge) -> bool {
-                                APPBARDATA e{};
-                                e.cbSize = sizeof(e);
-                                e.uEdge = edge;
-                                e.rc = mi.rcMonitor;
-                                HWND tb = reinterpret_cast<HWND>(SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &e));
-                                if (!tb) tb = reinterpret_cast<HWND>(SHAppBarMessage(ABM_GETAUTOHIDEBAR, &e));
-                                return tb && MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST) == mon;
-                            };
-                            if (hasAutoHideAt(ABE_TOP)) top += 1;
-                            else if (hasAutoHideAt(ABE_BOTTOM)) params->rgrc[0].bottom -= 1;
-                            else if (hasAutoHideAt(ABE_LEFT)) params->rgrc[0].left += 1;
-                            else if (hasAutoHideAt(ABE_RIGHT)) params->rgrc[0].right -= 1;
+                        if (autoHideMon_ == mon) {
+                            if ((autoHideEdgesMask_ & (1u << ABE_TOP)) != 0) top += 1;
+                            else if ((autoHideEdgesMask_ & (1u << ABE_BOTTOM)) != 0) params->rgrc[0].bottom -= 1;
+                            else if ((autoHideEdgesMask_ & (1u << ABE_LEFT)) != 0) params->rgrc[0].left += 1;
+                            else if ((autoHideEdgesMask_ & (1u << ABE_RIGHT)) != 0) params->rgrc[0].right -= 1;
+                        } else if (!autoHideQueryInFlight_) {
+                            requestAutoHideEdgeQueryAsync(mon, mi.rcMonitor);
                         }
                     }
                 }
@@ -1391,10 +1858,13 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             hoveredTabHit_ = {};
             invalidateTopBar();
         }
-        if (wsScrollHovered_ || wsScrollThumbHovered_) {
-            wsScrollHovered_ = false;
-            wsScrollThumbHovered_ = false;
-            wakeWorkspaceScrollbar(false);
+        for (ScrollPane pane : {ScrollPane::Editor, ScrollPane::Preview}) {
+            PaneScrollbarState& sb = paneScrollbar(pane);
+            if (sb.hovered || sb.thumbHovered) {
+                sb.hovered = false;
+                sb.thumbHovered = false;
+                wakePaneScrollbar(pane, false);
+            }
         }
         if (splitHovered_) {
             splitHovered_ = false;
@@ -1548,20 +2018,45 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (toast_ && IsWindowVisible(toast_)) ShowWindow(toast_, SW_HIDE);
             if (railOverlay_ && IsWindowVisible(railOverlay_)) ShowWindow(railOverlay_, SW_HIDE);
             railOverlayShown_ = false;
+            railOverlayRenderKey_.valid = false;
+            mainBuffer_.reset();
+            settingsBuffer_.reset();
+            railOverlayBuf_.reset();
+            tabDropdownContentBuf_.reset();
+            tabDropdownFrameBuf_.reset();
+            tabDropdownContentDirty_ = true;
             pageEditSnap_.reset();
             pageSettingsSnap_.reset();
             pageChildScratchBuf_.reset();
+            settingsRootSnap_.reset();
+            settingsSubSnap_.reset();
+            fontPreviewSurface_.reset();
             pageEditSnapValid_ = false;
             pageSettingsSnapValid_ = false;
             settingsBufClean_ = false;
+            previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/true);
+            px::trimScratchBuffers();
+            trimSystemFontCache();
+            SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
         } else {
             const bool restoredFromMinimize = wasMinimized_;
             wasMinimized_ = false;
             settingsBufClean_ = false;
+            const RECT prevEditorRect = lastEditorRect_;
             layout();
+            const bool editorGeomChanged = (EqualRect(&prevEditorRect, &lastEditorRect_) == FALSE);
+            if (!inStartupShowWindow_ && acrylicBackdrop_ && !settingsPageVisible_ && !pageAnimActive_ &&
+                IsWindowVisible(hwnd) && !IsIconic(hwnd) &&
+                (restoredFromMinimize || (!editorRevealDone_ && editorGeomChanged))) {
+                RECT client{};
+                if (GetClientRect(hwnd, &client) && client.right > 0 && client.bottom > 0) {
+                    presentMainFrameUnclipped(client);
+                    ValidateRect(hwnd, nullptr);
+                }
+            }
             if (!inStartupShowWindow_ && paneRevealPending_ &&
                 IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
-                completePaneReveal(false);
+                completePaneReveal(false, true);
                 if (previewUnavailable_ && !previewUnavailableNotified_) {
                     notifyPreviewUnavailable();
                 }
@@ -1589,6 +2084,8 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_DISPLAYCHANGE:
         cachedAnimIntervalMs_ = 0;
+        autoHideMon_ = nullptr;
+        ++autoHideQueryGen_;
         return DefWindowProcW(hwnd, message, wParam, lParam);
 
     case WM_DPICHANGED: {
@@ -1677,7 +2174,9 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return TRUE;
         }
         if (hit == HTCLIENT) {
-            if (draggingWsScroll_ || (wsScrollCanScroll_ && wsScrollHovered_)) {
+            if (isDraggingAnyScrollbar() ||
+                (editorScroll_.canScroll && editorScroll_.hovered) ||
+                (previewScroll_.canScroll && previewScroll_.hovered)) {
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 return TRUE;
             }
@@ -1705,19 +2204,21 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     // 处理工作区滚动条拖拽、分栏手柄实时拖拽（带 QPC 节流）、标签页水平拖拽排序及常规悬停命中更新
     case WM_MOUSEMOVE: {
-        if (draggingWsScroll_) {
+        const ScrollPane draggingPane = activeDraggingScrollPane();
+        if (draggingPane != ScrollPane::None) {
             MSG nextMsg{};
             while (PeekMessageW(&nextMsg, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
                 lParam = nextMsg.lParam;
             }
+            const PaneScrollbarState& sb = paneScrollbar(draggingPane);
             const int my = GET_Y_LPARAM(lParam);
-            const int trackH = static_cast<int>(wsScrollTrackRect_.bottom - wsScrollTrackRect_.top);
-            const int thumbH = static_cast<int>(wsScrollThumbRect_.bottom - wsScrollThumbRect_.top);
+            const int trackH = static_cast<int>(sb.trackRect.bottom - sb.trackRect.top);
+            const int thumbH = static_cast<int>(sb.thumbRect.bottom - sb.thumbRect.top);
             const int travel = std::max(1, trackH - thumbH);
-            const int desiredTop = std::clamp(my - wsScrollDragOffset_ - static_cast<int>(wsScrollTrackRect_.top), 0, travel);
+            const int desiredTop = std::clamp(my - sb.dragOffset - static_cast<int>(sb.trackRect.top), 0, travel);
             const double ratio = std::clamp(static_cast<double>(desiredTop) / static_cast<double>(travel), 0.0, 1.0);
-            applyWorkspaceScrollRatio(ratio);
-            wakeWorkspaceScrollbar(true);
+            applyPaneScrollRatio(draggingPane, ratio);
+            wakePaneScrollbar(draggingPane, true);
             return 0;
         }
 
@@ -1824,16 +2325,23 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
         const int x = GET_X_LPARAM(lParam);
         const int y = GET_Y_LPARAM(lParam);
-        const bool nextWsScrollHover = !settingsPageVisible_ && !pageAnimActive_ && wsScrollCanScroll_ &&
-            ptIn(wsScrollTrackRect_, x, y);
-        const bool nextWsThumbHover = nextWsScrollHover && ptIn(wsScrollThumbRect_, x, y);
-        if (nextWsScrollHover != wsScrollHovered_ || nextWsThumbHover != wsScrollThumbHovered_) {
-            wsScrollHovered_ = nextWsScrollHover;
-            wsScrollThumbHovered_ = nextWsThumbHover;
-            if (wsScrollCanScroll_) {
-                wakeWorkspaceScrollbar(false);
+        auto updateScrollHover = [&](ScrollPane pane) -> bool {
+            PaneScrollbarState& sb = paneScrollbar(pane);
+            const bool nextHover = !settingsPageVisible_ && !pageAnimActive_ && sb.canScroll &&
+                ptIn(sb.trackRect, x, y);
+            const bool nextThumbHover = nextHover && ptIn(sb.thumbRect, x, y);
+            if (nextHover != sb.hovered || nextThumbHover != sb.thumbHovered) {
+                sb.hovered = nextHover;
+                sb.thumbHovered = nextThumbHover;
+                if (sb.canScroll) {
+                    wakePaneScrollbar(pane, false);
+                }
             }
-        }
+            return nextHover;
+        };
+        const bool nextEdScrollHover = updateScrollHover(ScrollPane::Editor);
+        const bool nextPvScrollHover = updateScrollHover(ScrollPane::Preview);
+        const bool nextWsScrollHover = nextEdScrollHover || nextPvScrollHover;
         const bool nextSplitHover = !nextWsScrollHover && canDragSplit() && ptIn(splitHandleRect_, x, y);
         const TabHit nextTabHit = (nextWsScrollHover || nextSplitHover) ? TabHit{} : hitTestTabBarLayout(tabBarLayout_, x, y);
         const int nextHover = (nextWsScrollHover || nextSplitHover || nextTabHit.part != TabHitPart::None)
@@ -1858,12 +2366,15 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_MOUSELEAVE:
-        if (!draggingSplit_ && !draggingTab_ && !draggingWsScroll_) {
-            if (wsScrollHovered_ || wsScrollThumbHovered_) {
-                wsScrollHovered_ = false;
-                wsScrollThumbHovered_ = false;
-                if (wsScrollCanScroll_) {
-                    wakeWorkspaceScrollbar(false);
+        if (!draggingSplit_ && !draggingTab_ && !isDraggingAnyScrollbar()) {
+            for (ScrollPane pane : {ScrollPane::Editor, ScrollPane::Preview}) {
+                PaneScrollbarState& sb = paneScrollbar(pane);
+                if (sb.hovered || sb.thumbHovered) {
+                    sb.hovered = false;
+                    sb.thumbHovered = false;
+                    if (sb.canScroll) {
+                        wakePaneScrollbar(pane, false);
+                    }
                 }
             }
             if (hoveredId_ != 0 || pressedId_ != 0 || splitHovered_) {
@@ -1902,23 +2413,30 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (tabDropdownVisible_ && preTabHit.part != TabHitPart::DropdownButton) {
             hideTabDropdown();
         }
-        if (!settingsPageVisible_ && !pageAnimActive_ && wsScrollCanScroll_ &&
-            wsScrollThumbRect_.bottom > wsScrollThumbRect_.top && ptIn(wsScrollTrackRect_, x, y)) {
-            if (ptIn(wsScrollThumbRect_, x, y)) {
-                draggingWsScroll_ = true;
-                wsScrollDragOffset_ = y - static_cast<int>(wsScrollThumbRect_.top);
+        auto tryStartScrollDrag = [&](ScrollPane pane) -> bool {
+            PaneScrollbarState& sb = paneScrollbar(pane);
+            if (settingsPageVisible_ || pageAnimActive_ || !sb.canScroll ||
+                sb.thumbRect.bottom <= sb.thumbRect.top || !ptIn(sb.trackRect, x, y)) {
+                return false;
+            }
+            if (ptIn(sb.thumbRect, x, y)) {
+                sb.dragging = true;
+                sb.dragOffset = y - static_cast<int>(sb.thumbRect.top);
             } else {
-                const int trackH = static_cast<int>(wsScrollTrackRect_.bottom - wsScrollTrackRect_.top);
-                const int thumbH = static_cast<int>(wsScrollThumbRect_.bottom - wsScrollThumbRect_.top);
+                const int trackH = static_cast<int>(sb.trackRect.bottom - sb.trackRect.top);
+                const int thumbH = static_cast<int>(sb.thumbRect.bottom - sb.thumbRect.top);
                 const int travel = std::max(1, trackH - thumbH);
-                const int targetTop = std::clamp(y - thumbH / 2 - static_cast<int>(wsScrollTrackRect_.top), 0, travel);
+                const int targetTop = std::clamp(y - thumbH / 2 - static_cast<int>(sb.trackRect.top), 0, travel);
                 const double ratio = std::clamp(static_cast<double>(targetTop) / static_cast<double>(travel), 0.0, 1.0);
-                applyWorkspaceScrollRatio(ratio);
-                draggingWsScroll_ = true;
-                wsScrollDragOffset_ = thumbH / 2;
+                sb.dragging = true;
+                sb.dragOffset = thumbH / 2;
+                applyPaneScrollRatio(pane, ratio);
             }
             SetCapture(hwnd);
-            wakeWorkspaceScrollbar(true);
+            wakePaneScrollbar(pane, true);
+            return true;
+        };
+        if (tryStartScrollDrag(ScrollPane::Preview) || tryStartScrollDrag(ScrollPane::Editor)) {
             return 0;
         }
         if (canDragSplit() && ptIn(splitHandleRect_, x, y)) {
@@ -1973,13 +2491,14 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONUP: {
         // Save interaction state BEFORE ReleaseCapture(), because ReleaseCapture()
         // synchronously dispatches WM_CAPTURECHANGED which resets active capture fields.
-        const bool wasDraggingWsScroll = draggingWsScroll_;
+        const ScrollPane wasDraggingScroll = activeDraggingScrollPane();
         const bool wasDraggingSplit = draggingSplit_;
         const bool wasDraggingTab = draggingTab_;
         const bool wasTabDragPending = tabDragPending_;
         const TabHit wasPressedTab = pressedTabHit_;
         const int wasPressed = pressedId_;
-        draggingWsScroll_ = false;
+        editorScroll_.dragging = false;
+        previewScroll_.dragging = false;
         draggingSplit_ = false;
         draggingTab_ = false;
         tabDragPending_ = false;
@@ -1990,10 +2509,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
         const int x = GET_X_LPARAM(lParam);
         const int y = GET_Y_LPARAM(lParam);
-        if (wasDraggingWsScroll) {
-            wsScrollHovered_ = wsScrollCanScroll_ && ptIn(wsScrollTrackRect_, x, y);
-            wsScrollThumbHovered_ = wsScrollHovered_ && ptIn(wsScrollThumbRect_, x, y);
-            wakeWorkspaceScrollbar(true);
+        if (wasDraggingScroll != ScrollPane::None) {
+            PaneScrollbarState& sb = paneScrollbar(wasDraggingScroll);
+            sb.hovered = sb.canScroll && ptIn(sb.trackRect, x, y);
+            sb.thumbHovered = sb.hovered && ptIn(sb.thumbRect, x, y);
+            wakePaneScrollbar(wasDraggingScroll, true);
             return 0;
         }
         if (wasDraggingSplit) {
@@ -2099,9 +2619,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_CAPTURECHANGED:
-        if (draggingWsScroll_) {
-            draggingWsScroll_ = false;
-            wakeWorkspaceScrollbar(true);
+        for (ScrollPane pane : {ScrollPane::Editor, ScrollPane::Preview}) {
+            PaneScrollbarState& sb = paneScrollbar(pane);
+            if (sb.dragging) {
+                sb.dragging = false;
+                wakePaneScrollbar(pane, true);
+            }
         }
         if (draggingSplit_) {
             draggingSplit_ = false;
@@ -2154,33 +2677,50 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 const bool wasDirty = tab->dirty;
                 tab->dirty = true;
                 tab->reusablePlaceholder = false;
-                readEditor();
                 if (!wasDirty) {
                     updateTitle();
                     invalidateTopBar();
                 }
                 updateMetrics();
-                restyleEditor();
+                const size_t docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+                if (docLen <= 32768u) {
+                    restylePending_ = false;
+                    if (window_) KillTimer(window_, TIMER_RESTYLE_DEBOUNCE);
+                    restyleEditor();
+                } else {
+                    restylePending_ = true;
+                    const UINT delayMs = static_cast<UINT>(std::clamp<size_t>(
+                        16u + (docLen - 32768u) / 4096u, 16u, 48u));
+                    if (window_) {
+                        SetTimer(window_, TIMER_RESTYLE_DEBOUNCE, delayMs, nullptr);
+                    } else {
+                        restylePending_ = false;
+                        restyleEditor();
+                    }
+                }
                 schedulePreviewRefresh();
-                updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+                updatePaneScrollbar(ScrollPane::Editor, false);
             } else if (header->code == SCN_MARGINCLICK && scn->margin == 0) {
                 SetFocus(editor_);
                 if ((scn->modifiers & SCMOD_SHIFT) != 0) {
-                    SendMessageW(editor_, SCI_SETCURRENTPOS, static_cast<WPARAM>(scn->position), 0);
+                    sciSend(SCI_SETCURRENTPOS, static_cast<WPARAM>(scn->position), 0);
                 } else {
-                    SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(scn->position), 0);
+                    sciSend(SCI_GOTOPOS, static_cast<WPARAM>(scn->position), 0);
                 }
             } else if (header->code == SCN_UPDATEUI && !initializing_) {
                 if (scn->updated & SC_UPDATE_CONTENT) {
                     updateMetrics();
                     updateEditorMargins();
-                    updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+                    updatePaneScrollbar(ScrollPane::Editor, false);
                 }
-                if (!syncingScroll_ && !draggingSplit_ && !draggingWsScroll_ && (scn->updated & SC_UPDATE_V_SCROLL)) {
+                if (!syncingScroll_ && !draggingSplit_ && !isDraggingAnyScrollbar() && (scn->updated & SC_UPDATE_V_SCROLL)) {
                     if (settings_.syncScroll) {
                         syncPreviewToEditor();
                     }
-                    updateWorkspaceScrollbar(true, ScrollDriver::Editor);
+                    updatePaneScrollbar(ScrollPane::Editor, true);
+                    if (settings_.syncScroll) {
+                        updatePaneScrollbar(ScrollPane::Preview, true);
+                    }
                 }
             }
         }
@@ -2213,13 +2753,10 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (settingsPageVisible_ && settingsPage_ && IsWindowVisible(settingsPage_)) {
             target = settingsPage_;
         } else if (!settingsPageVisible_) {
-            if (settings_.viewMode == ViewMode::Split && ptIn(wsScrollTrackRect_, clientPt.x, clientPt.y)) {
-                const auto edMaxPx = editor_ ? static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELMAX, 0, 0)) : 0.0;
-                if (edMaxPx > 0.5 && editor_ && IsWindowVisible(editor_)) {
-                    target = editor_;
-                } else if (preview_ && IsWindowVisible(preview_) && previewView_.maxScrollPx() > 0.5f) {
-                    target = preview_;
-                }
+            if (ptIn(previewScroll_.trackRect, clientPt.x, clientPt.y) && preview_ && IsWindowVisible(preview_)) {
+                target = preview_;
+            } else if (ptIn(editorScroll_.trackRect, clientPt.x, clientPt.y) && editor_ && IsWindowVisible(editor_)) {
+                target = editor_;
             }
             if (!target) {
                 if (editor_ && IsWindowVisible(editor_) && ptIn(editorCardRect_, clientPt.x, clientPt.y)) {
@@ -2240,8 +2777,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 forwardingWheel_ = true;
                 SendMessageW(target, WM_MOUSEWHEEL, wParam, MAKELPARAM(cx, cy));
                 forwardingWheel_ = false;
-                if (!settingsPageVisible_ && wsScrollCanScroll_ && (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
-                    wakeWorkspaceScrollbar(true);
+                if (!settingsPageVisible_ && (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
+                    const ScrollPane pane = (target == preview_) ? ScrollPane::Preview : ScrollPane::Editor;
+                    if (paneScrollbar(pane).canScroll) {
+                        wakePaneScrollbar(pane, true);
+                    }
                 }
                 return 0;
             }
@@ -2309,25 +2849,47 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         } else if (wParam == TIMER_PREVIEW_DEBOUNCE) {
             KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
             flushPendingPreview();
-        } else if (wParam == TIMER_PREWARM_FONTS) {
-            KillTimer(hwnd, TIMER_PREWARM_FONTS);
-            prewarmSystemFontsAsync();
+        } else if (wParam == TIMER_RESTYLE_DEBOUNCE) {
+            KillTimer(hwnd, TIMER_RESTYLE_DEBOUNCE);
+            if (restylePending_) {
+                restylePending_ = false;
+                restyleEditor();
+            }
         } else if (wParam == TIMER_PANE_REVEAL) {
             KillTimer(hwnd, TIMER_PANE_REVEAL);
-            completePaneReveal(true);
+            completePaneReveal(true, false);
+        } else if (wParam == TIMER_THEME_REFRESH) {
+            KillTimer(hwnd, TIMER_THEME_REFRESH);
+            themeRefreshPosted_ = false;
+            const bool full = themeRefreshForceFull_;
+            themeRefreshForceFull_ = false;
+            if (full) {
+                refreshTheme(false);
+            } else {
+                autoHideMon_ = nullptr;
+                ++autoHideQueryGen_;
+                handleSystemThemeRefresh();
+            }
         }
         return 0;
 
     case WM_FONTCHANGE:
         invalidateSystemFontCache();
         if (fontPreviewSurface_) fontPreviewSurface_->invalidate();
-        if (!themeRefreshPosted_) {
-            themeRefreshPosted_ = true;
-            PostMessageW(hwnd, WM_REFRESH_THEME, 1, 0);
-        }
+        themeRefreshForceFull_ = true;
+        themeRefreshPosted_ = true;
+        SetTimer(hwnd, TIMER_THEME_REFRESH, 120, nullptr);
         return 0;
 
     case WM_SETTINGCHANGE: {
+        if (wParam == SPI_SETWORKAREA) {
+            autoHideMon_ = nullptr;
+            ++autoHideQueryGen_;
+            if (IsZoomed(hwnd)) {
+                SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
         bool relevant = (lParam == 0) || (wParam == SPI_SETNONCLIENTMETRICS) || (wParam == SPI_SETICONTITLELOGFONT);
         if (!relevant && lParam != 0) {
             const auto* area = reinterpret_cast<const wchar_t*>(lParam);
@@ -2335,28 +2897,145 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                        (_wcsicmp(area, L"WindowsThemeElement") == 0) ||
                        (_wcsicmp(area, L"Policy") == 0);
         }
-        if (relevant && !themeRefreshPosted_) {
+        if (relevant) {
             themeRefreshPosted_ = true;
-            PostMessageW(hwnd, WM_REFRESH_THEME, 0, 0);
+            SetTimer(hwnd, TIMER_THEME_REFRESH, 120, nullptr);
         }
         return 0;
     }
 
     case WM_DWMCOLORIZATIONCOLORCHANGED:
-        if (!themeRefreshPosted_) {
-            themeRefreshPosted_ = true;
-            PostMessageW(hwnd, WM_REFRESH_THEME, 0, 0);
-        }
+        themeRefreshPosted_ = true;
+        SetTimer(hwnd, TIMER_THEME_REFRESH, 120, nullptr);
         return 0;
 
     case WM_REFRESH_THEME:
         themeRefreshPosted_ = false;
+        KillTimer(hwnd, TIMER_THEME_REFRESH);
         if (wParam != 0) {
+            themeRefreshForceFull_ = false;
             refreshTheme(false);
         } else {
+            autoHideMon_ = nullptr;
+            ++autoHideQueryGen_;
             handleSystemThemeRefresh();
         }
         return 0;
+
+    case WM_APPLY_BACKDROP:
+        applyDeferredBackdrop();
+        startupProfile_.backdropDone = true;
+        maybeFinishDeferredStartupProfile();
+        return 0;
+
+    case WM_DEFERRED_STARTUP:
+        runtime_.ensureCom();
+        {
+            const UINT winDpi = static_cast<UINT>(px::windowDpi(hwnd));
+            if (winDpi != loadedIconDpi_) {
+                loadAppIcons(winDpi);
+            }
+        }
+        DragAcceptFiles(hwnd, TRUE);
+        if (editor_) {
+            sciSend(SCI_WIN_INIT_DRAGDROP, 0, 0);
+        }
+        if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
+            repositionRailOverlay();
+        }
+        if (editor_ && _wcsicmp(resolvedFonts_.en.c_str(), resolvedFonts_.zh.c_str()) != 0 &&
+            sciSend(SCI_GETTECHNOLOGY, 0, 0) == SC_TECHNOLOGY_DEFAULT) {
+            sciSend(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC, 0);
+            sciSend(SCI_SETBUFFEREDDRAW, 0, 0);
+            applyEditorTheme();
+            restyleEditor();
+            if (IsWindowVisible(editor_)) {
+                InvalidateRect(editor_, nullptr, FALSE);
+            }
+        }
+        if (!settings_.fonts.isAllDefault()) {
+            startDeferredFontVerification();
+        }
+        startDeferredStartupIoWorker();
+        startupProfile_.deferredDone = true;
+        maybeFinishDeferredStartupProfile();
+        return 0;
+
+    case WM_HOTKEYS_LOADED:
+        handleHotkeysLoaded();
+        return 0;
+
+    case WM_STARTUP_FILE_READY:
+        handleStartupFileReady();
+        return 0;
+
+    case WM_STARTUP_PREVIEW_READY:
+        handleStartupPreviewReady();
+        return 0;
+
+    case WM_STARTUP_FILES_DONE:
+        handleStartupFilesDone();
+        return 0;
+
+    case WM_FONT_VERIFY_READY: {
+        std::optional<ResolvedFonts> verified;
+        {
+            std::lock_guard<std::mutex> lock(fontVerifyMutex_);
+            if (static_cast<uint64_t>(wParam) == fontVerifyGen_) {
+                verified = std::move(pendingVerifiedFonts_);
+            }
+            pendingVerifiedFonts_.reset();
+        }
+        if (verified && *verified != resolvedFonts_) {
+            resolvedFonts_ = std::move(*verified);
+            px::setGlobalUiFonts(resolvedFonts_.zh, resolvedFonts_.en);
+            if (window_) {
+                createFonts(px::windowDpi(window_));
+                for (auto& tab : tabs_) tab.cachedDpi = 0;
+            }
+            if (fontPreviewSurface_) fontPreviewSurface_->invalidate();
+            if (editor_) {
+                const bool wantDWrite = (_wcsicmp(resolvedFonts_.en.c_str(), resolvedFonts_.zh.c_str()) != 0);
+                const int targetTech = wantDWrite ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT;
+                if (sciSend(SCI_GETTECHNOLOGY, 0, 0) != targetTech) {
+                    sciSend(SCI_SETTECHNOLOGY, targetTech, 0);
+                    sciSend(SCI_SETBUFFEREDDRAW, wantDWrite ? 0 : 1, 0);
+                }
+                applyEditorTheme();
+                restyleEditor();
+            }
+            if (preview_) {
+                previewView_.setFonts(resolvedFonts_);
+            }
+            if (window_) {
+                layout();
+                InvalidateRect(window_, nullptr, FALSE);
+                if (editor_ && IsWindowVisible(editor_)) InvalidateRect(editor_, nullptr, FALSE);
+                if (preview_ && IsWindowVisible(preview_)) InvalidateRect(preview_, nullptr, FALSE);
+            }
+        }
+        return 0;
+    }
+
+    case WM_APPBAR_EDGE_READY: {
+        autoHideQueryInFlight_ = false;
+        const uint64_t msgGen = static_cast<uint64_t>(wParam) >> 4;
+        const UINT mask = static_cast<UINT>(wParam) & 0xFu;
+        HMONITOR mon = reinterpret_cast<HMONITOR>(lParam);
+        if (msgGen == autoHideQueryGen_) {
+            autoHideMon_ = mon;
+            autoHideEdgesMask_ = mask;
+            if (mask != 0 && IsZoomed(hwnd) &&
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == mon) {
+                SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        } else if (IsZoomed(hwnd)) {
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    }
 
     case WM_COPYDATA: {
         if (windowClosing_) return 0;
@@ -2401,6 +3080,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_DESTROY:
         windowClosing_ = true;
+        shutdownRequested_.store(true, std::memory_order_release);
         KillTimer(hwnd, TIMER_TOAST);
         KillTimer(hwnd, TIMER_NAV_ANIM);
         KillTimer(hwnd, TIMER_VIEW_ANIM);
@@ -2413,11 +3093,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         KillTimer(hwnd, TIMER_RAIL_ANIM);
         KillTimer(hwnd, TIMER_RAIL_COLLAPSE);
         KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
-        KillTimer(hwnd, TIMER_PREWARM_FONTS);
+        KillTimer(hwnd, TIMER_RESTYLE_DEBOUNCE);
         KillTimer(hwnd, TIMER_PANE_REVEAL);
+        KillTimer(hwnd, TIMER_THEME_REFRESH);
+        restylePending_ = false;
         paneRevealPending_ = false;
-        editorAlphaGated_ = false;
-        previewAlphaGated_ = false;
         draggingSplit_ = false;
         splitDragPending_ = false;
         splitDragCompositing_ = false;
@@ -2488,11 +3168,19 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     mainBuffer_.excludeRect(cr);
                 }
             };
-            // On Win11 Acrylic, editor_ and preview_ are opaque WS_EX_LAYERED children; keep their
-            // underlying card interiors painted with opaque cardBg to prevent transparent resize seams.
+            // 非 Acrylic 路径排除 editor_ 与 preview_；Acrylic 路径下 preview_ 已直接输出满不透明像素，
+            // 首绘验证后亦可排除减少重复填充，而 editor_ 保留底层 cardBg 防止缩放缝隙
             if (!acrylicBackdrop_) {
                 excludeChild(editor_);
                 excludeChild(preview_);
+            } else if (preview_ && IsWindowVisible(preview_)) {
+                RECT pr{};
+                GetClientRect(preview_, &pr);
+                const int pw = static_cast<int>(pr.right - pr.left);
+                const int ph = static_cast<int>(pr.bottom - pr.top);
+                if (pw > 0 && ph > 0 && previewView_.hasCommittedFrameForSize(pw, ph)) {
+                    excludeChild(preview_);
+                }
             }
             excludeChild(settingsPage_);
             inMainPaint_ = true;
@@ -2648,7 +3336,7 @@ bool Application::createControls() {
 
     SetLastError(0);
     editor_ = CreateWindowExW(0, L"Scintilla", nullptr,
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_HSCROLL,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         0, 0, 1, 1, window_, ctrlId(ID_EDITOR), instance_, nullptr);
     if (!editor_ || !IsWindow(editor_)) {
         const DWORD err = GetLastError();
@@ -2678,10 +3366,9 @@ bool Application::createControls() {
     }
     sciPtr_ = static_cast<intptr_t>(SendMessageW(editor_, SCI_GETDIRECTPOINTER, 0, 0));
 
-    // Configure Scintilla with DirectWriteDC + GDI buffered draw so CJK glyphs render crisp
-    // and child-window splitter resizing stays 100% tear-free without DXGI swapchain stalls.
-    sciSend(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC, 0);
-    sciSend(SCI_SETBUFFEREDDRAW, 0, 0);
+    // 冷启动默认使用纯 GDI ClearType（零 D2D/DWrite/D3D11/WARP 依赖）；若配置了独立中英分离字体，首帧后再按需升级 DirectWriteDC。
+    sciSend(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DEFAULT, 0);
+    sciSend(SCI_SETBUFFEREDDRAW, 1, 0);
     sciSend(SCI_SETFONTQUALITY, SC_EFF_QUALITY_LCD_OPTIMIZED, 0);
     const std::string localeUtf8 = wideToUtf8(px::systemDefaultLocaleName());
     sciSend(SCI_SETFONTLOCALE, 0, reinterpret_cast<LPARAM>(localeUtf8.c_str()));
@@ -2759,20 +3446,22 @@ bool Application::createControls() {
     activeTab_ = 0;
 
     SetLastError(0);
-    const bool previewCreated = previewView_.create(window_, instance_, ID_PREVIEW, palette_, settings_.fontSizePt);
+    const bool previewCreated = previewView_.create(
+        window_, instance_, ID_PREVIEW, palette_, settings_.fontSizePt,
+        resolvedFonts_, isEnglishUi(), settings_.limitLineWidth);
     preview_ = previewCreated ? previewView_.hwnd() : nullptr;
     if (preview_ && IsWindow(preview_)) {
-        previewView_.setFonts(resolvedFonts_);
-        previewView_.setEnglishUi(isEnglishUi());
-        previewView_.setLimitLineWidth(settings_.limitLineWidth);
         previewView_.setScrollCallback([this]() {
-            if (syncingScroll_ || draggingWsScroll_) return;
+            if (syncingScroll_ || isDraggingAnyScrollbar()) return;
             if (settings_.syncScroll) syncEditorToPreview();
-            updateWorkspaceScrollbar(true, ScrollDriver::Preview);
+            updatePaneScrollbar(ScrollPane::Preview, true);
+            if (settings_.syncScroll) {
+                updatePaneScrollbar(ScrollPane::Editor, true);
+            }
         });
         previewView_.setScrollMetricsCallback([this](bool userActivity) {
-            if (syncingScroll_ || draggingWsScroll_) return;
-            updateWorkspaceScrollbar(userActivity, userActivity ? ScrollDriver::Preview : ScrollDriver::Auto);
+            if (syncingScroll_ || isDraggingAnyScrollbar()) return;
+            updatePaneScrollbar(ScrollPane::Preview, userActivity);
         });
         previewView_.setSourceLineCallback([this](int zeroBasedLine) {
             jumpToSourceLine(zeroBasedLine);
@@ -2795,7 +3484,6 @@ bool Application::createControls() {
     applyEditorTheme();
     const wchar_t* themeName = palette_.dark ? L"DarkMode_Explorer" : L"Explorer";
     SetWindowTheme(editor_, themeName, nullptr);
-    sciSend(SCI_SETFOCUS, 1, 0);
     return true;
 }
 
@@ -3143,11 +3831,36 @@ void Application::moveRailOverlayOnly() {
         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+Application::RailOverlayRenderKey Application::buildRailOverlayRenderKey(int dpi) const {
+    RailOverlayRenderKey key{};
+    key.width = railOverlayW_;
+    key.height = railOverlayH_;
+    key.dpi = dpi;
+    key.dark = palette_.dark;
+    key.primary = palette_.primary;
+    key.cardBg = palette_.cardBg;
+    key.toolbarBg = palette_.toolbarBg;
+    key.primaryContainer = palette_.primaryContainer;
+    key.railPosition = settings_.railPosition;
+    key.compactRail = compactRail_;
+    key.railHovered = railHovered_;
+    key.expandPos = railExpandAnimPos_;
+    key.navPos = navAnimPos_;
+    key.navAnimActive = navAnimActive_;
+    key.hoverId = railOverlayHoverId_;
+    key.pressId = railOverlayPressId_;
+    key.settingsPageVisible = settingsPageVisible_;
+    key.englishUi = isEnglishUi();
+    key.valid = true;
+    return key;
+}
+
 void Application::repositionRailOverlay() {
     if (!railOverlay_ || !window_) return;
     if (!IsWindowVisible(window_) || IsIconic(window_)) {
         if (IsWindowVisible(railOverlay_)) ShowWindow(railOverlay_, SW_HIDE);
         railOverlayShown_ = false;
+        railOverlayRenderKey_.valid = false;
         return;
     }
     RECT rc{};
@@ -3165,11 +3878,15 @@ void Application::repositionRailOverlay() {
     if (!railOverlayShown_) {
         railOverlayShown_ = true;
         renderRailOverlay();
-        ShowWindow(railOverlay_, SW_SHOWNOACTIVATE);
         SetWindowPos(railOverlay_, HWND_TOP, screenPt.x, screenPt.y, railOverlayW_, railOverlayH_,
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
-        renderRailOverlay();
+        const RailOverlayRenderKey key = buildRailOverlayRenderKey(dpi);
+        if (key == railOverlayRenderKey_ && railOverlayBuf_.hasContent()) {
+            moveRailOverlayOnly();
+        } else {
+            renderRailOverlay();
+        }
     }
 }
 
@@ -3215,10 +3932,16 @@ void Application::renderRailOverlay() {
     if (!railOverlay_ || !window_ || railOverlayW_ <= 0 || railOverlayH_ <= 0) return;
     if (!IsWindowVisible(window_) || IsIconic(window_)) return;
 
+    const int dpi = px::windowDpi(window_);
+    const RailOverlayRenderKey key = buildRailOverlayRenderKey(dpi);
+    if (key == railOverlayRenderKey_ && railOverlayBuf_.hasContent()) {
+        moveRailOverlayOnly();
+        return;
+    }
+
     HDC screenDc = GetDC(nullptr);
     if (!screenDc) return;
 
-    const int dpi = px::windowDpi(window_);
     const RECT fullRc{0, 0, railOverlayW_, railOverlayH_};
     HDC dc = railOverlayBuf_.begin(screenDc, railOverlayW_, railOverlayH_, fullRc, true);
     if (!dc) {
@@ -3436,6 +4159,7 @@ void Application::renderRailOverlay() {
 
     const SIZE sz{railOverlayW_, railOverlayH_};
     railOverlayBuf_.presentLayered(railOverlay_, railOverlayScreenPos_, sz, 255);
+    railOverlayRenderKey_ = key;
     ReleaseDC(nullptr, screenDc);
 }
 
@@ -4023,11 +4747,8 @@ void Application::layout() {
         previewCardRect_ = RECT{0, 0, 0, 0};
         splitDividerRect_ = RECT{0, 0, 0, 0};
         splitHandleRect_ = RECT{0, 0, 0, 0};
-        wsScrollTrackRect_ = RECT{0, 0, 0, 0};
-        wsScrollThumbRect_ = RECT{0, 0, 0, 0};
-        wsScrollCanScroll_ = false;
-        wsScrollHovered_ = false;
-        wsScrollThumbHovered_ = false;
+        resetPaneScrollbar(editorScroll_);
+        resetPaneScrollbar(previewScroll_);
         stopWorkspaceScrollAnim();
         auto setChildVisible = [](HWND child, bool wanted) {
             if (!child || !IsWindow(child)) return;
@@ -4166,6 +4887,7 @@ void Application::endSplitDragCompositing(bool restoreVisibility) {
     splitDragCompositing_ = false;
     const bool restoreFocus = splitDragRestoreFocus_;
     splitDragRestoreFocus_ = false;
+    pageChildScratchBuf_.reset();
 
     if (!window_ || !IsWindow(window_)) return;
     if (!restoreVisibility || settingsPageVisible_ || pageAnimActive_) return;
@@ -4174,55 +4896,31 @@ void Application::endSplitDragCompositing(bool restoreVisibility) {
     const bool wantEditor = (settings_.viewMode != ViewMode::Preview) && editor_ && IsWindow(editor_);
     const bool wantPreview = (settings_.viewMode != ViewMode::Editor) && preview_ && IsWindow(preview_);
 
-    auto revealPane = [this, windowDrawable](HWND pane, bool isPreview, bool wanted, bool& alphaGated) {
+    auto revealPane = [this, windowDrawable](HWND pane, bool isPreview, bool wanted) {
         if (!pane || !IsWindow(pane)) return;
         if (!wanted) {
             if ((GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE) != 0) {
                 SetWindowPos(pane, nullptr, 0, 0, 0, 0,
                     SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             }
-            if (acrylicBackdrop_ && alphaGated) {
-                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
-                    fallbackRemoveLayeredStyle(pane, alphaGated);
-                }
-            }
             return;
         }
         const bool alreadyVis = (GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE) != 0;
-        const bool gateAlpha = windowDrawable && acrylicBackdrop_ && !alreadyVis &&
-            ((GetWindowLongPtrW(pane, GWL_EXSTYLE) & WS_EX_LAYERED) != 0);
-        if (gateAlpha) {
-            if (!setPaneLayeredAlpha(pane, 0, alphaGated)) {
-                fallbackRemoveLayeredStyle(pane, alphaGated);
-            }
-        }
         if (!alreadyVis) {
             SetWindowPos(pane, nullptr, 0, 0, 0, 0,
                 SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
         }
         if (windowDrawable) {
-            const bool paintedOk = paintAndVerifyPane(pane, isPreview);
-            if (gateAlpha) {
-                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
-                    fallbackRemoveLayeredStyle(pane, alphaGated);
-                    InvalidateRect(pane, nullptr, FALSE);
-                }
-            }
-            if (!paintedOk) {
+            if (!paintAndVerifyPane(pane, isPreview)) {
                 InvalidateRect(pane, nullptr, FALSE);
             }
         } else {
-            if (acrylicBackdrop_ && alphaGated) {
-                if (!setPaneLayeredAlpha(pane, 255, alphaGated)) {
-                    fallbackRemoveLayeredStyle(pane, alphaGated);
-                }
-            }
             InvalidateRect(pane, nullptr, FALSE);
         }
     };
 
-    revealPane(preview_, true, wantPreview, previewAlphaGated_);
-    revealPane(editor_, false, wantEditor, editorAlphaGated_);
+    revealPane(preview_, true, wantPreview);
+    revealPane(editor_, false, wantEditor);
 
     if (restoreFocus && wantEditor && GetActiveWindow() == window_ && GetFocus() != editor_) {
         SetFocus(editor_);
@@ -4350,7 +5048,16 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
     const bool showEditor = settings_.viewMode != ViewMode::Preview && editor_ != nullptr;
     const bool showPreview = settings_.viewMode != ViewMode::Editor && preview_ != nullptr;
     const bool isSplit = settings_.viewMode == ViewMode::Split;
+    const bool splitDraggable = isSplit && !settings_.limitLineWidth;
     const int scrollGutterW = px::dpiScale(12, dpi);
+    const int scrollOuterInset = std::max(1, px::dpiScale(1, dpi));
+    const int splitHitHalf = px::dpiScale(5, dpi);
+    const RECT oldEditorTrack = editorScroll_.trackRect;
+    const RECT oldPreviewTrack = previewScroll_.trackRect;
+    const float oldEditorAlpha = editorScroll_.alpha;
+    const float oldPreviewAlpha = previewScroll_.alpha;
+    editorScroll_.trackRect = RECT{0, 0, 0, 0};
+    previewScroll_.trackRect = RECT{0, 0, 0, 0};
 
     RECT nextEditorRect{};
     RECT nextPreviewRect{};
@@ -4370,19 +5077,32 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         const bool editorAtLeft = !isSplit || !previewOnLeft;
         const bool editorAtRight = !isSplit || previewOnLeft;
         const int leftPad = editorAtLeft ? insetX : midInsetX;
-        const int rightPad = editorAtRight ? scrollGutterW : midInsetX;
+        const PaneScrollGutterLayout edGutter = computePaneScrollGutter(
+            editorCardRect_.right, scrollGutterW, scrollOuterInset, splitHitHalf,
+            isSplit && !editorAtRight, splitDraggable);
+        const int rightPad = edGutter.contentRightPad;
         const int ex = editorCardRect_.left + leftPad;
         const int ey = editorCardRect_.top + hdrH + px::dpiScale(4, dpi);
         const int ew = std::max(40, static_cast<int>(editorCardRect_.right - rightPad) - ex);
         const int eh = std::max(40, static_cast<int>(editorCardRect_.bottom - editorCardRect_.top) - hdrH - insetBottom - px::dpiScale(4, dpi));
         nextEditorRect = RECT{ex, ey, ex + ew, ey + eh};
         moveEditor = childNeedsMove(editor_, nextEditorRect, lastEditorRect_);
+        editorScroll_.trackRect = RECT{
+            edGutter.trackLeft,
+            editorCardRect_.top + hdrH + px::dpiScale(6, dpi),
+            edGutter.trackRight,
+            std::max(static_cast<int>(editorCardRect_.top + hdrH + px::dpiScale(20, dpi)),
+                     static_cast<int>(editorCardRect_.bottom - px::dpiScale(8, dpi)))
+        };
     }
     if (showPreview) {
         const bool previewAtLeft = !isSplit || previewOnLeft;
         const bool previewAtRight = !isSplit || !previewOnLeft;
         const int leftPad = previewAtLeft ? insetX : midInsetX;
-        const int rightPad = previewAtRight ? scrollGutterW : midInsetX;
+        const PaneScrollGutterLayout pvGutter = computePaneScrollGutter(
+            previewCardRect_.right, scrollGutterW, scrollOuterInset, splitHitHalf,
+            isSplit && !previewAtRight, splitDraggable);
+        const int rightPad = pvGutter.contentRightPad;
         const int padTop = px::dpiScale(8, dpi);
         const int px0 = previewCardRect_.left + leftPad;
         const int py0 = previewCardRect_.top + hdrH + padTop;
@@ -4390,15 +5110,14 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         const int ph = std::max(40, static_cast<int>(previewCardRect_.bottom - insetBottom) - py0);
         nextPreviewRect = RECT{px0, py0, px0 + pw, py0 + ph};
         movePreview = childNeedsMove(preview_, nextPreviewRect, lastPreviewRect_);
+        previewScroll_.trackRect = RECT{
+            pvGutter.trackLeft,
+            previewCardRect_.top + hdrH + px::dpiScale(6, dpi),
+            pvGutter.trackRight,
+            std::max(static_cast<int>(previewCardRect_.top + hdrH + px::dpiScale(20, dpi)),
+                     static_cast<int>(previewCardRect_.bottom - px::dpiScale(8, dpi)))
+        };
     }
-
-    wsScrollTrackRect_ = RECT{
-        workspaceCardRect_.right - scrollGutterW,
-        workspaceCardRect_.top + hdrH + px::dpiScale(6, dpi),
-        workspaceCardRect_.right - px::dpiScale(1, dpi),
-        std::max(static_cast<int>(workspaceCardRect_.top + hdrH + px::dpiScale(20, dpi)),
-                 static_cast<int>(workspaceCardRect_.bottom - px::dpiScale(8, dpi)))
-    };
 
     if (moveEditor || movePreview) {
         // 批量调整子窗口期间屏蔽同步滚动回环，防止 Scintilla WM_SIZE 触发额外的一次预览重绘；
@@ -4446,7 +5165,19 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
     if (showEditor) {
         updateEditorMargins();
     }
-    updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+    updateWorkspaceScrollbars(false);
+    if (oldEditorAlpha > 0.005f && !rectEqual(oldEditorTrack, editorScroll_.trackRect) &&
+        oldEditorTrack.right > oldEditorTrack.left && oldEditorTrack.bottom > oldEditorTrack.top) {
+        RECT dirtyOld = oldEditorTrack;
+        InflateRect(&dirtyOld, 2, 2);
+        InvalidateRect(window_, &dirtyOld, FALSE);
+    }
+    if (oldPreviewAlpha > 0.005f && !rectEqual(oldPreviewTrack, previewScroll_.trackRect) &&
+        oldPreviewTrack.right > oldPreviewTrack.left && oldPreviewTrack.bottom > oldPreviewTrack.top) {
+        RECT dirtyOld = oldPreviewTrack;
+        InflateRect(&dirtyOld, 2, 2);
+        InvalidateRect(window_, &dirtyOld, FALSE);
+    }
 
     const bool hideChildrenForTransition = pageAnimActive_ || capturingPageSnap_ || splitDragCompositing_;
     const bool visibleEditor = showEditor && !hideChildrenForTransition;
@@ -5293,7 +6024,7 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
     }
 }
 
-// 绘制合并后的单一工作区圆角卡片外壳（顶栏含预览徽章与宽松格式工具栏，双栏中间以实线分割，右侧绘无底框浮现滚动条）
+// 绘制合并后的单一工作区圆角卡片外壳（顶栏含预览徽章与宽松格式工具栏，双栏中间以实线分割，预览与语法区右侧各自绘无底框浮现滚动条）
 void Application::paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty) {
     if (workspaceCardRect_.right <= workspaceCardRect_.left || workspaceCardRect_.bottom <= workspaceCardRect_.top) return;
     if (!rectsIntersect(dirty, workspaceCardRect_)) return;
@@ -5304,7 +6035,22 @@ void Application::paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty) {
     const int hdrPad = px::dpiScale(apple::kCardHeaderPadDp, dpi);
     const float badgeR = px::dpiScaleF(apple::kChipRadiusDp, dpi);
 
-    px::drawCard(dc, workspaceCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
+    const int inset = static_cast<int>(std::ceil(cardR * (1.0f + apple::kCornerSmoothing))) + 2;
+    const RECT innerSafe{
+        workspaceCardRect_.left + inset,
+        workspaceCardRect_.top + inset,
+        workspaceCardRect_.right - inset,
+        workspaceCardRect_.bottom - inset
+    };
+    const bool interiorOnly =
+        innerSafe.right > innerSafe.left && innerSafe.bottom > innerSafe.top &&
+        dirty.left >= innerSafe.left && dirty.top >= innerSafe.top &&
+        dirty.right <= innerSafe.right && dirty.bottom <= innerSafe.bottom;
+    if (interiorOnly) {
+        px::fillSolid(dc, dirty, palette_.cardBg);
+    } else {
+        px::drawCard(dc, workspaceCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
+    }
 
     RECT headerArea{workspaceCardRect_.left, workspaceCardRect_.top + 1,
         workspaceCardRect_.right, workspaceCardRect_.top + hdrH + 2};
@@ -5386,31 +6132,34 @@ void Application::paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty) {
         }
     }
 
-    // 最右侧单一无底框自动淡出同步滚动条（仅绘胶囊滑块，无灰色轨道方框）
-    if (rectsIntersect(dirty, wsScrollTrackRect_)) {
-        paintWorkspaceScrollbar(dc, dpi);
+    // 预览与语法双栏各自的无底框自动淡出比例滚动条（仅绘胶囊滑块，无灰色轨道方框）
+    if (previewScroll_.canScroll && rectsIntersect(dirty, previewScroll_.trackRect)) {
+        paintPaneScrollbar(dc, previewScroll_, dpi);
+    }
+    if (editorScroll_.canScroll && rectsIntersect(dirty, editorScroll_.trackRect)) {
+        paintPaneScrollbar(dc, editorScroll_, dpi);
     }
 }
 
-void Application::paintWorkspaceScrollbar(HDC dc, int dpi) {
-    if (!wsScrollCanScroll_ || wsScrollAlpha_ <= 0.005f) return;
-    if (wsScrollThumbRect_.bottom <= wsScrollThumbRect_.top) return;
+void Application::paintPaneScrollbar(HDC dc, const PaneScrollbarState& sb, int dpi) {
+    if (!sb.canScroll || sb.alpha <= 0.005f) return;
+    if (sb.thumbRect.bottom <= sb.thumbRect.top) return;
 
     const float baseW = px::dpiScaleF(4.0f, dpi);
     const float expandedW = px::dpiScaleF(6.0f, dpi);
-    const float hoverT = std::clamp(wsScrollHoverT_, 0.0f, 1.0f);
+    const float hoverT = std::clamp(sb.hoverT, 0.0f, 1.0f);
     const int drawW = std::max(2, static_cast<int>(std::lround(baseW + (expandedW - baseW) * hoverT)));
-    const int rightEdge = static_cast<int>(wsScrollTrackRect_.right) - px::dpiScale(2, dpi);
-    const RECT pill{rightEdge - drawW, wsScrollThumbRect_.top, rightEdge, wsScrollThumbRect_.bottom};
+    const int rightEdge = static_cast<int>(sb.trackRect.right) - px::dpiScale(2, dpi);
+    const RECT pill{rightEdge - drawW, sb.thumbRect.top, rightEdge, sb.thumbRect.bottom};
     if (pill.right <= pill.left || pill.bottom <= pill.top) return;
 
     const float baseAlpha = palette_.dark ? 0.30f : 0.25f;
     const float hoverAlpha = palette_.dark ? 0.46f : 0.42f;
     const float dragAlpha = palette_.dark ? 0.62f : 0.56f;
-    const float targetTint = draggingWsScroll_
+    const float targetTint = sb.dragging
         ? dragAlpha
         : (baseAlpha + (hoverAlpha - baseAlpha) * hoverT);
-    const float finalBlend = std::clamp(targetTint * wsScrollAlpha_, 0.0f, 0.72f);
+    const float finalBlend = std::clamp(targetTint * sb.alpha, 0.0f, 0.72f);
     if (finalBlend <= 0.004f) return;
 
     const COLORREF thumbCol = blendColor(palette_.cardBg, palette_.onSurface, finalBlend);
@@ -5823,7 +6572,7 @@ void Application::layoutSettings(const RECT& client) {
                 ? std::wstring(defaultMathFontFamily())
                 : (fontCategory_ == FontCategory::Code)
                     ? std::wstring(defaultCodeFontFamily())
-                    : readSystemDefaultFontFamily();
+                    : systemDefaultFontFamilyCached();
             defRow.subLabel = fontDisplayName(catalog, resolvedDef, eng);
             defRow.isOpenTypeMath = (fontCategory_ == FontCategory::Math);
             defRow.isDedicatedCode = (fontCategory_ == FontCategory::Code);
@@ -6140,6 +6889,28 @@ int Application::hitTestSettingsId(int x, int y) const {
         if (ptIn(h.rect, x, y)) return static_cast<int>(h.id);
     }
     return 0;
+}
+
+RECT Application::rectForSettingsId(int id) const {
+    if (id <= 0) return RECT{0, 0, 0, 0};
+    for (const auto& h : settingsHits_) {
+        if (static_cast<int>(h.id) == id) {
+            RECT r = h.rect;
+            InflateRect(&r, 4, 4);
+            return r;
+        }
+    }
+    return RECT{0, 0, 0, 0};
+}
+
+void Application::invalidateSettingsId(int id) {
+    if (!settingsPage_ || id == 0) return;
+    const RECT r = rectForSettingsId(id);
+    if (r.right > r.left && r.bottom > r.top) {
+        InvalidateRect(settingsPage_, &r, FALSE);
+    } else {
+        InvalidateRect(settingsPage_, nullptr, FALSE);
+    }
 }
 
 // 绘制设置页当前页面（根页卡片 / 配色预览图库 / 字体实时预览与列表 / 快捷键筛选与按键帽）及悬浮滚动条
@@ -7116,11 +7887,15 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         }
         const int hit = hitTestSettingsId(x, y);
         if (hit != settingsHoverId_) {
+            const int prevHover = settingsHoverId_;
             settingsHoverId_ = hit;
             if (settingsPressId_ != 0) {
                 setSwitchPressedState(hit == settingsPressId_ ? settingsPressId_ : 0);
             }
-            if (!subPageAnimActive_) InvalidateRect(hwnd, nullptr, FALSE);
+            if (!subPageAnimActive_) {
+                invalidateSettingsId(prevHover);
+                invalidateSettingsId(hit);
+            }
         }
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
@@ -7128,10 +7903,15 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
     }
     case WM_MOUSELEAVE:
         if (!draggingSettingsScroll_ && (settingsHoverId_ != 0 || settingsPressId_ != 0)) {
+            const int prevHover = settingsHoverId_;
+            const int prevPress = settingsPressId_;
             settingsHoverId_ = 0;
             settingsPressId_ = 0;
             setSwitchPressedState(0);
-            if (!subPageAnimActive_) InvalidateRect(hwnd, nullptr, FALSE);
+            if (!subPageAnimActive_) {
+                invalidateSettingsId(prevHover);
+                if (prevPress != prevHover) invalidateSettingsId(prevPress);
+            }
         }
         return 0;
     case WM_LBUTTONDOWN: {
@@ -7146,7 +7926,9 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
                 draggingSettingsScroll_ = true;
                 settingsScrollDragOffset_ = y - static_cast<int>(settingsScrollThumbRect_.top);
                 SetCapture(hwnd);
-                InvalidateRect(hwnd, nullptr, FALSE);
+                RECT sr = settingsScrollTrackRect_;
+                InflateRect(&sr, 4, 4);
+                InvalidateRect(hwnd, &sr, FALSE);
             } else {
                 const int trackH = static_cast<int>(settingsScrollTrackRect_.bottom - settingsScrollTrackRect_.top);
                 const int thumbH = static_cast<int>(settingsScrollThumbRect_.bottom - settingsScrollThumbRect_.top);
@@ -7166,27 +7948,44 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
             cancelHotkeyRecording(true);
         }
         if (hit != 0) {
+            const int prevHover = settingsHoverId_;
+            const int prevPress = settingsPressId_;
             settingsPressId_ = hit;
             settingsHoverId_ = hit;
             setSwitchPressedState(hit);
             SetCapture(hwnd);
-            if (!subPageAnimActive_) InvalidateRect(hwnd, nullptr, FALSE);
+            if (!subPageAnimActive_) {
+                if (prevHover != hit) invalidateSettingsId(prevHover);
+                if (prevPress != hit && prevPress != prevHover) invalidateSettingsId(prevPress);
+                invalidateSettingsId(hit);
+            }
         }
         return 0;
     }
     case WM_LBUTTONUP: {
         const bool wasDraggingScroll = draggingSettingsScroll_;
+        const int prevHover = settingsHoverId_;
         const int wasPressed = settingsPressId_;
         draggingSettingsScroll_ = false;
         settingsPressId_ = 0;
         setSwitchPressedState(0);
         if (GetCapture() == hwnd) ReleaseCapture();
         if (wasDraggingScroll) {
-            InvalidateRect(hwnd, nullptr, FALSE);
+            if (settingsScrollTrackRect_.right > settingsScrollTrackRect_.left) {
+                RECT sr = settingsScrollTrackRect_;
+                InflateRect(&sr, 4, 4);
+                InvalidateRect(hwnd, &sr, FALSE);
+            } else {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         }
         const int hit = hitTestSettingsId(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-        if (!subPageAnimActive_) InvalidateRect(hwnd, nullptr, FALSE);
+        if (!subPageAnimActive_) {
+            invalidateSettingsId(wasPressed);
+            if (prevHover != wasPressed) invalidateSettingsId(prevHover);
+            if (hit != wasPressed && hit != prevHover) invalidateSettingsId(hit);
+        }
         if (hit != 0 && hit == wasPressed) {
             handleCommand(static_cast<UINT>(hit));
         }
@@ -7200,10 +7999,19 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         return DefWindowProcW(hwnd, message, wParam, lParam);
     case WM_CAPTURECHANGED:
         if (draggingSettingsScroll_ || settingsPressId_ != 0) {
+            const bool wasDrag = draggingSettingsScroll_;
+            const int prevPress = settingsPressId_;
             draggingSettingsScroll_ = false;
             settingsPressId_ = 0;
             setSwitchPressedState(0);
-            if (!subPageAnimActive_) InvalidateRect(hwnd, nullptr, FALSE);
+            if (!subPageAnimActive_) {
+                if (wasDrag && settingsScrollTrackRect_.right > settingsScrollTrackRect_.left) {
+                    RECT sr = settingsScrollTrackRect_;
+                    InflateRect(&sr, 4, 4);
+                    InvalidateRect(hwnd, &sr, FALSE);
+                }
+                invalidateSettingsId(prevPress);
+            }
         }
         return 0;
     case WM_KEYDOWN: {
@@ -7326,7 +8134,7 @@ void Application::smoothScrollSettingsBy(double deltaPx, bool fastResponse) {
     if (!settingsSmoothActive_) {
         settingsSmoothActive_ = true;
         settingsSmoothLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_SETTINGS_SCROLL, 8, nullptr);
+        SetTimer(settingsPage_, TIMER_SETTINGS_SCROLL, animationIntervalMs(), nullptr);
     }
 }
 
@@ -7717,7 +8525,7 @@ void Application::applyFontSizePt(int nextPt, bool saveNow) {
         applyEditorTheme();
         restyleEditor();
         refreshPreview();
-        updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+        updateWorkspaceScrollbars(false);
         if (window_) InvalidateRect(window_, nullptr, FALSE);
         if (settingsPageVisible_ && settingsPage_) InvalidateRect(settingsPage_, nullptr, FALSE);
         if (fontPopoverVisible_ && fontPopover_) InvalidateRect(fontPopover_, nullptr, FALSE);
@@ -8078,7 +8886,7 @@ void Application::startTabDropdownAnimation(double targetPos) {
     if (!tabDropdownAnimActive_) {
         tabDropdownAnimActive_ = true;
         tabDropdownAnimLastQpc_ = qpcNow();
-        SetTimer(window_, TIMER_DROPDOWN_ANIM, 8, nullptr);
+        SetTimer(window_, TIMER_DROPDOWN_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -8100,8 +8908,14 @@ void Application::stopTabDropdownAnimation(bool snapToTarget) {
                 ShowWindow(tabDropdown_, SW_HIDE);
             }
             tabDropdownWindowShown_ = false;
+            tabDropdownContentBuf_.reset();
+            tabDropdownFrameBuf_.reset();
+            tabDropdownContentDirty_ = true;
         } else if (tabDropdownWindowShown_) {
             renderTabDropdownFrame();
+            if (tabDropdownAnimPos_ >= 0.999) {
+                tabDropdownFrameBuf_.reset();
+            }
         }
     }
 }
@@ -8572,144 +9386,177 @@ LRESULT Application::handleTooltip(HWND hwnd, UINT message, WPARAM wParam, LPARA
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-void Application::invalidateWorkspaceScrollbar() {
+Application::PaneScrollbarState& Application::paneScrollbar(ScrollPane pane) {
+    return (pane == ScrollPane::Preview) ? previewScroll_ : editorScroll_;
+}
+
+const Application::PaneScrollbarState& Application::paneScrollbar(ScrollPane pane) const {
+    return (pane == ScrollPane::Preview) ? previewScroll_ : editorScroll_;
+}
+
+Application::ScrollPane Application::activeDraggingScrollPane() const {
+    if (previewScroll_.dragging) return ScrollPane::Preview;
+    if (editorScroll_.dragging) return ScrollPane::Editor;
+    return ScrollPane::None;
+}
+
+bool Application::isDraggingAnyScrollbar() const {
+    return editorScroll_.dragging || previewScroll_.dragging;
+}
+
+void Application::resetPaneScrollbar(PaneScrollbarState& sb) {
+    sb.trackRect = RECT{0, 0, 0, 0};
+    sb.thumbRect = RECT{0, 0, 0, 0};
+    sb.canScroll = false;
+    sb.hovered = false;
+    sb.thumbHovered = false;
+    sb.dragging = false;
+    sb.dragOffset = 0;
+    sb.ratio = 0.0;
+    sb.thumbFrac = 1.0;
+    sb.alpha = 0.0f;
+    sb.hoverT = 0.0f;
+    sb.holdUntilQpc = 0;
+}
+
+void Application::invalidatePaneScrollbar(const PaneScrollbarState& sb) {
     if (!window_ || settingsPageVisible_) return;
-    if (wsScrollTrackRect_.right <= wsScrollTrackRect_.left || wsScrollTrackRect_.bottom <= wsScrollTrackRect_.top) return;
-    RECT dirty = wsScrollTrackRect_;
+    if (sb.trackRect.right <= sb.trackRect.left || sb.trackRect.bottom <= sb.trackRect.top) return;
+    RECT dirty = sb.trackRect;
     InflateRect(&dirty, 2, 2);
     InvalidateRect(window_, &dirty, FALSE);
 }
 
-void Application::updateWorkspaceScrollbar(bool wake, ScrollDriver driver) {
+void Application::updatePaneScrollbar(ScrollPane pane, bool wake) {
+    if (pane == ScrollPane::None) return;
+    PaneScrollbarState& sb = paneScrollbar(pane);
     if (!window_ || settingsPageVisible_) {
-        wsScrollCanScroll_ = false;
-        wsScrollThumbRect_ = RECT{0, 0, 0, 0};
-        return;
-    }
-    const bool showEditor = settings_.viewMode != ViewMode::Preview && editor_ != nullptr;
-    const bool showPreview = settings_.viewMode != ViewMode::Editor && preview_ != nullptr;
-
-    double edMaxPx = 0.0;
-    double edPosPx = 0.0;
-    double edViewH = 1.0;
-    if (showEditor) {
-        edMaxPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELMAX, 0, 0));
-        edPosPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELPOS, 0, 0));
-        RECT ec{};
-        GetClientRect(editor_, &ec);
-        edViewH = std::max(1.0, static_cast<double>(ec.bottom - ec.top));
-    }
-
-    double pvMaxPx = 0.0;
-    double pvPosPx = 0.0;
-    double pvViewH = 1.0;
-    if (showPreview) {
-        pvMaxPx = static_cast<double>(previewView_.maxScrollPx());
-        pvPosPx = static_cast<double>(previewView_.scrollYPx());
-        pvViewH = std::max(1.0, static_cast<double>(previewView_.viewportHeightPx()));
-    }
-
-    const bool edCan = showEditor && edMaxPx > 0.5;
-    const bool pvCan = showPreview && pvMaxPx > 0.5;
-    const bool prevCan = wsScrollCanScroll_;
-    const RECT prevThumb = wsScrollThumbRect_;
-
-    wsScrollCanScroll_ = edCan || pvCan;
-    if (driver != ScrollDriver::Auto) {
-        wsScrollDriver_ = driver;
-    }
-
-    if (!wsScrollCanScroll_ || wsScrollTrackRect_.bottom <= wsScrollTrackRect_.top) {
-        wsScrollThumbRect_ = RECT{0, 0, 0, 0};
-        wsScrollRatio_ = 0.0;
-        wsScrollThumbFrac_ = 1.0;
-        wsScrollHovered_ = false;
-        wsScrollThumbHovered_ = false;
-        if (prevCan || wsScrollAlpha_ > 0.0f) {
-            wsScrollAlpha_ = 0.0f;
-            wsScrollHoverT_ = 0.0f;
-            stopWorkspaceScrollAnim();
-            invalidateWorkspaceScrollbar();
-        }
+        sb.canScroll = false;
+        sb.thumbRect = RECT{0, 0, 0, 0};
         return;
     }
 
-    const double edRatio = edCan ? std::clamp(edPosPx / edMaxPx, 0.0, 1.0) : 0.0;
-    const double pvRatio = pvCan ? std::clamp(pvPosPx / pvMaxPx, 0.0, 1.0) : 0.0;
-    const double edFrac = edCan ? std::clamp(edViewH / (edViewH + edMaxPx), 0.02, 1.0) : 1.0;
-    const double pvFrac = pvCan ? std::clamp(pvViewH / (pvViewH + pvMaxPx), 0.02, 1.0) : 1.0;
+    const bool isPreview = (pane == ScrollPane::Preview);
+    const bool showPane = isPreview
+        ? (settings_.viewMode != ViewMode::Editor && preview_ != nullptr)
+        : (settings_.viewMode != ViewMode::Preview && editor_ != nullptr);
 
-    if (edCan && pvCan) {
-        if (wsScrollDriver_ == ScrollDriver::Preview) {
-            wsScrollRatio_ = pvRatio;
-        } else if (wsScrollDriver_ == ScrollDriver::Thumb) {
-            // Preserve exact dragged ratio while thumb drag is active
-            if (!draggingWsScroll_) wsScrollRatio_ = edRatio;
+    double maxPx = 0.0;
+    double posPx = 0.0;
+    double viewH = 1.0;
+    if (showPane) {
+        if (isPreview) {
+            maxPx = static_cast<double>(previewView_.maxScrollPx());
+            posPx = static_cast<double>(previewView_.scrollYPx());
+            viewH = std::max(1.0, static_cast<double>(previewView_.viewportHeightPx()));
         } else {
-            wsScrollRatio_ = edRatio;
+            maxPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0));
+            posPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+            RECT ec{};
+            GetClientRect(editor_, &ec);
+            viewH = std::max(1.0, static_cast<double>(ec.bottom - ec.top));
         }
-        wsScrollThumbFrac_ = std::min(edFrac, pvFrac);
-    } else if (edCan) {
-        wsScrollRatio_ = edRatio;
-        wsScrollThumbFrac_ = edFrac;
-    } else {
-        wsScrollRatio_ = pvRatio;
-        wsScrollThumbFrac_ = pvFrac;
     }
+
+    const bool canScroll = showPane && maxPx > 0.5 && sb.trackRect.bottom > sb.trackRect.top;
+    const bool prevCan = sb.canScroll;
+    const RECT prevThumb = sb.thumbRect;
+    sb.canScroll = canScroll;
+
+    if (!canScroll) {
+        const bool hadVisual = prevCan || sb.alpha > 0.0f;
+        sb.thumbRect = RECT{0, 0, 0, 0};
+        sb.ratio = 0.0;
+        sb.thumbFrac = 1.0;
+        sb.hovered = false;
+        sb.thumbHovered = false;
+        sb.dragging = false;
+        sb.alpha = 0.0f;
+        sb.hoverT = 0.0f;
+        sb.holdUntilQpc = 0;
+        if (hadVisual) {
+            invalidatePaneScrollbar(sb);
+        }
+        if (!editorScroll_.canScroll && !previewScroll_.canScroll) {
+            stopWorkspaceScrollAnim();
+        }
+        return;
+    }
+
+    if (!sb.dragging) {
+        sb.ratio = std::clamp(posPx / maxPx, 0.0, 1.0);
+    }
+    sb.thumbFrac = std::clamp(viewH / (viewH + maxPx), 0.02, 1.0);
 
     const int dpi = px::windowDpi(window_);
-    const int trackTop = static_cast<int>(wsScrollTrackRect_.top);
-    const int trackH = std::max(1, static_cast<int>(wsScrollTrackRect_.bottom - wsScrollTrackRect_.top));
+    const int trackTop = static_cast<int>(sb.trackRect.top);
+    const int trackH = std::max(1, static_cast<int>(sb.trackRect.bottom - sb.trackRect.top));
     const int minThumbH = std::min(trackH, px::dpiScale(30, dpi));
-    const int thumbH = std::clamp(static_cast<int>(std::lround(trackH * wsScrollThumbFrac_)), minThumbH, trackH);
+    const int thumbH = std::clamp(static_cast<int>(std::lround(trackH * sb.thumbFrac)), minThumbH, trackH);
     const int travel = std::max(0, trackH - thumbH);
-    const int thumbTop = trackTop + static_cast<int>(std::lround(travel * wsScrollRatio_));
-    wsScrollThumbRect_ = RECT{wsScrollTrackRect_.left, thumbTop, wsScrollTrackRect_.right, thumbTop + thumbH};
+    const int thumbTop = trackTop + static_cast<int>(std::lround(travel * sb.ratio));
+    sb.thumbRect = RECT{sb.trackRect.left, thumbTop, sb.trackRect.right, thumbTop + thumbH};
 
     if (wake) {
-        wakeWorkspaceScrollbar(true);
-    } else if (!rectEqual(prevThumb, wsScrollThumbRect_) && wsScrollAlpha_ > 0.005f) {
-        invalidateWorkspaceScrollbar();
+        wakePaneScrollbar(pane, true);
+    } else if (!rectEqual(prevThumb, sb.thumbRect) && sb.alpha > 0.005f) {
+        invalidatePaneScrollbar(sb);
     }
 }
 
-void Application::applyWorkspaceScrollRatio(double ratio) {
+void Application::updateWorkspaceScrollbars(bool wake) {
+    updatePaneScrollbar(ScrollPane::Editor, wake);
+    updatePaneScrollbar(ScrollPane::Preview, wake);
+}
+
+void Application::applyPaneScrollRatio(ScrollPane pane, double ratio) {
+    if (pane == ScrollPane::None) return;
     const double clamped = std::clamp(ratio, 0.0, 1.0);
-    wsScrollRatio_ = clamped;
-    wsScrollDriver_ = ScrollDriver::Thumb;
+    PaneScrollbarState& activeSb = paneScrollbar(pane);
+    activeSb.ratio = clamped;
 
     const bool showEditor = settings_.viewMode != ViewMode::Preview && editor_ != nullptr;
     const bool showPreview = settings_.viewMode != ViewMode::Editor && preview_ != nullptr;
+    const bool scrollEditor = showEditor && (pane == ScrollPane::Editor || settings_.syncScroll);
+    const bool scrollPreview = showPreview && (pane == ScrollPane::Preview || settings_.syncScroll);
 
     const bool prevSyncing = syncingScroll_;
     syncingScroll_ = true;
-    if (showEditor) {
-        const auto edMaxPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELMAX, 0, 0));
+    if (scrollEditor) {
+        const auto edMaxPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0));
         if (edMaxPx > 0.5) {
             const auto targetPx = static_cast<WPARAM>(std::llround(clamped * edMaxPx));
-            SendMessageW(editor_, SCI_SETVSCROLLPIXELPOS, targetPx, 0);
+            sciSend(SCI_SETVSCROLLPIXELPOS, targetPx, 0);
         }
     }
-    if (showPreview) {
+    if (scrollPreview) {
         previewView_.setScrollRatio(clamped, false);
     }
-    if (showEditor && IsWindowVisible(editor_)) {
+    if (scrollEditor && IsWindowVisible(editor_)) {
         UpdateWindow(editor_);
     }
-    if (showPreview && IsWindowVisible(preview_)) {
+    if (scrollPreview && IsWindowVisible(preview_)) {
         UpdateWindow(preview_);
     }
     syncingScroll_ = prevSyncing;
 
-    updateWorkspaceScrollbar(false, ScrollDriver::Thumb);
-    invalidateWorkspaceScrollbar();
-    if (window_ && wsScrollAlpha_ > 0.005f) {
+    updatePaneScrollbar(pane, false);
+    invalidatePaneScrollbar(activeSb);
+    if (settings_.syncScroll) {
+        const ScrollPane other = (pane == ScrollPane::Editor) ? ScrollPane::Preview : ScrollPane::Editor;
+        if ((other == ScrollPane::Editor && scrollEditor) || (other == ScrollPane::Preview && scrollPreview)) {
+            updatePaneScrollbar(other, true);
+        }
+    }
+    if (window_ && (editorScroll_.alpha > 0.005f || previewScroll_.alpha > 0.005f)) {
         UpdateWindow(window_);
     }
 }
 
-void Application::wakeWorkspaceScrollbar(bool extendHold) {
-    if (!window_ || settingsPageVisible_ || !wsScrollCanScroll_) return;
+void Application::wakePaneScrollbar(ScrollPane pane, bool extendHold) {
+    if (pane == ScrollPane::None || !window_ || settingsPageVisible_) return;
+    PaneScrollbarState& sb = paneScrollbar(pane);
+    if (!sb.canScroll) return;
     const LONGLONG now = qpcNow();
     if (extendHold) {
         static const LONGLONG freq = [] {
@@ -8718,14 +9565,14 @@ void Application::wakeWorkspaceScrollbar(bool extendHold) {
             return f.QuadPart;
         }();
         // Hold visible for 1.15s after scroll activity before fading out
-        wsScrollHoldUntilQpc_ = now + (freq * 115) / 100;
+        sb.holdUntilQpc = now + (freq * 115) / 100;
     }
     if (!wsScrollAnimActive_) {
         wsScrollAnimActive_ = true;
         wsScrollAnimLastQpc_ = now;
-        SetTimer(window_, TIMER_WS_SCROLL_ANIM, 12, nullptr);
+        SetTimer(window_, TIMER_WS_SCROLL_ANIM, animationIntervalMs(), nullptr);
     }
-    invalidateWorkspaceScrollbar();
+    invalidatePaneScrollbar(sb);
 }
 
 void Application::stopWorkspaceScrollAnim() {
@@ -8736,7 +9583,7 @@ void Application::stopWorkspaceScrollAnim() {
 }
 
 void Application::stepWorkspaceScrollAnim() {
-    if (!wsScrollAnimActive_ || !window_ || settingsPageVisible_ || !wsScrollCanScroll_) {
+    if (!wsScrollAnimActive_ || !window_ || settingsPageVisible_) {
         stopWorkspaceScrollAnim();
         return;
     }
@@ -8744,42 +9591,64 @@ void Application::stepWorkspaceScrollAnim() {
     const double dt = std::clamp(qpcSeconds(wsScrollAnimLastQpc_, now), 0.001, 0.05);
     wsScrollAnimLastQpc_ = now;
 
-    const bool activeHoverOrDrag = wsScrollHovered_ || draggingWsScroll_;
-    const bool holdActive = (now < wsScrollHoldUntilQpc_);
-    const float targetAlpha = (activeHoverOrDrag || holdActive) ? 1.0f : 0.0f;
-    const float targetHover = activeHoverOrDrag ? 1.0f : 0.0f;
+    bool anyNeedsTimer = false;
+    bool anyDirty = false;
+    auto stepOne = [&](PaneScrollbarState& sb) {
+        if (!sb.canScroll) {
+            if (sb.alpha > 0.001f || sb.hoverT > 0.001f) {
+                sb.alpha = 0.0f;
+                sb.hoverT = 0.0f;
+                invalidatePaneScrollbar(sb);
+                anyDirty = true;
+            }
+            return;
+        }
+        const bool activeHoverOrDrag = sb.hovered || sb.dragging;
+        const bool holdActive = (now < sb.holdUntilQpc);
+        const float targetAlpha = (activeHoverOrDrag || holdActive) ? 1.0f : 0.0f;
+        const float targetHover = activeHoverOrDrag ? 1.0f : 0.0f;
 
-    const float prevAlpha = wsScrollAlpha_;
-    const float prevHover = wsScrollHoverT_;
+        const float prevAlpha = sb.alpha;
+        const float prevHover = sb.hoverT;
 
-    if (targetAlpha > wsScrollAlpha_) {
-        // Fast crisp fade-in (~110ms)
-        wsScrollAlpha_ = std::min(targetAlpha, wsScrollAlpha_ + static_cast<float>(dt / 0.11));
-    } else if (targetAlpha < wsScrollAlpha_) {
-        // Gentle smooth fade-out (~320ms)
-        wsScrollAlpha_ = std::max(targetAlpha, wsScrollAlpha_ - static_cast<float>(dt / 0.32));
-    }
+        if (targetAlpha > sb.alpha) {
+            // Fast crisp fade-in (~110ms)
+            sb.alpha = std::min(targetAlpha, sb.alpha + static_cast<float>(dt / 0.11));
+        } else if (targetAlpha < sb.alpha) {
+            // Gentle smooth fade-out (~320ms)
+            sb.alpha = std::max(targetAlpha, sb.alpha - static_cast<float>(dt / 0.32));
+        }
 
-    if (targetHover > wsScrollHoverT_) {
-        wsScrollHoverT_ = std::min(targetHover, wsScrollHoverT_ + static_cast<float>(dt / 0.10));
-    } else if (targetHover < wsScrollHoverT_) {
-        wsScrollHoverT_ = std::max(targetHover, wsScrollHoverT_ - static_cast<float>(dt / 0.16));
-    }
+        if (targetHover > sb.hoverT) {
+            sb.hoverT = std::min(targetHover, sb.hoverT + static_cast<float>(dt / 0.10));
+        } else if (targetHover < sb.hoverT) {
+            sb.hoverT = std::max(targetHover, sb.hoverT - static_cast<float>(dt / 0.16));
+        }
 
-    if (std::abs(wsScrollAlpha_ - prevAlpha) > 0.001f || std::abs(wsScrollHoverT_ - prevHover) > 0.001f) {
-        invalidateWorkspaceScrollbar();
+        if (std::abs(sb.alpha - prevAlpha) > 0.001f || std::abs(sb.hoverT - prevHover) > 0.001f) {
+            invalidatePaneScrollbar(sb);
+            anyDirty = true;
+        }
+
+        const bool settled = (std::abs(sb.alpha - targetAlpha) < 0.002f) &&
+                             (std::abs(sb.hoverT - targetHover) < 0.002f);
+        if (settled) {
+            sb.alpha = targetAlpha;
+            sb.hoverT = targetHover;
+        }
+        if (!settled || holdActive || activeHoverOrDrag || sb.alpha > 0.001f) {
+            anyNeedsTimer = true;
+        }
+    };
+
+    stepOne(editorScroll_);
+    stepOne(previewScroll_);
+
+    if (anyDirty) {
         UpdateWindow(window_);
     }
-
-    // Keep timer alive while holding, fading, or animating width; stop cleanly at rest
-    const bool settled = (std::abs(wsScrollAlpha_ - targetAlpha) < 0.002f) &&
-                         (std::abs(wsScrollHoverT_ - targetHover) < 0.002f);
-    if (settled) {
-        wsScrollAlpha_ = targetAlpha;
-        wsScrollHoverT_ = targetHover;
-        if (!holdActive && !activeHoverOrDrag && wsScrollAlpha_ <= 0.001f) {
-            stopWorkspaceScrollAnim();
-        }
+    if (!anyNeedsTimer) {
+        stopWorkspaceScrollAnim();
     }
 }
 
@@ -8840,12 +9709,14 @@ void Application::handleSystemThemeRefresh() {
     const std::wstring prevSysFont(px::systemDefaultFontFamily());
     px::refreshSystemDefaultFont();
     const bool sysFontChanged = (prevSysFont != px::systemDefaultFontFamily());
+    bool fontsChanged = false;
     if (sysFontChanged) {
         invalidateSystemFontCache();
+        refreshSystemDefaultFontCache();
+        const ResolvedFonts nextFonts = resolveFontConfig(settings_.fonts);
+        fontsChanged = (nextFonts != resolvedFonts_);
     }
-    const ResolvedFonts nextFonts = resolveFontConfig(settings_.fonts);
     const bool paletteChanged = (nextPalette.dark != palette_.dark) || (nextPalette.seed != palette_.seed);
-    const bool fontsChanged = (nextFonts != resolvedFonts_);
     if (!paletteChanged && !fontsChanged && !sysFontChanged) {
         sysAccentPreviewValid_ = false;
         return;
@@ -8955,24 +9826,24 @@ bool Application::isActiveDirty() const {
 
 intptr_t Application::createScintillaDoc() {
     if (!editor_) return 0;
-    return static_cast<intptr_t>(SendMessageW(editor_, SCI_CREATEDOCUMENT, 0, SC_DOCUMENTOPTION_DEFAULT));
+    return static_cast<intptr_t>(sciSend(SCI_CREATEDOCUMENT, 0, SC_DOCUMENTOPTION_DEFAULT));
 }
 
 void Application::configureScintillaDoc() {
     if (!editor_) return;
-    SendMessageW(editor_, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
-    SendMessageW(editor_, SCI_SETEOLMODE, SC_EOL_CRLF, 0);
-    SendMessageW(editor_, SCI_SETTABWIDTH, 4, 0);
-    SendMessageW(editor_, SCI_SETUNDOCOLLECTION, 1, 0);
+    sciSend(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
+    sciSend(SCI_SETEOLMODE, SC_EOL_CRLF, 0);
+    sciSend(SCI_SETTABWIDTH, 4, 0);
+    sciSend(SCI_SETUNDOCOLLECTION, 1, 0);
 }
 
 // 退出前解除编辑器当前文档绑定并释放所有标签页持有的 Scintilla 文档引用
 void Application::releaseAllTabDocs() {
     if (editor_ && IsWindow(editor_)) {
-        SendMessageW(editor_, SCI_SETDOCPOINTER, 0, 0);
+        sciSend(SCI_SETDOCPOINTER, 0, 0);
         for (auto& tab : tabs_) {
             if (tab.sciDoc != 0) {
-                SendMessageW(editor_, SCI_RELEASEDOCUMENT, 0, tab.sciDoc);
+                sciSend(SCI_RELEASEDOCUMENT, 0, tab.sciDoc);
                 tab.sciDoc = 0;
             }
         }
@@ -8981,17 +9852,59 @@ void Application::releaseAllTabDocs() {
     activeTab_ = 0;
 }
 
-// 保存当前活动标签页的光标、选区及编辑器/预览窗滚动状态
+// 保存当前活动标签页的光标、选区及编辑器/预览窗滚动状态，并释放 Scintilla 已持有的冗余文本拷贝
 void Application::saveActiveTabViewState() {
     TabState* tab = activeTabPtr();
     if (!tab || !editor_) return;
-    tab->caretPos = static_cast<intptr_t>(SendMessageW(editor_, SCI_GETCURRENTPOS, 0, 0));
-    tab->anchorPos = static_cast<intptr_t>(SendMessageW(editor_, SCI_GETANCHOR, 0, 0));
-    tab->editorScrollPx = static_cast<int>(SendMessageW(editor_, SCI_GETVSCROLLPIXELPOS, 0, 0));
-    tab->editorXOffset = static_cast<int>(SendMessageW(editor_, SCI_GETXOFFSET, 0, 0));
+    tab->caretPos = static_cast<intptr_t>(sciSend(SCI_GETCURRENTPOS, 0, 0));
+    tab->anchorPos = static_cast<intptr_t>(sciSend(SCI_GETANCHOR, 0, 0));
+    tab->editorScrollPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+    tab->editorXOffset = static_cast<int>(sciSend(SCI_GETXOFFSET, 0, 0));
     if (preview_) {
         tab->previewScrollRatio = previewView_.scrollRatio();
     }
+    if (tab->sciDoc != 0) {
+        std::string().swap(tab->document.utf8);
+    }
+}
+
+void Application::ensureTabDocumentLoaded(TabState& tab) {
+    if (!editor_) return;
+    TabState* active = activeTabPtr();
+    if (&tab == active) {
+        readEditor();
+        return;
+    }
+    if (tab.sciDoc == 0 || !tab.document.utf8.empty()) return;
+
+    const intptr_t activeDoc = active ? active->sciDoc : 0;
+    const intptr_t prevCaret = static_cast<intptr_t>(sciSend(SCI_GETCURRENTPOS, 0, 0));
+    const intptr_t prevAnchor = static_cast<intptr_t>(sciSend(SCI_GETANCHOR, 0, 0));
+    const int prevScrollPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+    const int prevXOffset = static_cast<int>(sciSend(SCI_GETXOFFSET, 0, 0));
+
+    initializing_ = true;
+    syncingScroll_ = true;
+    sciSend(SCI_SETDOCPOINTER, 0, tab.sciDoc);
+    const auto length = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+    if (length > 0) {
+        const char* ptr = reinterpret_cast<const char*>(sciSend(SCI_GETCHARACTERPOINTER, 0, 0));
+        if (ptr) {
+            tab.document.utf8.assign(ptr, length);
+        } else {
+            tab.document.utf8.resize(length + 1);
+            sciSend(SCI_GETTEXT, length + 1, reinterpret_cast<LPARAM>(tab.document.utf8.data()));
+            tab.document.utf8.resize(length);
+        }
+    }
+    if (activeDoc != 0) {
+        sciSend(SCI_SETDOCPOINTER, 0, activeDoc);
+        sciSend(SCI_SETSEL, static_cast<WPARAM>(prevAnchor), static_cast<LPARAM>(prevCaret));
+        sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(std::max(0, prevScrollPx)), 0);
+        sciSend(SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, prevXOffset)), 0);
+    }
+    syncingScroll_ = false;
+    initializing_ = false;
 }
 
 // 将指定标签页的 Scintilla 文档与视图状态绑定至编辑器和预览窗
@@ -9003,14 +9916,14 @@ void Application::bindTabToEditor(int index) {
     initializing_ = true;
     syncingScroll_ = true;
     if (tab.sciDoc != 0) {
-        SendMessageW(editor_, SCI_SETDOCPOINTER, 0, tab.sciDoc);
+        sciSend(SCI_SETDOCPOINTER, 0, tab.sciDoc);
     }
     configureScintillaDoc();
     readEditor();
     restyleEditor();
-    SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(tab.anchorPos), static_cast<LPARAM>(tab.caretPos));
-    SendMessageW(editor_, SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(std::max(0, tab.editorScrollPx)), 0);
-    SendMessageW(editor_, SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, tab.editorXOffset)), 0);
+    sciSend(SCI_SETSEL, static_cast<WPARAM>(tab.anchorPos), static_cast<LPARAM>(tab.caretPos));
+    sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(std::max(0, tab.editorScrollPx)), 0);
+    sciSend(SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, tab.editorXOffset)), 0);
     initializing_ = false;
 
     if (preview_) {
@@ -9033,7 +9946,7 @@ void Application::bindTabToEditor(int index) {
 
     updateTitle();
     updateMetrics();
-    updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+    updateWorkspaceScrollbars(false);
     layoutTabBar(false);
     ensureActiveTabVisible();
     if (window_) {
@@ -9313,7 +10226,7 @@ void Application::startTabBarAnimation() {
     if (!tabAnimActive_) {
         tabAnimActive_ = true;
         tabAnimLastQpc_ = qpcNow();
-        SetTimer(window_, TIMER_TAB_ANIM, 8, nullptr);
+        SetTimer(window_, TIMER_TAB_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -9534,7 +10447,7 @@ void Application::activateTab(int index, bool exitSettings) {
 }
 
 // 新建带独立 Scintilla 文档的标签页，自动分配不重复的“未命名”编号并可选立即激活（带平滑阻尼展开动画）
-int Application::createNewTab(std::string_view initialContent, bool reusablePlaceholder, bool activate) {
+int Application::createNewTab(std::string_view initialContent, bool reusablePlaceholder, bool activate, bool deferHeavyWork) {
     if (!editor_) return activeTab_;
     saveActiveTabViewState();
 
@@ -9577,7 +10490,7 @@ int Application::createNewTab(std::string_view initialContent, bool reusablePlac
     initializing_ = true;
     syncingScroll_ = true;
     if (tabs_[static_cast<size_t>(newIdx)].sciDoc != 0) {
-        SendMessageW(editor_, SCI_SETDOCPOINTER, 0, tabs_[static_cast<size_t>(newIdx)].sciDoc);
+        sciSend(SCI_SETDOCPOINTER, 0, tabs_[static_cast<size_t>(newIdx)].sciDoc);
     }
     configureScintillaDoc();
     setEditorText(initialContent);
@@ -9586,10 +10499,14 @@ int Application::createNewTab(std::string_view initialContent, bool reusablePlac
 
     if (activate) {
         activeTab_ = newIdx;
-        restyleEditor();
-        if (preview_) {
+        if (!deferHeavyWork) {
+            restyleEditor();
+            if (preview_) {
+                previewView_.resetScroll();
+                refreshPreview();
+            }
+        } else if (preview_) {
             previewView_.resetScroll();
-            refreshPreview();
         }
         updateTitle();
         updateMetrics();
@@ -9669,12 +10586,20 @@ bool Application::closeTab(int index) {
             readEditor();
             saveActiveTabViewState();
         }
-        const TabState& closing = tabs_[static_cast<size_t>(idx)];
+        TabState& closing = tabs_[static_cast<size_t>(idx)];
+        const bool needBodySnapshot = closing.path.empty() || closing.dirty;
+        if (needBodySnapshot && closing.document.utf8.empty() && closing.sciDoc != 0) {
+            ensureTabDocumentLoaded(closing);
+        }
         if (!closing.path.empty() || !closing.document.utf8.empty()) {
             ClosedTabRecord rec{};
             rec.path = closing.path;
             rec.untitledName = closing.untitledName;
-            rec.document = closing.document;
+            if (needBodySnapshot) {
+                rec.document = std::move(closing.document);
+            } else {
+                rec.document.bom = closing.document.bom;
+            }
             rec.caretPos = closing.caretPos;
             rec.anchorPos = closing.anchorPos;
             rec.editorScrollPx = closing.editorScrollPx;
@@ -9682,8 +10607,24 @@ bool Application::closeTab(int index) {
             rec.previewScrollRatio = closing.previewScrollRatio;
             closedTabs_.push_back(std::move(rec));
             constexpr size_t kMaxClosedTabHistory = 20;
-            if (closedTabs_.size() > kMaxClosedTabHistory) {
+            while (closedTabs_.size() > kMaxClosedTabHistory) {
                 closedTabs_.erase(closedTabs_.begin());
+            }
+            constexpr size_t kMaxClosedTabUtf8Bytes = 4u * 1024u * 1024u;
+            size_t totalClosedBytes = 0;
+            for (const auto& item : closedTabs_) {
+                totalClosedBytes += item.document.utf8.size();
+            }
+            for (auto it = closedTabs_.begin(); it != closedTabs_.end() && totalClosedBytes > kMaxClosedTabUtf8Bytes;) {
+                if (!it->document.utf8.empty()) {
+                    totalClosedBytes -= it->document.utf8.size();
+                    if (it->path.empty() && closedTabs_.size() > 1) {
+                        it = closedTabs_.erase(it);
+                        continue;
+                    }
+                    std::string().swap(it->document.utf8);
+                }
+                ++it;
             }
         }
     }
@@ -9749,12 +10690,12 @@ bool Application::closeTab(int index) {
         const int survivorPreErase = (idx + 1 < static_cast<int>(tabs_.size())) ? (idx + 1) : (idx - 1);
         const intptr_t nextDoc = tabs_[static_cast<size_t>(survivorPreErase)].sciDoc;
         initializing_ = true;
-        SendMessageW(editor_, SCI_SETDOCPOINTER, 0, nextDoc);
+        sciSend(SCI_SETDOCPOINTER, 0, nextDoc);
         initializing_ = false;
     }
 
     if (editor_ && closingDoc != 0) {
-        SendMessageW(editor_, SCI_RELEASEDOCUMENT, 0, closingDoc);
+        sciSend(SCI_RELEASEDOCUMENT, 0, closingDoc);
     }
 
     tabs_.erase(tabs_.begin() + idx);
@@ -9793,12 +10734,12 @@ void Application::reopenClosedTab() {
         tab.editorXOffset = rec.editorXOffset;
         tab.previewScrollRatio = rec.previewScrollRatio;
         if (editor_) {
-            const auto docLen = static_cast<intptr_t>(SendMessageW(editor_, SCI_GETTEXTLENGTH, 0, 0));
+            const auto docLen = static_cast<intptr_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
             const auto a = std::clamp(rec.anchorPos, intptr_t{0}, docLen);
             const auto c = std::clamp(rec.caretPos, intptr_t{0}, docLen);
-            SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(a), static_cast<LPARAM>(c));
-            SendMessageW(editor_, SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(std::max(0, rec.editorScrollPx)), 0);
-            SendMessageW(editor_, SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, rec.editorXOffset)), 0);
+            sciSend(SCI_SETSEL, static_cast<WPARAM>(a), static_cast<LPARAM>(c));
+            sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(std::max(0, rec.editorScrollPx)), 0);
+            sciSend(SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, rec.editorXOffset)), 0);
         }
         if (preview_) {
             if (settings_.syncScroll) syncPreviewToEditor(false);
@@ -10023,18 +10964,39 @@ void Application::setContent(std::string_view content, bool reusablePlaceholder)
 
 void Application::setEditorText(std::string_view textValue) {
     const std::string buf(textValue);
-    SendMessageW(editor_, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(buf.c_str()));
-    SendMessageW(editor_, SCI_EMPTYUNDOBUFFER, 0, 0);
-    SendMessageW(editor_, SCI_SETSAVEPOINT, 0, 0);
+    sciSend(SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(buf.c_str()));
+    sciSend(SCI_EMPTYUNDOBUFFER, 0, 0);
+    sciSend(SCI_SETSAVEPOINT, 0, 0);
+}
+
+std::string_view Application::activeEditorView() const {
+    if (!editor_) return {};
+    const auto length = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+    if (length == 0) return {};
+    const char* ptr = reinterpret_cast<const char*>(sciSend(SCI_GETCHARACTERPOINTER, 0, 0));
+    return ptr ? std::string_view(ptr, length) : std::string_view{};
 }
 
 void Application::readEditor() {
     TabState* tab = activeTabPtr();
     if (!tab || !editor_) return;
     const auto length = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
-    std::string value(length, '\0');
-    if (!value.empty()) sciSend(SCI_GETTEXT, length + 1, reinterpret_cast<LPARAM>(value.data()));
-    tab->document.utf8 = std::move(value);
+    std::string& value = tab->document.utf8;
+    if (length == 0) {
+        value.clear();
+    } else {
+        const char* ptr = reinterpret_cast<const char*>(sciSend(SCI_GETCHARACTERPOINTER, 0, 0));
+        if (ptr) {
+            value.assign(ptr, length);
+        } else {
+            value.resize(length + 1);
+            sciSend(SCI_GETTEXT, length + 1, reinterpret_cast<LPARAM>(value.data()));
+            value.resize(length);
+        }
+    }
+    if (value.capacity() > 65536u && length * 4u < value.capacity()) {
+        value.shrink_to_fit();
+    }
 }
 
 void Application::updateLineNumberMargin() {
@@ -10099,8 +11061,9 @@ void Application::updateEditorMargins() {
 void Application::applyEditorTheme() {
     if (!editor_) return;
     const ResolvedFonts& rf = resolvedFonts_;
-    const std::string bodyFontSpec = formatScintillaFontSpec(rf.en, rf.zh);
-    const std::string codeFontSpec = formatScintillaFontSpec(rf.code, rf.zh);
+    const bool useDWrite = (sciSend(SCI_GETTECHNOLOGY, 0, 0) != SC_TECHNOLOGY_DEFAULT);
+    const std::string bodyFontSpec = useDWrite ? formatScintillaFontSpec(rf.en, rf.zh) : wideToUtf8(rf.en);
+    const std::string codeFontSpec = useDWrite ? formatScintillaFontSpec(rf.code, rf.zh) : wideToUtf8(rf.code);
     const std::string localeUtf8 = wideToUtf8(px::systemDefaultLocaleName());
     sciSend(SCI_SETFONTLOCALE, 0, reinterpret_cast<LPARAM>(localeUtf8.c_str()));
     sciSend(SCI_STYLESETFORE, STYLE_DEFAULT, palette_.onSurface);
@@ -10187,18 +11150,38 @@ void Application::applyEditorTheme() {
         setMathTokenStyle(MathComment,  RGB(0x00, 0x80, 0x00), false, true);  // % comment
     }
     sciSend(SCI_SETWRAPMODE, settings_.wordWrap ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
+    sciSend(SCI_SETHSCROLLBAR, settings_.wordWrap ? 0 : 1, 0);
     lastEdMargin0_ = -1;
     lastEdMargin1_ = -1;
     lastEdMarginLeft_ = -1;
     lastEdMarginRight_ = -1;
-    updateEditorMargins();
+    if (initialLayoutDone_) {
+        updateEditorMargins();
+    }
 }
 
 // 调用语法高亮器计算全文字节级样式数组并一次性写入 Scintilla
 void Application::restyleEditor() {
+    restylePending_ = false;
+    if (window_) KillTimer(window_, TIMER_RESTYLE_DEBOUNCE);
     const TabState* tab = activeTabPtr();
     if (!editor_ || !tab) return;
-    styles_ = highlight(tab->document.utf8);
+    const auto length = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+    if (length == 0) {
+        styles_.clear();
+    } else {
+        const char* ptr = reinterpret_cast<const char*>(sciSend(SCI_GETCHARACTERPOINTER, 0, 0));
+        if (ptr) {
+            highlightInto(std::string_view(ptr, length), styles_);
+        } else {
+            std::string tmp(length + 1, '\0');
+            sciSend(SCI_GETTEXT, length + 1, reinterpret_cast<LPARAM>(tmp.data()));
+            highlightInto(std::string_view(tmp.data(), length), styles_);
+        }
+    }
+    if (styles_.capacity() > 65536u && length * 4u < styles_.capacity()) {
+        styles_.shrink_to_fit();
+    }
     if (!styles_.empty()) {
         sciSend(SCI_STARTSTYLING, 0, 0);
         sciSend(SCI_SETSTYLINGEX, styles_.size(), reinterpret_cast<LPARAM>(styles_.data()));
@@ -10209,7 +11192,7 @@ void Application::restyleEditor() {
 // 将当前文档推送至 Direct2D 预览视图重新排版，必要时保持滚动位置同步
 void Application::refreshPreview() {
     if (window_) KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
-    const TabState* tab = activeTabPtr();
+    TabState* tab = activeTabPtr();
     if (!preview_ || !tab) {
         previewPendingSync_ = false;
         return;
@@ -10221,11 +11204,16 @@ void Application::refreshPreview() {
     previewPendingSync_ = false;
     previewView_.setFonts(resolvedFonts_);
     previewView_.setFontSizePt(settings_.fontSizePt);
+    std::string_view mdView = activeEditorView();
+    if (mdView.empty() && editor_ && sciSend(SCI_GETTEXTLENGTH, 0, 0) > 0) {
+        readEditor();
+        mdView = tab->document.utf8;
+    }
     // 测量本次预览重建（解析 + 重排）的实际耗时，供 schedulePreviewRefresh 自适应防抖
     LARGE_INTEGER rebuildT0{}, rebuildT1{}, rebuildFreq{};
     QueryPerformanceFrequency(&rebuildFreq);
     QueryPerformanceCounter(&rebuildT0);
-    previewView_.setMarkdown(tab->document.utf8);
+    previewView_.setMarkdown(mdView);
     QueryPerformanceCounter(&rebuildT1);
     if (rebuildFreq.QuadPart > 0) {
         lastPreviewRebuildMs_ = static_cast<double>(rebuildT1.QuadPart - rebuildT0.QuadPart) * 1000.0 /
@@ -10245,7 +11233,9 @@ void Application::schedulePreviewRefresh() {
         return;
     }
     const TabState* tab = activeTabPtr();
-    const size_t bytes = tab ? tab->document.utf8.size() : 0;
+    const size_t bytes = editor_
+        ? static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0))
+        : (tab ? tab->document.utf8.size() : 0);
     const UINT sizeDelayMs = (bytes <= 2048u) ? 25u : ((bytes <= 16384u) ? 60u : 110u);
     // 防抖时长随上次重建的实测耗时自适应：重建越慢等待越久，上限 400ms，避免连续输入时逐字重建阻塞主线程
     const UINT adaptiveDelayMs = static_cast<UINT>(std::clamp(lastPreviewRebuildMs_ * 2.0, 0.0, 400.0));
@@ -10351,7 +11341,7 @@ void Application::startViewAnimation(double targetPos) {
     if (!viewAnimActive_) {
         viewAnimActive_ = true;
         viewAnimLastQpc_ = qpcNow();
-        SetTimer(window_, TIMER_VIEW_ANIM, 8, nullptr);
+        SetTimer(window_, TIMER_VIEW_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -10410,7 +11400,7 @@ void Application::startThemeAnimation(int fromIndex, int targetIndex) {
     if (!themeAnimActive_) {
         themeAnimActive_ = true;
         themeAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_THEME_ANIM, 8, nullptr);
+        SetTimer(settingsPage_, TIMER_THEME_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -10479,7 +11469,7 @@ void Application::startLangAnimation(int fromIndex, int targetIndex) {
     if (!langAnimActive_) {
         langAnimActive_ = true;
         langAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_LANG_ANIM, 8, nullptr);
+        SetTimer(settingsPage_, TIMER_LANG_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -10548,7 +11538,7 @@ void Application::startPreviewPosAnimation(int fromIndex, int targetIndex) {
     if (!previewPosAnimActive_) {
         previewPosAnimActive_ = true;
         previewPosAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_PREVIEW_POS_ANIM, 8, nullptr);
+        SetTimer(settingsPage_, TIMER_PREVIEW_POS_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -10617,7 +11607,7 @@ void Application::startRailPosAnimation(int fromIndex, int targetIndex) {
     if (!railPosAnimActive_) {
         railPosAnimActive_ = true;
         railPosAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_RAIL_POS_ANIM, 8, nullptr);
+        SetTimer(settingsPage_, TIMER_RAIL_POS_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -10696,7 +11686,7 @@ void Application::startHkFilterAnimation(int fromIndex, int targetIndex) {
     if (!hkFilterAnimActive_) {
         hkFilterAnimActive_ = true;
         hkFilterAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_HK_FILTER_ANIM, 8, nullptr);
+        SetTimer(settingsPage_, TIMER_HK_FILTER_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -10766,7 +11756,7 @@ void Application::startFontCatAnimation(int fromIndex, int targetIndex) {
     if (!fontCatAnimActive_) {
         fontCatAnimActive_ = true;
         fontCatAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_FONT_CAT_ANIM, 8, nullptr);
+        SetTimer(settingsPage_, TIMER_FONT_CAT_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -10828,6 +11818,7 @@ std::wstring Application::activeFontSchemeLabel() const {
 
 // 持久化字体配置并同步刷新全局 UI 字体、Scintilla、预览视图及字体实时预览缓存
 void Application::applyFontSettings(std::wstring_view toastMsg) {
+    ++fontVerifyGen_;
     saveSettings(settings_);
     updateResolvedFonts();
     if (window_) {
@@ -10836,6 +11827,12 @@ void Application::applyFontSettings(std::wstring_view toastMsg) {
     }
     if (fontPreviewSurface_) fontPreviewSurface_->invalidate();
     if (editor_) {
+        const bool wantDWrite = (_wcsicmp(resolvedFonts_.en.c_str(), resolvedFonts_.zh.c_str()) != 0);
+        const int targetTech = wantDWrite ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT;
+        if (sciSend(SCI_GETTECHNOLOGY, 0, 0) != targetTech) {
+            sciSend(SCI_SETTECHNOLOGY, targetTech, 0);
+            sciSend(SCI_SETBUFFEREDDRAW, wantDWrite ? 0 : 1, 0);
+        }
         applyEditorTheme();
         restyleEditor();
     }
@@ -11103,7 +12100,7 @@ void Application::startSubPageAnimation(double targetPos) {
     if (!subPageAnimActive_) {
         subPageAnimActive_ = true;
         subPageAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_SUBPAGE_ANIM, 8, nullptr);
+        SetTimer(settingsPage_, TIMER_SUBPAGE_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -11120,6 +12117,9 @@ void Application::stopSubPageAnimation(bool snapToTarget) {
     settingsSubSnap_.reset();
     settingsSnapW_ = 0;
     settingsSnapH_ = 0;
+    if (settingsSubPage_ != SettingsSubPage::Fonts) {
+        fontPreviewSurface_.reset();
+    }
 }
 
 void Application::stepSubPageAnimation() {
@@ -11168,7 +12168,7 @@ void Application::ensureSwitchAnimTimer() {
     if (!switchAnimActive_) {
         switchAnimActive_ = true;
         switchAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_SWITCH_ANIM, 8, nullptr);
+        SetTimer(settingsPage_, TIMER_SWITCH_ANIM, animationIntervalMs(), nullptr);
     }
 }
 
@@ -11706,7 +12706,9 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
         pageAnimPos_ = pageAnimTarget_;
     }
     pageAnimVel_ = 0.0;
-    // 保留离屏快照 DIB 分配以供下次切换直接复用，仅标记逻辑失效（窗口最小化或销毁时再释放内存）
+    pageEditSnap_.reset();
+    pageSettingsSnap_.reset();
+    pageChildScratchBuf_.reset();
     pageEditSnapValid_ = false;
     pageSettingsSnapValid_ = false;
     pageSnapClientW_ = 0;
@@ -11717,6 +12719,17 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
     pageSettingsSnapW_ = 0;
     pageSettingsSnapH_ = 0;
 
+    if (!pageAnimActive_) {
+        if (settingsPageVisible_) {
+            previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/true);
+        } else {
+            settingsBuffer_.reset();
+            settingsBufClean_ = false;
+            fontPreviewSurface_.reset();
+            trimSystemFontCache();
+        }
+    }
+
     if (wasActive && restoreVisibility && window_ && IsWindow(window_)) {
         auto hideNoRedraw = [](HWND child) {
             if (child && IsWindow(child) && (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0) {
@@ -11724,26 +12737,14 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
                     SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             }
         };
-        auto showChildSynced = [this](HWND child, bool layeredAlphaGate) {
+        auto showChildSynced = [](HWND child, bool) {
             if (!child || !IsWindow(child)) return;
             const bool alreadyVis = (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0;
             if (!alreadyVis) {
-                const bool gateAlpha = layeredAlphaGate && acrylicBackdrop_ &&
-                    ((GetWindowLongPtrW(child, GWL_EXSTYLE) & WS_EX_LAYERED) != 0);
-                if (gateAlpha) {
-                    // Keep WS_EX_LAYERED sprite invisible while synchronously painting its first frame
-                    // so DWM never composites an empty/black sprite over the finished transition snapshot.
-                    SetLayeredWindowAttributes(child, 0, 0, LWA_ALPHA);
-                }
                 SetWindowPos(child, nullptr, 0, 0, 0, 0,
                     SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-                RedrawWindow(child, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-                if (gateAlpha) {
-                    SetLayeredWindowAttributes(child, 0, 255, LWA_ALPHA);
-                }
-            } else {
-                RedrawWindow(child, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
             }
+            RedrawWindow(child, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         };
 
         if (settingsPageVisible_) {
@@ -11762,7 +12763,7 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
             const bool showPreview = settings_.viewMode != ViewMode::Editor;
             if (showEditor) showChildSynced(editor_, /*layeredAlphaGate=*/true);
             else hideNoRedraw(editor_);
-            if (showPreview) showChildSynced(preview_, /*layeredAlphaGate=*/true);
+            if (showPreview) showChildSynced(preview_, /*layeredAlphaGate=*/false);
             else hideNoRedraw(preview_);
             if (showEditor && editor_ && GetActiveWindow() == window_) {
                 SetFocus(editor_);
@@ -12033,8 +13034,13 @@ void Application::showPage(bool settings, bool animate) {
         ensureActiveTabVisible();
         if (settings_.viewMode != ViewMode::Editor) refreshPreview();
         if (settings_.viewMode != ViewMode::Preview) SetFocus(editor_);
+        settingsBuffer_.reset();
+        settingsBufClean_ = false;
+        fontPreviewSurface_.reset();
+        trimSystemFontCache();
     } else if (settingsPage_) {
         SetFocus(settingsPage_);
+        previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/true);
     }
     if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
         RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -12044,6 +13050,9 @@ void Application::showPage(bool settings, bool animate) {
 // 切换设置子页（根页 / 配色 / 字体 / 快捷键），保留根页滚动位置并触发滑动转场
 void Application::setSettingsSubPage(SettingsSubPage subPage) {
     if (settingsSubPage_ == subPage) return;
+    if (subPage == SettingsSubPage::Fonts) {
+        prewarmSystemFontsAsync();
+    }
     cancelHotkeyRecording(false);
     cancelSettingsSmoothScroll();
     if (themeAnimActive_) {
@@ -12186,6 +13195,9 @@ void Application::setViewMode(ViewMode mode) {
         stopPageAnimation(true, true);
     }
     applyViewModeLayoutSynced();
+    if (mode == ViewMode::Editor) {
+        previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/true);
+    }
     if (mode != ViewMode::Preview && editor_) {
         SetFocus(editor_);
     }
@@ -12229,9 +13241,10 @@ void Application::cancelHotkeyRecording(bool repaint) {
 }
 
 bool Application::saveHotkeysOrWarn() {
+    hotkeysUserModified_ = true;
     std::wstring err;
     if (!hotkeys_.saveToFile(hotkeysPath_, &err)) {
-        showToast(std::wstring(tr(L"\u65E0\u6CD5\u5199\u5165\u5B89\u88C5\u76EE\u5F55 hotkeys.json\uFF1A", L"Failed to write hotkeys.json: ")) + err);
+        showToast(std::wstring(tr(L"\u65E0\u6CD5\u5199\u5165\u5FEB\u6377\u952E\u914D\u7F6E hotkeys.json\uFF1A", L"Failed to write hotkeys.json: ")) + err);
         return false;
     }
     return true;
@@ -12520,12 +13533,12 @@ void Application::executeHotkeyAction(HotkeyAction action) {
         break;
     case HotkeyAction::Redo:
         if (ensureEditorReadyForEdit(false)) {
-            SendMessageW(editor_, SCI_REDO, 0, 0);
+            sciSend(SCI_REDO, 0, 0);
         }
         break;
     case HotkeyAction::PastePlain:
         if (ensureEditorReadyForEdit(false)) {
-            SendMessageW(editor_, SCI_PASTE, 0, 0);
+            sciSend(SCI_PASTE, 0, 0);
         }
         break;
     case HotkeyAction::DeleteLine:
@@ -12539,19 +13552,19 @@ void Application::executeHotkeyAction(HotkeyAction action) {
         break;
     case HotkeyAction::SwapLineUp:
         if (ensureEditorReadyForEdit(false)) {
-            SendMessageW(editor_, SCI_MOVESELECTEDLINESUP, 0, 0);
+            sciSend(SCI_MOVESELECTEDLINESUP, 0, 0);
             SetFocus(editor_);
         }
         break;
     case HotkeyAction::SwapLineDown:
         if (ensureEditorReadyForEdit(false)) {
-            SendMessageW(editor_, SCI_MOVESELECTEDLINESDOWN, 0, 0);
+            sciSend(SCI_MOVESELECTEDLINESDOWN, 0, 0);
             SetFocus(editor_);
         }
         break;
     case HotkeyAction::DuplicateLine:
         if (ensureEditorReadyForEdit(false)) {
-            SendMessageW(editor_, SCI_LINEDUPLICATE, 0, 0);
+            sciSend(SCI_LINEDUPLICATE, 0, 0);
             SetFocus(editor_);
         }
         break;
@@ -13039,9 +14052,10 @@ void Application::handleCommand(UINT id) {
     case ID_WRAP_TOGGLE:
         settings_.wordWrap = !settings_.wordWrap;
         saveSettings(settings_);
-        SendMessageW(editor_, SCI_SETWRAPMODE, settings_.wordWrap ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
+        sciSend(SCI_SETWRAPMODE, settings_.wordWrap ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
+        sciSend(SCI_SETHSCROLLBAR, settings_.wordWrap ? 0 : 1, 0);
         updateEditorMargins();
-        updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+        updatePaneScrollbar(ScrollPane::Editor, false);
         if (!settingsPageVisible_) {
             InvalidateRect(window_, nullptr, FALSE);
         }
@@ -13054,7 +14068,7 @@ void Application::handleCommand(UINT id) {
         settings_.syncScroll = !settings_.syncScroll;
         saveSettings(settings_);
         if (settings_.syncScroll) syncPreviewToEditor(true);
-        updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+        updateWorkspaceScrollbars(false);
         if (!settingsPageVisible_) {
             InvalidateRect(window_, nullptr, FALSE);
         }
@@ -13082,7 +14096,7 @@ void Application::handleCommand(UINT id) {
         if (!settingsPageVisible_) {
             layoutWorkspacePanes(false);
             if (settings_.syncScroll) syncPreviewToEditor(false);
-            updateWorkspaceScrollbar(false, ScrollDriver::Auto);
+            updateWorkspaceScrollbars(false);
             InvalidateRect(window_, nullptr, FALSE);
         } else {
             updateEditorMargins();
@@ -13130,6 +14144,9 @@ bool Application::save(bool saveAs, std::wstring* exportedPdfName) {
     if (exportedPdfName) exportedPdfName->clear();
     TabState* tab = activeTabPtr();
     if (!tab) return false;
+    if (restylePending_) {
+        restyleEditor();
+    }
     if (saveAs) return chooseFile(true, true, exportedPdfName);
     if (tab->path.empty()) return chooseFile(true, false, nullptr);
     readEditor();
@@ -13142,7 +14159,7 @@ bool Application::save(bool saveAs, std::wstring* exportedPdfName) {
     }
     tab->dirty = false;
     tab->reusablePlaceholder = false;
-    SendMessageW(editor_, SCI_SETSAVEPOINT, 0, 0);
+    sciSend(SCI_SETSAVEPOINT, 0, 0);
     updateTitle();
     updateMetrics();
     layoutTabBar(true);
@@ -13241,6 +14258,32 @@ bool Application::openFile(const std::wstring& selectedPath, bool* switchedExist
         return false;
     }
 
+    return applyOpenedDocument(selectedPath, std::move(data), nullptr, /*deferHeavyWork=*/false, nullptr);
+}
+
+bool Application::applyOpenedDocument(
+    const std::wstring& selectedPath,
+    Document&& data,
+    ParsedMarkdownDoc* preParsed,
+    bool deferHeavyWork,
+    uint64_t* outTabId) {
+    if (outTabId) *outTabId = 0;
+
+    auto scheduleDeferredRestyleAndPreview = [&](uint64_t tabId) {
+        if (window_) {
+            restylePending_ = true;
+            SetTimer(window_, TIMER_RESTYLE_DEBOUNCE, 1, nullptr);
+            if (preview_ && preParsed && *preParsed) {
+                pendingStartupPreviewTabId_ = tabId;
+                pendingStartupPreviewDoc_ = std::move(*preParsed);
+                PostMessageW(window_, WM_STARTUP_PREVIEW_READY, 0, 0);
+            } else if (preview_) {
+                previewView_.setLoadingPlaceholder(false);
+                refreshPreview();
+            }
+        }
+    };
+
     TabState* active = activeTabPtr();
     const bool reuseActive = active && active->reusablePlaceholder && !active->dirty && active->path.empty();
     if (reuseActive) {
@@ -13259,8 +14302,14 @@ bool Application::openFile(const std::wstring& selectedPath, bool* switchedExist
         if (preview_) previewView_.resetScroll();
         initializing_ = false;
         active->dirty = false;
-        restyleEditor();
-        refreshPreview();
+        const uint64_t tabId = active->id;
+        if (outTabId) *outTabId = tabId;
+        if (deferHeavyWork) {
+            scheduleDeferredRestyleAndPreview(tabId);
+        } else {
+            restyleEditor();
+            refreshPreview();
+        }
         updateTitle();
         updateMetrics();
         layoutTabBar(true);
@@ -13269,13 +14318,18 @@ bool Application::openFile(const std::wstring& selectedPath, bool* switchedExist
         return true;
     }
 
-    const int newIdx = createNewTab(data.utf8, /*reusablePlaceholder=*/false, /*activate=*/true);
+    const int newIdx = createNewTab(data.utf8, /*reusablePlaceholder=*/false, /*activate=*/true, deferHeavyWork);
     if (newIdx >= 0 && newIdx < static_cast<int>(tabs_.size())) {
         TabState& tab = tabs_[static_cast<size_t>(newIdx)];
         tab.path = selectedPath;
         tab.document.bom = data.bom;
         tab.cachedLabel.clear();
         tab.cachedDpi = 0;
+        const uint64_t tabId = tab.id;
+        if (outTabId) *outTabId = tabId;
+        if (deferHeavyWork) {
+            scheduleDeferredRestyleAndPreview(tabId);
+        }
         updateTitle();
         updateMetrics();
         layoutTabBar(true);
@@ -13301,6 +14355,7 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
         bool picked = false;
 
         // Prefer modern Vista+ IFileSaveDialog so switching file type automatically swaps .md <-> .pdf
+        runtime_.ensureCom();
         IFileSaveDialog* saveDlg = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
                 IID_IFileSaveDialog, reinterpret_cast<void**>(&saveDlg))) && saveDlg) {
@@ -13399,10 +14454,12 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
         // 跨越模态消息循环后按 tabId 重新定位目标标签页，杜绝 vector 扩容导致悬空指针
         const int resolvedIdx = findTabById(targetTabId);
         if (resolvedIdx < 0) return false;
+        TabState* tab = &tabs_[static_cast<size_t>(resolvedIdx)];
         if (resolvedIdx == activeTab_) {
             readEditor();
+        } else {
+            ensureTabDocumentLoaded(*tab);
         }
-        TabState* tab = &tabs_[static_cast<size_t>(resolvedIdx)];
 
         if (exportAsPdf) {
             selectedPath = ensurePdfExtension(std::move(selectedPath));
@@ -13480,6 +14537,7 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
     }
 
     // Prefer modern COM IFileOpenDialog (supports arbitrary multi-select count without 32KB cap or comdlg32.dll import)
+    runtime_.ensureCom();
     std::vector<std::wstring> selectedFiles;
     IFileOpenDialog* openDlg = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -13588,88 +14646,88 @@ bool Application::ensureEditorReadyForEdit(bool switchFromPreview) {
 // 删除光标所在行或选区跨越的所有整行（单步可撤销）
 void Application::deleteSelectedLines() {
     if (!ensureEditorReadyForEdit(false)) return;
-    const auto selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
-    const auto firstLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selStart, 0);
-    auto lastLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selEnd, 0);
+    const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto selEnd = sciSend(SCI_GETSELECTIONEND, 0, 0);
+    const auto firstLine = sciSend(SCI_LINEFROMPOSITION, selStart, 0);
+    auto lastLine = sciSend(SCI_LINEFROMPOSITION, selEnd, 0);
     if (selEnd > selStart && lastLine > firstLine &&
-        selEnd == SendMessageW(editor_, SCI_POSITIONFROMLINE, lastLine, 0)) {
+        selEnd == sciSend(SCI_POSITIONFROMLINE, lastLine, 0)) {
         --lastLine;
     }
 
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
     if (firstLine == lastLine) {
-        SendMessageW(editor_, SCI_LINEDELETE, 0, 0);
+        sciSend(SCI_LINEDELETE, 0, 0);
     } else {
-        const auto lineCount = SendMessageW(editor_, SCI_GETLINECOUNT, 0, 0);
-        const auto docLen = SendMessageW(editor_, SCI_GETTEXTLENGTH, 0, 0);
-        auto delStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0);
+        const auto lineCount = sciSend(SCI_GETLINECOUNT, 0, 0);
+        const auto docLen = sciSend(SCI_GETTEXTLENGTH, 0, 0);
+        auto delStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
         auto delEnd = (lastLine + 1 < lineCount)
-            ? SendMessageW(editor_, SCI_POSITIONFROMLINE, lastLine + 1, 0)
+            ? sciSend(SCI_POSITIONFROMLINE, lastLine + 1, 0)
             : docLen;
         if (lastLine + 1 >= lineCount && firstLine > 0) {
-            delStart = SendMessageW(editor_, SCI_GETLINEENDPOSITION, firstLine - 1, 0);
+            delStart = sciSend(SCI_GETLINEENDPOSITION, firstLine - 1, 0);
         }
-        SendMessageW(editor_, SCI_SETTARGETSTART, static_cast<WPARAM>(delStart), 0);
-        SendMessageW(editor_, SCI_SETTARGETEND, static_cast<WPARAM>(delEnd), 0);
-        SendMessageW(editor_, SCI_REPLACETARGET, 0, reinterpret_cast<LPARAM>(""));
-        const auto nextPos = std::min(delStart, static_cast<LRESULT>(SendMessageW(editor_, SCI_GETTEXTLENGTH, 0, 0)));
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(nextPos), 0);
+        sciSend(SCI_SETTARGETSTART, static_cast<WPARAM>(delStart), 0);
+        sciSend(SCI_SETTARGETEND, static_cast<WPARAM>(delEnd), 0);
+        sciSend(SCI_REPLACETARGET, 0, reinterpret_cast<LPARAM>(""));
+        const auto nextPos = std::min(delStart, static_cast<LRESULT>(sciSend(SCI_GETTEXTLENGTH, 0, 0)));
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(nextPos), 0);
     }
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
 // 对选中行批量增加制表符缩进或移除行首缩进（1 个 Tab 或最多 4 个空格）
 void Application::indentSelection(bool indent) {
     if (!ensureEditorReadyForEdit(false)) return;
-    const auto selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
-    const auto firstLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selStart, 0);
-    auto lastLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selEnd, 0);
+    const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto selEnd = sciSend(SCI_GETSELECTIONEND, 0, 0);
+    const auto firstLine = sciSend(SCI_LINEFROMPOSITION, selStart, 0);
+    auto lastLine = sciSend(SCI_LINEFROMPOSITION, selEnd, 0);
     if (selEnd > selStart && lastLine > firstLine &&
-        selEnd == SendMessageW(editor_, SCI_POSITIONFROMLINE, lastLine, 0)) {
+        selEnd == sciSend(SCI_POSITIONFROMLINE, lastLine, 0)) {
         --lastLine;
     }
 
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
     LRESULT firstDelta = 0;
     for (LRESULT line = firstLine; line <= lastLine; ++line) {
-        const auto lineStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, line, 0);
-        const auto lineEnd = SendMessageW(editor_, SCI_GETLINEENDPOSITION, line, 0);
+        const auto lineStart = sciSend(SCI_POSITIONFROMLINE, line, 0);
+        const auto lineEnd = sciSend(SCI_GETLINEENDPOSITION, line, 0);
         if (indent) {
-            SendMessageW(editor_, SCI_INSERTTEXT, static_cast<WPARAM>(lineStart), reinterpret_cast<LPARAM>("\t"));
+            sciSend(SCI_INSERTTEXT, static_cast<WPARAM>(lineStart), reinterpret_cast<LPARAM>("\t"));
             if (line == firstLine) firstDelta = 1;
         } else if (lineEnd > lineStart) {
-            const char firstCh = static_cast<char>(SendMessageW(editor_, SCI_GETCHARAT, static_cast<WPARAM>(lineStart), 0));
+            const char firstCh = static_cast<char>(sciSend(SCI_GETCHARAT, static_cast<WPARAM>(lineStart), 0));
             LRESULT removeLen = 0;
             if (firstCh == '\t') {
                 removeLen = 1;
             } else if (firstCh == ' ') {
                 while (removeLen < 4 && lineStart + removeLen < lineEnd &&
-                       static_cast<char>(SendMessageW(editor_, SCI_GETCHARAT, static_cast<WPARAM>(lineStart + removeLen), 0)) == ' ') {
+                       static_cast<char>(sciSend(SCI_GETCHARAT, static_cast<WPARAM>(lineStart + removeLen), 0)) == ' ') {
                     ++removeLen;
                 }
             }
             if (removeLen > 0) {
-                SendMessageW(editor_, SCI_SETTARGETSTART, static_cast<WPARAM>(lineStart), 0);
-                SendMessageW(editor_, SCI_SETTARGETEND, static_cast<WPARAM>(lineStart + removeLen), 0);
-                SendMessageW(editor_, SCI_REPLACETARGET, 0, reinterpret_cast<LPARAM>(""));
+                sciSend(SCI_SETTARGETSTART, static_cast<WPARAM>(lineStart), 0);
+                sciSend(SCI_SETTARGETEND, static_cast<WPARAM>(lineStart + removeLen), 0);
+                sciSend(SCI_REPLACETARGET, 0, reinterpret_cast<LPARAM>(""));
                 if (line == firstLine) firstDelta = -removeLen;
             }
         }
     }
     if (firstLine == lastLine && selStart == selEnd) {
-        const auto newStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0);
-        const auto newEnd = SendMessageW(editor_, SCI_GETLINEENDPOSITION, firstLine, 0);
+        const auto newStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
+        const auto newEnd = sciSend(SCI_GETLINEENDPOSITION, firstLine, 0);
         const auto caret = std::clamp(selStart + firstDelta, newStart, newEnd);
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(caret), 0);
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(caret), 0);
     } else {
-        const auto newStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0);
-        const auto newEnd = SendMessageW(editor_, SCI_GETLINEENDPOSITION, lastLine, 0);
-        SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(newStart), static_cast<LPARAM>(newEnd));
+        const auto newStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
+        const auto newEnd = sciSend(SCI_GETLINEENDPOSITION, lastLine, 0);
+        sciSend(SCI_SETSEL, static_cast<WPARAM>(newStart), static_cast<LPARAM>(newEnd));
     }
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
@@ -13677,19 +14735,19 @@ void Application::indentSelection(bool indent) {
 void Application::toggleWrapSelection(std::string_view prefix, std::string_view suffix, bool unwrapHtmlComment) {
     if (!ensureEditorReadyForEdit(true)) return;
 
-    const auto docLen = SendMessageW(editor_, SCI_GETTEXTLENGTH, 0, 0);
-    const auto start = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto end = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
+    const auto docLen = sciSend(SCI_GETTEXTLENGTH, 0, 0);
+    const auto start = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto end = sciSend(SCI_GETSELECTIONEND, 0, 0);
     std::string sel;
     if (end > start) {
         const auto len = static_cast<size_t>(end - start);
         sel.assign(len + 1, '\0');
-        SendMessageW(editor_, SCI_GETSELTEXT, 0, reinterpret_cast<LPARAM>(sel.data()));
+        sciSend(SCI_GETSELTEXT, 0, reinterpret_cast<LPARAM>(sel.data()));
         sel.resize(len);
     }
 
     auto charAt = [&](LRESULT pos) -> char {
-        return static_cast<char>(SendMessageW(editor_, SCI_GETCHARAT, static_cast<WPARAM>(pos), 0));
+        return static_cast<char>(sciSend(SCI_GETCHARAT, static_cast<WPARAM>(pos), 0));
     };
 
     auto matchesAt = [&](LRESULT pos, std::string_view token) -> bool {
@@ -13709,7 +14767,7 @@ void Application::toggleWrapSelection(std::string_view prefix, std::string_view 
         return leftStars == 2 && rightStars == 2;
     };
 
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
 
     // Optional unwrap for HTML comments <!-- ... --> when toggling comments
     if (unwrapHtmlComment) {
@@ -13718,20 +14776,20 @@ void Application::toggleWrapSelection(std::string_view prefix, std::string_view 
             if (!inner.empty() && inner.front() == ' ' && inner.back() == ' ' && inner.size() >= 2) {
                 inner = inner.substr(1, inner.size() - 2);
             }
-            SendMessageW(editor_, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(inner.c_str()));
-            SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(start),
+            sciSend(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(inner.c_str()));
+            sciSend(SCI_SETSEL, static_cast<WPARAM>(start),
                 static_cast<LPARAM>(start + static_cast<LRESULT>(inner.size())));
-            SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+            sciSend(SCI_ENDUNDOACTION, 0, 0);
             SetFocus(editor_);
             return;
         }
         if (matchesAt(start - 4, "<!--") && matchesAt(end, "-->")) {
-            SendMessageW(editor_, SCI_SETTARGETSTART, static_cast<WPARAM>(start - 4), 0);
-            SendMessageW(editor_, SCI_SETTARGETEND, static_cast<WPARAM>(end + 3), 0);
-            SendMessageW(editor_, SCI_REPLACETARGET, static_cast<WPARAM>(sel.size()), reinterpret_cast<LPARAM>(sel.data()));
-            SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(start - 4),
+            sciSend(SCI_SETTARGETSTART, static_cast<WPARAM>(start - 4), 0);
+            sciSend(SCI_SETTARGETEND, static_cast<WPARAM>(end + 3), 0);
+            sciSend(SCI_REPLACETARGET, static_cast<WPARAM>(sel.size()), reinterpret_cast<LPARAM>(sel.data()));
+            sciSend(SCI_SETSEL, static_cast<WPARAM>(start - 4),
                 static_cast<LPARAM>(start - 4 + static_cast<LRESULT>(sel.size())));
-            SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+            sciSend(SCI_ENDUNDOACTION, 0, 0);
             SetFocus(editor_);
             return;
         }
@@ -13751,22 +14809,22 @@ void Application::toggleWrapSelection(std::string_view prefix, std::string_view 
     }
     if (selHasMarkers) {
         const std::string inner = sel.substr(prefix.size(), sel.size() - prefix.size() - suffix.size());
-        SendMessageW(editor_, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(inner.c_str()));
-        SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(start),
+        sciSend(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(inner.c_str()));
+        sciSend(SCI_SETSEL, static_cast<WPARAM>(start),
             static_cast<LPARAM>(start + static_cast<LRESULT>(inner.size())));
-        SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+        sciSend(SCI_ENDUNDOACTION, 0, 0);
         SetFocus(editor_);
         return;
     }
 
     // Case 2: Selection (or empty caret) is immediately surrounded by the markers
     if (matchesAt(start - preLen, prefix) && matchesAt(end, suffix) && !isBoldNotItalic(start, end)) {
-        SendMessageW(editor_, SCI_SETTARGETSTART, static_cast<WPARAM>(start - preLen), 0);
-        SendMessageW(editor_, SCI_SETTARGETEND, static_cast<WPARAM>(end + sufLen), 0);
-        SendMessageW(editor_, SCI_REPLACETARGET, static_cast<WPARAM>(sel.size()), reinterpret_cast<LPARAM>(sel.data()));
-        SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(start - preLen),
+        sciSend(SCI_SETTARGETSTART, static_cast<WPARAM>(start - preLen), 0);
+        sciSend(SCI_SETTARGETEND, static_cast<WPARAM>(end + sufLen), 0);
+        sciSend(SCI_REPLACETARGET, static_cast<WPARAM>(sel.size()), reinterpret_cast<LPARAM>(sel.data()));
+        sciSend(SCI_SETSEL, static_cast<WPARAM>(start - preLen),
             static_cast<LPARAM>(start - preLen + static_cast<LRESULT>(sel.size())));
-        SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+        sciSend(SCI_ENDUNDOACTION, 0, 0);
         SetFocus(editor_);
         return;
     }
@@ -13777,44 +14835,44 @@ void Application::toggleWrapSelection(std::string_view prefix, std::string_view 
     replacement.append(prefix);
     replacement.append(sel);
     replacement.append(suffix);
-    SendMessageW(editor_, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(replacement.c_str()));
+    sciSend(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(replacement.c_str()));
     const LRESULT selStart = start + preLen;
     const LRESULT selEnd = selStart + static_cast<LRESULT>(sel.size());
-    SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(selStart), static_cast<LPARAM>(selEnd));
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_SETSEL, static_cast<WPARAM>(selStart), static_cast<LPARAM>(selEnd));
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
 // 插入 Markdown 链接：选区为 URL 时填入括号内，普通文本填入方括号内，并自动定位光标
 void Application::insertMarkdownLink() {
     if (!ensureEditorReadyForEdit(true)) return;
-    const auto start = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto end = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
+    const auto start = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto end = sciSend(SCI_GETSELECTIONEND, 0, 0);
     std::string sel;
     if (end > start) {
         const auto len = static_cast<size_t>(end - start);
         sel.assign(len + 1, '\0');
-        SendMessageW(editor_, SCI_GETSELTEXT, 0, reinterpret_cast<LPARAM>(sel.data()));
+        sciSend(SCI_GETSELTEXT, 0, reinterpret_cast<LPARAM>(sel.data()));
         sel.resize(len);
     }
 
     const bool looksLikeUrl = (sel.rfind("http://", 0) == 0 || sel.rfind("https://", 0) == 0) &&
         sel.find_first_of(" \t\r\n") == std::string::npos;
 
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
     if (looksLikeUrl) {
         const std::string rep = "[](" + sel + ")";
-        SendMessageW(editor_, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(rep.c_str()));
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(start + 1), 0);
+        sciSend(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(rep.c_str()));
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(start + 1), 0);
     } else if (!sel.empty()) {
         const std::string rep = "[" + sel + "]()";
-        SendMessageW(editor_, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(rep.c_str()));
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(start + 1 + static_cast<LRESULT>(sel.size()) + 2), 0);
+        sciSend(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(rep.c_str()));
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(start + 1 + static_cast<LRESULT>(sel.size()) + 2), 0);
     } else {
-        SendMessageW(editor_, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>("[]()"));
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(start + 1), 0);
+        sciSend(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>("[]()"));
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(start + 1), 0);
     }
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
@@ -13870,17 +14928,17 @@ size_t bulletMarkerLen(std::string_view sv) {
 // 切换选中行的 Markdown 标题级别（1~6 级）：同级则取消标题，异级则替换为目标级别
 void Application::toggleHeadingLevel(int level) {
     if (level < 1 || level > 6 || !ensureEditorReadyForEdit(true)) return;
-    const auto selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
-    const auto firstLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selStart, 0);
-    auto lastLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selEnd, 0);
+    const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto selEnd = sciSend(SCI_GETSELECTIONEND, 0, 0);
+    const auto firstLine = sciSend(SCI_LINEFROMPOSITION, selStart, 0);
+    auto lastLine = sciSend(SCI_LINEFROMPOSITION, selEnd, 0);
     if (selEnd > selStart && lastLine > firstLine &&
-        selEnd == SendMessageW(editor_, SCI_POSITIONFROMLINE, lastLine, 0)) {
+        selEnd == sciSend(SCI_POSITIONFROMLINE, lastLine, 0)) {
         --lastLine;
     }
 
     const std::string targetPrefix(static_cast<size_t>(level), '#');
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
     LRESULT singleDelta = 0;
     for (LRESULT line = firstLine; line <= lastLine; ++line) {
         const std::string text = readScintillaLine(editor_, line);
@@ -13911,27 +14969,27 @@ void Application::toggleHeadingLevel(int level) {
     }
 
     if (firstLine == lastLine && selStart == selEnd) {
-        const auto newStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0);
-        const auto newEnd = SendMessageW(editor_, SCI_GETLINEENDPOSITION, firstLine, 0);
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
+        const auto newStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
+        const auto newEnd = sciSend(SCI_GETLINEENDPOSITION, firstLine, 0);
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
     } else {
-        SendMessageW(editor_, SCI_SETSEL,
-            static_cast<WPARAM>(SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0)),
-            static_cast<LPARAM>(SendMessageW(editor_, SCI_GETLINEENDPOSITION, lastLine, 0)));
+        sciSend(SCI_SETSEL,
+            static_cast<WPARAM>(sciSend(SCI_POSITIONFROMLINE, firstLine, 0)),
+            static_cast<LPARAM>(sciSend(SCI_GETLINEENDPOSITION, lastLine, 0)));
     }
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
 // 切换选中行的引用块（> ）前缀：全部已引用时移除，否则统一补全
 void Application::toggleQuoteLines() {
     if (!ensureEditorReadyForEdit(true)) return;
-    const auto selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
-    const auto firstLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selStart, 0);
-    auto lastLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selEnd, 0);
+    const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto selEnd = sciSend(SCI_GETSELECTIONEND, 0, 0);
+    const auto firstLine = sciSend(SCI_LINEFROMPOSITION, selStart, 0);
+    auto lastLine = sciSend(SCI_LINEFROMPOSITION, selEnd, 0);
     if (selEnd > selStart && lastLine > firstLine &&
-        selEnd == SendMessageW(editor_, SCI_POSITIONFROMLINE, lastLine, 0)) {
+        selEnd == sciSend(SCI_POSITIONFROMLINE, lastLine, 0)) {
         --lastLine;
     }
 
@@ -13945,7 +15003,7 @@ void Application::toggleQuoteLines() {
         }
     }
 
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
     LRESULT singleDelta = 0;
     for (LRESULT line = firstLine; line <= lastLine; ++line) {
         const std::string text = readScintillaLine(editor_, line);
@@ -13965,27 +15023,27 @@ void Application::toggleQuoteLines() {
     }
 
     if (firstLine == lastLine && selStart == selEnd) {
-        const auto newStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0);
-        const auto newEnd = SendMessageW(editor_, SCI_GETLINEENDPOSITION, firstLine, 0);
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
+        const auto newStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
+        const auto newEnd = sciSend(SCI_GETLINEENDPOSITION, firstLine, 0);
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
     } else {
-        SendMessageW(editor_, SCI_SETSEL,
-            static_cast<WPARAM>(SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0)),
-            static_cast<LPARAM>(SendMessageW(editor_, SCI_GETLINEENDPOSITION, lastLine, 0)));
+        sciSend(SCI_SETSEL,
+            static_cast<WPARAM>(sciSend(SCI_POSITIONFROMLINE, firstLine, 0)),
+            static_cast<LPARAM>(sciSend(SCI_GETLINEENDPOSITION, lastLine, 0)));
     }
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
 // 切换选中行的无序列表（- ）前缀（可将有序列表直接转换为无序列表）
 void Application::toggleBulletListLines() {
     if (!ensureEditorReadyForEdit(true)) return;
-    const auto selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
-    const auto firstLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selStart, 0);
-    auto lastLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selEnd, 0);
+    const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto selEnd = sciSend(SCI_GETSELECTIONEND, 0, 0);
+    const auto firstLine = sciSend(SCI_LINEFROMPOSITION, selStart, 0);
+    auto lastLine = sciSend(SCI_LINEFROMPOSITION, selEnd, 0);
     if (selEnd > selStart && lastLine > firstLine &&
-        selEnd == SendMessageW(editor_, SCI_POSITIONFROMLINE, lastLine, 0)) {
+        selEnd == sciSend(SCI_POSITIONFROMLINE, lastLine, 0)) {
         --lastLine;
     }
 
@@ -13999,7 +15057,7 @@ void Application::toggleBulletListLines() {
         }
     }
 
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
     LRESULT singleDelta = 0;
     for (LRESULT line = firstLine; line <= lastLine; ++line) {
         const std::string text = readScintillaLine(editor_, line);
@@ -14023,27 +15081,27 @@ void Application::toggleBulletListLines() {
     }
 
     if (firstLine == lastLine && selStart == selEnd) {
-        const auto newStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0);
-        const auto newEnd = SendMessageW(editor_, SCI_GETLINEENDPOSITION, firstLine, 0);
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
+        const auto newStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
+        const auto newEnd = sciSend(SCI_GETLINEENDPOSITION, firstLine, 0);
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
     } else {
-        SendMessageW(editor_, SCI_SETSEL,
-            static_cast<WPARAM>(SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0)),
-            static_cast<LPARAM>(SendMessageW(editor_, SCI_GETLINEENDPOSITION, lastLine, 0)));
+        sciSend(SCI_SETSEL,
+            static_cast<WPARAM>(sciSend(SCI_POSITIONFROMLINE, firstLine, 0)),
+            static_cast<LPARAM>(sciSend(SCI_GETLINEENDPOSITION, lastLine, 0)));
     }
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
 // 切换选中行的有序列表（1. 2. ...）前缀并自动连续编号
 void Application::toggleOrderedListLines() {
     if (!ensureEditorReadyForEdit(true)) return;
-    const auto selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
-    const auto firstLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selStart, 0);
-    auto lastLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selEnd, 0);
+    const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto selEnd = sciSend(SCI_GETSELECTIONEND, 0, 0);
+    const auto firstLine = sciSend(SCI_LINEFROMPOSITION, selStart, 0);
+    auto lastLine = sciSend(SCI_LINEFROMPOSITION, selEnd, 0);
     if (selEnd > selStart && lastLine > firstLine &&
-        selEnd == SendMessageW(editor_, SCI_POSITIONFROMLINE, lastLine, 0)) {
+        selEnd == sciSend(SCI_POSITIONFROMLINE, lastLine, 0)) {
         --lastLine;
     }
 
@@ -14057,7 +15115,7 @@ void Application::toggleOrderedListLines() {
         }
     }
 
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
     LRESULT singleDelta = 0;
     int num = 1;
     for (LRESULT line = firstLine; line <= lastLine; ++line) {
@@ -14080,31 +15138,31 @@ void Application::toggleOrderedListLines() {
     }
 
     if (firstLine == lastLine && selStart == selEnd) {
-        const auto newStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0);
-        const auto newEnd = SendMessageW(editor_, SCI_GETLINEENDPOSITION, firstLine, 0);
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
+        const auto newStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
+        const auto newEnd = sciSend(SCI_GETLINEENDPOSITION, firstLine, 0);
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
     } else {
-        SendMessageW(editor_, SCI_SETSEL,
-            static_cast<WPARAM>(SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0)),
-            static_cast<LPARAM>(SendMessageW(editor_, SCI_GETLINEENDPOSITION, lastLine, 0)));
+        sciSend(SCI_SETSEL,
+            static_cast<WPARAM>(sciSend(SCI_POSITIONFROMLINE, firstLine, 0)),
+            static_cast<LPARAM>(sciSend(SCI_GETLINEENDPOSITION, lastLine, 0)));
     }
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
 // 循环切换选中行的待办任务复选框（普通行 -> - [ ] -> - [x] -> - [ ]）
 void Application::toggleCheckboxLines() {
     if (!ensureEditorReadyForEdit(true)) return;
-    const auto selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
-    const auto firstLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selStart, 0);
-    auto lastLine = SendMessageW(editor_, SCI_LINEFROMPOSITION, selEnd, 0);
+    const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto selEnd = sciSend(SCI_GETSELECTIONEND, 0, 0);
+    const auto firstLine = sciSend(SCI_LINEFROMPOSITION, selStart, 0);
+    auto lastLine = sciSend(SCI_LINEFROMPOSITION, selEnd, 0);
     if (selEnd > selStart && lastLine > firstLine &&
-        selEnd == SendMessageW(editor_, SCI_POSITIONFROMLINE, lastLine, 0)) {
+        selEnd == sciSend(SCI_POSITIONFROMLINE, lastLine, 0)) {
         --lastLine;
     }
 
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
     LRESULT singleDelta = 0;
     for (LRESULT line = firstLine; line <= lastLine; ++line) {
         const std::string text = readScintillaLine(editor_, line);
@@ -14134,49 +15192,49 @@ void Application::toggleCheckboxLines() {
     }
 
     if (firstLine == lastLine && selStart == selEnd) {
-        const auto newStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0);
-        const auto newEnd = SendMessageW(editor_, SCI_GETLINEENDPOSITION, firstLine, 0);
-        SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
+        const auto newStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
+        const auto newEnd = sciSend(SCI_GETLINEENDPOSITION, firstLine, 0);
+        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(std::clamp(selStart + singleDelta, newStart, newEnd)), 0);
     } else {
-        SendMessageW(editor_, SCI_SETSEL,
-            static_cast<WPARAM>(SendMessageW(editor_, SCI_POSITIONFROMLINE, firstLine, 0)),
-            static_cast<LPARAM>(SendMessageW(editor_, SCI_GETLINEENDPOSITION, lastLine, 0)));
+        sciSend(SCI_SETSEL,
+            static_cast<WPARAM>(sciSend(SCI_POSITIONFROMLINE, firstLine, 0)),
+            static_cast<LPARAM>(sciSend(SCI_GETLINEENDPOSITION, lastLine, 0)));
     }
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
 // 用围栏代码块（```）包裹选区并将光标置于起始围栏末尾以便直接输入语言名
 void Application::insertCodeBlock() {
     if (!ensureEditorReadyForEdit(true)) return;
-    const auto start = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const auto end = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
+    const auto start = sciSend(SCI_GETSELECTIONSTART, 0, 0);
+    const auto end = sciSend(SCI_GETSELECTIONEND, 0, 0);
     std::string sel;
     if (end > start) {
         const auto len = static_cast<size_t>(end - start);
         sel.assign(len + 1, '\0');
-        SendMessageW(editor_, SCI_GETSELTEXT, 0, reinterpret_cast<LPARAM>(sel.data()));
+        sciSend(SCI_GETSELTEXT, 0, reinterpret_cast<LPARAM>(sel.data()));
         sel.resize(len);
     }
 
-    const auto line = SendMessageW(editor_, SCI_LINEFROMPOSITION, start, 0);
-    const auto lineStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, line, 0);
+    const auto line = sciSend(SCI_LINEFROMPOSITION, start, 0);
+    const auto lineStart = sciSend(SCI_POSITIONFROMLINE, line, 0);
     const bool needLeadNl = (start > lineStart);
     const std::string lead = needLeadNl ? "\n" : "";
 
-    SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
+    sciSend(SCI_BEGINUNDOACTION, 0, 0);
     const std::string block = lead + "```\n" + sel + "\n```";
-    SendMessageW(editor_, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(block.c_str()));
+    sciSend(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(block.c_str()));
     // Place caret at end of opening ``` fence so user can optionally type language tag
-    SendMessageW(editor_, SCI_GOTOPOS, static_cast<WPARAM>(start + static_cast<LRESULT>(lead.size()) + 3), 0);
-    SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
+    sciSend(SCI_GOTOPOS, static_cast<WPARAM>(start + static_cast<LRESULT>(lead.size()) + 3), 0);
+    sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
 void Application::insertBlock(std::string_view value) {
     if (!ensureEditorReadyForEdit(true)) return;
     const std::string text(value);
-    SendMessageW(editor_, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(text.c_str()));
+    sciSend(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(text.c_str()));
     SetFocus(editor_);
 }
 
@@ -14188,8 +15246,8 @@ void Application::insertBlock(std::string_view value) {
 void Application::syncPreviewToEditor(bool animate) {
     if (!preview_ || !editor_) return;
     syncingScroll_ = true;
-    const auto edPosPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELPOS, 0, 0));
-    const auto edMaxPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELMAX, 0, 0));
+    const auto edPosPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+    const auto edMaxPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0));
     const double ratio = edMaxPx > 0.5 ? std::clamp(edPosPx / edMaxPx, 0.0, 1.0) : 0.0;
     previewView_.setScrollRatio(ratio, animate);
     if (!animate && IsWindowVisible(preview_)) {
@@ -14203,9 +15261,9 @@ void Application::syncEditorToPreview() {
     if (!preview_ || !editor_) return;
     syncingScroll_ = true;
     const double ratio = previewView_.scrollRatio();
-    const auto edMaxPx = static_cast<double>(SendMessageW(editor_, SCI_GETVSCROLLPIXELMAX, 0, 0));
+    const auto edMaxPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0));
     const auto targetPx = edMaxPx > 0.5 ? static_cast<WPARAM>(std::llround(ratio * edMaxPx)) : 0;
-    SendMessageW(editor_, SCI_SETVSCROLLPIXELPOS, targetPx, 0);
+    sciSend(SCI_SETVSCROLLPIXELPOS, targetPx, 0);
     if (IsWindowVisible(editor_)) {
         UpdateWindow(editor_);
     }
@@ -14222,38 +15280,41 @@ void Application::jumpToSourceLine(int zeroBasedLine) {
         setViewMode(preview_ ? ViewMode::Split : ViewMode::Editor);
     }
 
-    const int totalLines = std::max(1, static_cast<int>(SendMessageW(editor_, SCI_GETLINECOUNT, 0, 0)));
+    const int totalLines = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
     const int targetLine = std::clamp(zeroBasedLine, 0, totalLines - 1);
-    const auto lineStart = SendMessageW(editor_, SCI_POSITIONFROMLINE, static_cast<WPARAM>(targetLine), 0);
-    const auto lineEnd = SendMessageW(editor_, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(targetLine), 0);
+    const auto lineStart = sciSend(SCI_POSITIONFROMLINE, static_cast<WPARAM>(targetLine), 0);
+    const auto lineEnd = sciSend(SCI_GETLINEENDPOSITION, static_cast<WPARAM>(targetLine), 0);
 
     // Highlight non-indentation content on the target line for clear visual feedback
     LRESULT selStart = lineStart;
     while (selStart < lineEnd) {
-        const int ch = static_cast<int>(SendMessageW(editor_, SCI_GETCHARAT, static_cast<WPARAM>(selStart), 0));
+        const int ch = static_cast<int>(sciSend(SCI_GETCHARAT, static_cast<WPARAM>(selStart), 0));
         if (ch == ' ' || ch == '\t') ++selStart;
         else break;
     }
 
     syncingScroll_ = true;
-    SendMessageW(editor_, SCI_ENSUREVISIBLEENFORCEPOLICY, static_cast<WPARAM>(targetLine), 0);
-    SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(selStart), lineEnd);
-    const int linesOnScreen = std::max(1, static_cast<int>(SendMessageW(editor_, SCI_LINESONSCREEN, 0, 0)));
-    const int visLine = static_cast<int>(SendMessageW(editor_, SCI_VISIBLEFROMDOCLINE, static_cast<WPARAM>(targetLine), 0));
+    sciSend(SCI_ENSUREVISIBLEENFORCEPOLICY, static_cast<WPARAM>(targetLine), 0);
+    sciSend(SCI_SETSEL, static_cast<WPARAM>(selStart), lineEnd);
+    const int linesOnScreen = std::max(1, static_cast<int>(sciSend(SCI_LINESONSCREEN, 0, 0)));
+    const int visLine = static_cast<int>(sciSend(SCI_VISIBLEFROMDOCLINE, static_cast<WPARAM>(targetLine), 0));
     const int desiredTop = std::max(0, visLine - std::max(1, linesOnScreen / 3));
-    SendMessageW(editor_, SCI_SETFIRSTVISIBLELINE, static_cast<WPARAM>(desiredTop), 0);
+    sciSend(SCI_SETFIRSTVISIBLELINE, static_cast<WPARAM>(desiredTop), 0);
     if (IsWindowVisible(editor_)) {
         UpdateWindow(editor_);
     }
     SetFocus(editor_);
     syncingScroll_ = false;
-    updateWorkspaceScrollbar(true, ScrollDriver::Editor);
+    updatePaneScrollbar(ScrollPane::Editor, true);
 }
 
 } // namespace moying
 
 // Win32 应用程序入口：解析命令行传入的初始文件路径，优先转发到已有实例的新标签页，否则启动主应用循环
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    LARGE_INTEGER entryQpc{};
+    QueryPerformanceCounter(&entryQpc);
+
     std::vector<std::wstring> rawArgs;
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
@@ -14265,7 +15326,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         LocalFree(argv);
     }
 
-    const moying::LaunchRequest launch = moying::parseLaunchArguments(rawArgs, /*resolveFullPaths=*/true);
+    const moying::LaunchRequest launch = moying::parseLaunchArguments(
+        rawArgs, /*resolveFullPaths=*/true, /*expandLongPaths=*/false);
+    LONGLONG argsQpc = 0;
+    if (launch.profileStartup) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        argsQpc = now.QuadPart;
+    }
 
     moying::SingleInstanceLock startupLock;
     if (!launch.forceNewWindow) {
@@ -14275,5 +15343,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
     }
 
-    return moying::Application(instance).run(show, launch.files, std::move(startupLock));
+    return moying::Application(instance, launch.profileStartup, entryQpc.QuadPart, argsQpc)
+        .run(show, launch.files, std::move(startupLock));
 }

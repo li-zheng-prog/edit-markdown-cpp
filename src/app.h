@@ -1,10 +1,15 @@
 #pragma once
 // 主应用窗口与核心控制器：统筹无边框一体化顶栏（多标签与窗口控制）、双栏卡片（左预览/右语法）、设置页、动画与快捷键调度。
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include "document.h"
@@ -21,7 +26,11 @@ namespace moying {
 // 应用程序主类：管理主窗口、Scintilla 语法编辑器、MarkdownPreview 预览视图与独立设置页子窗口。
 class Application {
 public:
-    explicit Application(HINSTANCE instance);
+    explicit Application(
+        HINSTANCE instance,
+        bool profileStartup = false,
+        LONGLONG entryQpc = 0,
+        LONGLONG argsQpc = 0);
     ~Application();
     // 注册窗口类、创建主窗口、加载初始文档并进入 Win32 消息循环
     int run(int show, const std::vector<std::wstring>& initialFiles = {}, SingleInstanceLock startupLock = {});
@@ -149,6 +158,7 @@ private:
         ~RuntimeGuard();
         RuntimeGuard(const RuntimeGuard&) = delete;
         RuntimeGuard& operator=(const RuntimeGuard&) = delete;
+        void ensureCom();
         bool comInitialized = false;
         bool scintillaRegistered = false;
     };
@@ -211,6 +221,7 @@ private:
     int lastLayoutClientW_ = 0;
     int lastLayoutClientH_ = 0;
     bool previewPendingSync_ = false;
+    bool restylePending_ = false;
     // 上一次预览重建（解析 + 重排）的实测耗时（毫秒），用于让编辑防抖随文档实际开销自适应
     double lastPreviewRebuildMs_ = 0.0;
     bool themeRefreshPosted_ = false;
@@ -218,6 +229,11 @@ private:
     bool syncingScroll_ = false;
     bool forwardingWheel_ = false;
     bool acrylicBackdrop_ = false;
+    bool backdropSupported_ = false;
+    bool backdropApplied_ = false;
+    bool appliedDwmInit_ = false;
+    bool appliedDwmDark_ = false;
+    bool appliedDwmAcrylic_ = false;
     bool inSizeMove_ = false;
     bool wasMinimized_ = false;
     bool compactRail_ = false;
@@ -231,11 +247,72 @@ private:
     DWORD previewInitErrorCode_ = 0;
     bool inStartupShowWindow_ = false;
     bool paneRevealPending_ = false;
-    bool editorAlphaGated_ = false;
-    bool previewAlphaGated_ = false;
     bool editorRevealDone_ = false;
     bool previewRevealDone_ = false;
     int paneRevealRetries_ = 0;
+
+    // 异步任务栏自动隐藏边缘缓存与后台字体校验状态
+    HMONITOR autoHideMon_ = nullptr;
+    UINT autoHideEdgesMask_ = 0;
+    bool autoHideQueryInFlight_ = false;
+    uint64_t autoHideQueryGen_ = 0;
+    std::atomic<bool> shutdownRequested_{false};
+    std::thread autoHideThread_;
+
+    std::mutex fontVerifyMutex_;
+    std::optional<ResolvedFonts> pendingVerifiedFonts_;
+    uint64_t fontVerifyGen_ = 0;
+    std::thread fontVerifyThread_;
+
+    // 阶段 3 启动文件与热键后台加载状态
+    struct StartupFileLoadResult {
+        uint64_t requestId = 0;
+        std::wstring rawPath;
+        std::wstring canonicalPath;
+        Document doc;
+        ParsedMarkdownDoc parsed;
+        bool ok = false;
+        std::wstring error;
+    };
+    std::vector<std::wstring> pendingStartupFiles_;
+    std::mutex startupIoMutex_;
+    std::deque<StartupFileLoadResult> completedStartupFiles_;
+    std::string pendingHotkeysJson_;
+    bool hasPendingHotkeysJson_ = false;
+    bool hotkeysUserModified_ = false;
+    bool startupFilesAllDone_ = false;
+    std::thread startupWorkerThread_;
+    uint64_t pendingStartupPreviewTabId_ = 0;
+    ParsedMarkdownDoc pendingStartupPreviewDoc_;
+    bool themeRefreshForceFull_ = false;
+
+    // 阶段 4 零常态开销冷启动诊断埋点（仅 --profile-startup 启用）
+    struct StartupProfileData {
+        bool enabled = false;
+        LONGLONG freq = 0;
+        LONGLONG tEntry = 0;
+        LONGLONG tArgs = 0;
+        LONGLONG tCtor = 0;
+        LONGLONG tCreateWnd = 0;
+        LONGLONG tFirstPaint = 0;
+        LONGLONG tUncloak = 0;
+        LONGLONG tMsgLoop = 0;
+        LONGLONG tDeferredDone = 0;
+        size_t initialFileCount = 0;
+        bool backdropExpected = false;
+        bool backdropDone = false;
+        bool deferredDone = false;
+        bool logged = false;
+        uint32_t modsAtMsgLoop = 0;
+    } startupProfile_;
+
+    // 编辑器水平滚动条非客户区 Alpha 修正复用 DIB
+    HDC editorNcMemDc_ = nullptr;
+    HBITMAP editorNcDib_ = nullptr;
+    HBITMAP editorNcOldBmp_ = nullptr;
+    uint32_t* editorNcBits_ = nullptr;
+    int editorNcW_ = 0;
+    int editorNcH_ = 0;
 
     // Scintilla 子窗 WM_PAINT 观测（轻量子类），用于验证像素确实提交而不只信 RedrawWindow 返回
     bool editorSubclassInstalled_ = false;
@@ -280,6 +357,40 @@ private:
     RECT railHitZoneRect_{};
     RECT railCurCardRect_{};
     px::CachedBuffer railOverlayBuf_;
+    struct RailOverlayRenderKey {
+        int width = 0;
+        int height = 0;
+        int dpi = 0;
+        bool dark = false;
+        COLORREF primary = 0;
+        COLORREF cardBg = 0;
+        COLORREF toolbarBg = 0;
+        COLORREF primaryContainer = 0;
+        RailPosition railPosition = RailPosition::Bottom;
+        bool compactRail = false;
+        bool railHovered = false;
+        double expandPos = -1.0;
+        double navPos = -1.0;
+        bool navAnimActive = false;
+        int hoverId = 0;
+        int pressId = 0;
+        bool settingsPageVisible = false;
+        bool englishUi = false;
+        bool valid = false;
+
+        bool operator==(const RailOverlayRenderKey& o) const {
+            return valid == o.valid && width == o.width && height == o.height && dpi == o.dpi &&
+                   dark == o.dark && primary == o.primary && cardBg == o.cardBg &&
+                   toolbarBg == o.toolbarBg && primaryContainer == o.primaryContainer &&
+                   railPosition == o.railPosition && compactRail == o.compactRail &&
+                   railHovered == o.railHovered && expandPos == o.expandPos &&
+                   navPos == o.navPos && navAnimActive == o.navAnimActive &&
+                   hoverId == o.hoverId && pressId == o.pressId &&
+                   settingsPageVisible == o.settingsPageVisible && englishUi == o.englishUi;
+        }
+    };
+    RailOverlayRenderKey railOverlayRenderKey_{};
+    RailOverlayRenderKey buildRailOverlayRenderKey(int dpi) const;
     int cachedRailLabelDpi_ = 0;
     bool cachedRailLabelEng_ = false;
     int cachedRailLabelW_ = 0;
@@ -343,26 +454,28 @@ private:
     std::vector<HitItem> hitItems_;
     std::vector<HitItem> railHitItems_;
 
-    // Single frameless auto-fading proportional overlay scrollbar at right edge of workspace card
-    enum class ScrollDriver : int {
-        Auto = 0,
-        Editor = 1,
-        Preview = 2,
-        Thumb = 3,
+    // Independent frameless auto-fading proportional overlay scrollbars for Editor (syntax) and Preview panes
+    enum class ScrollPane : int {
+        None = -1,
+        Editor = 0,
+        Preview = 1,
     };
-    RECT wsScrollTrackRect_{};
-    RECT wsScrollThumbRect_{};
-    bool wsScrollCanScroll_ = false;
-    bool wsScrollHovered_ = false;
-    bool wsScrollThumbHovered_ = false;
-    bool draggingWsScroll_ = false;
-    int wsScrollDragOffset_ = 0;
-    ScrollDriver wsScrollDriver_ = ScrollDriver::Auto;
-    double wsScrollRatio_ = 0.0;
-    double wsScrollThumbFrac_ = 1.0;
-    float wsScrollAlpha_ = 0.0f;
-    float wsScrollHoverT_ = 0.0f;
-    LONGLONG wsScrollHoldUntilQpc_ = 0;
+    struct PaneScrollbarState {
+        RECT trackRect{};
+        RECT thumbRect{};
+        bool canScroll = false;
+        bool hovered = false;
+        bool thumbHovered = false;
+        bool dragging = false;
+        int dragOffset = 0;
+        double ratio = 0.0;
+        double thumbFrac = 1.0;
+        float alpha = 0.0f;
+        float hoverT = 0.0f;
+        LONGLONG holdUntilQpc = 0;
+    };
+    PaneScrollbarState editorScroll_{};
+    PaneScrollbarState previewScroll_{};
     LONGLONG wsScrollAnimLastQpc_ = 0;
     bool wsScrollAnimActive_ = false;
 
@@ -752,7 +865,7 @@ private:
         bool isActive, bool isDragged, int dpi, float openProgress = 1.0f);
     void paintClosingTab(HDC dc, const ClosingTabAnim& anim, int dpi);
     void paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty);
-    void paintWorkspaceScrollbar(HDC dc, int dpi);
+    void paintPaneScrollbar(HDC dc, const PaneScrollbarState& sb, int dpi);
 
     // Font-size popover, tab dropdown control panel & icon-rail hover tooltip
     void showFontPopover();
@@ -777,13 +890,19 @@ private:
     void hideTooltip();
     std::wstring tooltipLabelForId(int id) const;
 
-    // Single frameless auto-fading proportional workspace scrollbar
-    void updateWorkspaceScrollbar(bool wake = false, ScrollDriver driver = ScrollDriver::Auto);
-    void applyWorkspaceScrollRatio(double ratio);
-    void wakeWorkspaceScrollbar(bool extendHold);
+    // Independent frameless auto-fading proportional overlay scrollbars (Editor & Preview)
+    PaneScrollbarState& paneScrollbar(ScrollPane pane);
+    const PaneScrollbarState& paneScrollbar(ScrollPane pane) const;
+    ScrollPane activeDraggingScrollPane() const;
+    bool isDraggingAnyScrollbar() const;
+    void resetPaneScrollbar(PaneScrollbarState& sb);
+    void updatePaneScrollbar(ScrollPane pane, bool wake = false);
+    void updateWorkspaceScrollbars(bool wake = false);
+    void applyPaneScrollRatio(ScrollPane pane, double ratio);
+    void wakePaneScrollbar(ScrollPane pane, bool extendHold);
     void stepWorkspaceScrollAnim();
     void stopWorkspaceScrollAnim();
-    void invalidateWorkspaceScrollbar();
+    void invalidatePaneScrollbar(const PaneScrollbarState& sb);
 
     // Multi-tab management & layout helpers
     TabState* activeTabPtr();
@@ -793,6 +912,7 @@ private:
     void configureScintillaDoc();
     void releaseAllTabDocs();
     void saveActiveTabViewState();
+    void ensureTabDocumentLoaded(TabState& tab);
     void bindTabToEditor(int index);
     void refreshTabLabels();
     TabBarMetrics buildTabBarMetrics(int dpi) const;
@@ -805,7 +925,7 @@ private:
     int findTabByPath(std::wstring_view path) const;
     int findTabById(uint64_t id) const;
     void activateTab(int index, bool exitSettings = false);
-    int createNewTab(std::string_view initialContent = {}, bool reusablePlaceholder = true, bool activate = true);
+    int createNewTab(std::string_view initialContent = {}, bool reusablePlaceholder = true, bool activate = true, bool deferHeavyWork = false);
     bool confirmDiscardTab(int index, bool closingApp = false);
     bool confirmCloseAll();
     bool closeTab(int index);
@@ -831,15 +951,27 @@ private:
     int hitTestSettingsId(int x, int y) const;
     RECT rectForMainId(int id) const;
     void invalidateMainItem(int id);
+    RECT rectForSettingsId(int id) const;
+    void invalidateSettingsId(int id);
     void invalidateSplitHandle();
     void applyDwmAttributes();
-    void syncChildWindowAlphaLayer();
-    bool setPaneLayeredAlpha(HWND pane, BYTE alpha, bool& gatedFlag);
-    void fallbackRemoveLayeredStyle(HWND pane, bool& gatedFlag);
+    void applyDeferredBackdrop();
+    void requestAutoHideEdgeQueryAsync(HMONITOR mon, const RECT& monRect);
+    void startDeferredFontVerification();
+    void startDeferredStartupIoWorker();
+    void handleStartupFileReady();
+    void handleStartupPreviewReady();
+    void handleStartupFilesDone();
+    void handleHotkeysLoaded();
+    void recordStartupModulesAtMsgLoop();
+    void maybeFinishDeferredStartupProfile();
+    void flushStartupProfileLog();
+    void fixEditorNcHScrollAlpha(HWND hwnd);
+    void releaseEditorNcDib();
     bool fillPaneThemeFallback(HWND pane) const;
     bool paintAndVerifyPane(HWND pane, bool isPreview);
     void preparePaneReveal(bool hideUnusedPanes);
-    void completePaneReveal(bool isRetry);
+    void completePaneReveal(bool isRetry, bool repaintMainFrame = true);
     void applyViewModeLayoutSynced();
     void notifyPreviewUnavailable();
     UiLanguage uiLanguage() const { return resolveUiLanguage(settings_.languageMode); }
@@ -927,11 +1059,18 @@ private:
     bool save(bool saveAs, std::wstring* exportedPdfName = nullptr);
     bool open();
     bool openFile(const std::wstring& selectedPath, bool* switchedExisting = nullptr);
+    bool applyOpenedDocument(
+        const std::wstring& selectedPath,
+        Document&& data,
+        ParsedMarkdownDoc* preParsed,
+        bool deferHeavyWork,
+        uint64_t* outTabId = nullptr);
     bool chooseFile(bool saveAs, bool allowPdf = false, std::wstring* exportedPdfName = nullptr);
 
     // --- 编辑器文本读写、Markdown 快捷排版与双栏同步滚动 ---
     void setEditorText(std::string_view text);
     void readEditor();
+    std::string_view activeEditorView() const;
     bool ensureEditorReadyForEdit(bool switchFromPreview = true);
     void deleteSelectedLines();
     void indentSelection(bool indent);

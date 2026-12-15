@@ -65,7 +65,8 @@ inline constexpr bool isMathSyntax(unsigned char st) {
 // 同时严格保持标准 Markdown 单换行与单空行分段语义，并避开围栏/缩进代码块。
 std::string preserveExtraBlankLines(std::string_view markdown);
 
-// 对 UTF-8 Markdown 源码逐字节生成 Scintilla 语法样式数组
+// 对 UTF-8 Markdown 源码逐字节生成 Scintilla 语法样式数组（支持复用已有 vector 容量）
+void highlightInto(std::string_view source, std::vector<unsigned char>& outStyles);
 std::vector<unsigned char> highlight(std::string_view source);
 
 // 调色板按 RTF 颜色表顺序传入 Win32 COLORREF：{正文, 强调色, 弱化色, 表面2, 边框, 代码}

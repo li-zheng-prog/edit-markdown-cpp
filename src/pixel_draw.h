@@ -59,7 +59,6 @@ public:
     void drawScaledFrom(const CachedBuffer& src, int srcW, int srcH,
         float dstX, float dstY, float dstW, float dstH);
     bool blitSubRectTo(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const;
-    void applyGaussianBlur(int w, int h, float sigma, float vibrancy = 1.0f);
     void* gdipBitmap() const { return gdipBitmap_; }
     bool presentLayered(HWND hwnd, POINT screenPos, SIZE size, BYTE opacity = 255);
     void present(HDC targetDc, const RECT& dirtyRect, bool forceOpaqueTopRow = false);
@@ -67,6 +66,8 @@ public:
     bool hasContent() const { return memDc_ != nullptr && bitmap_ != nullptr; }
     bool canDirectPixelWrite() const { return bits_ != nullptr && fastPixelDirect_; }
     void clearTransparentFast(const RECT& r);
+    void blendTextScratch(const RECT& dstRect, int srcW, int srcH, const uint32_t* srcPixels,
+        int srcStride, COLORREF color, BYTE alpha, bool darkText, uint32_t bgFill);
 
 private:
     void deactivateContext();
@@ -87,8 +88,6 @@ private:
     bool prevActiveAlphaAware_ = false;
     CachedBuffer* prevActiveBuffer_ = nullptr;
     bool savedPrevActive_ = false;
-    std::vector<uint32_t> blurScratchA_;
-    std::vector<uint32_t> blurScratchB_;
 };
 
 class ScopedClip {
@@ -178,6 +177,7 @@ int scaleFor(HWND hwnd, int value);
 
 void clearTransparent(HDC dc, const RECT& r);
 void fillSolid(HDC dc, const RECT& r, COLORREF color);
+bool fillSolidOpaque(HDC dc, const RECT& r, COLORREF color);
 void fillSolidAlpha(HDC dc, const RECT& r, COLORREF color, BYTE alpha);
 void fillRoundRect(HDC dc, const RECT& r, float radius, COLORREF fill);
 void fillRoundRectAlpha(HDC dc, const RECT& r, float radius, COLORREF fill, BYTE fillAlpha);
@@ -205,12 +205,8 @@ void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outli
 // Apple Elevated Floating Surface (multi-layer soft ambient shadow + continuous-corner card + crisp rim)
 void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outline, bool dark, int dpi);
 
-// Apple Frosted Glass Floating Surface (soft shadow + anti-aliased Gaussian-blurred backdrop + glass tint & specular rim)
-// glassMix: 0 = collapsed solid primary pill, 1 = full frosted glass island (smoothly interpolates shadow, sheen & bevel).
-void drawFrostedGlassSurface(HDC dc, const RECT& r, float radius,
-    const CachedBuffer* blurredBackdrop, float backdropOriginX, float backdropOriginY,
-    COLORREF tintColor, BYTE tintAlpha, COLORREF outline, bool dark, int dpi,
-    float glassMix = 1.0f, COLORREF shadowTint = RGB(15, 23, 42));
+// 释放当前线程中缓存的临时像素暂存区（如文本 Alpha 合成暂存 DIB）
+void trimScratchBuffers();
 
 // Material Symbols Rounded vector icon rendered in anti-aliased GDI+
 void drawIcon(HDC dc, const RECT& bounds, Icon icon, COLORREF color, float strokeWidth = 1.75f, BYTE alpha = 255);

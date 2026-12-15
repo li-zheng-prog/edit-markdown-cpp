@@ -27,7 +27,7 @@ Most modern Markdown editors ship an entire web browser just to render text. **E
 | **Pure Native Speed** | Written in C++17 with statically linked Scintilla and MD4C. Cold-starts directly to a blank document, runs as a single portable executable with zero external runtimes, and performs zero-COM-allocation resize reflow. |
 | **Visual & Motion Craft** | OKLCH Material You dynamic color palettes, pure-neutral dark surfaces (`R = G = B`) over Windows 11 DWM Acrylic, continuous squircle & concentric corners, and 60–240 Hz display-refresh-aware spring animations. |
 | **Zero-JS Math & Diagrams** | Native C++ LaTeX math AST & 2D Direct2D renderer, interactive mind maps (Markmap & Mermaid), Mermaid flowcharts, and VS Code Dark+/Light+ highlighting for 30+ languages — no headless browser or JavaScript bundles. |
-| **Clean Windows Citizen** | Per-Monitor V2 DPI scaling, bilingual UI (English / Simplified Chinese), atomic UTF-8 file saves, single-instance tab forwarding, and an optional no-admin `HKCU` installer with complete uninstall cleanup. |
+| **Clean Windows Citizen** | Per-Monitor V2 DPI scaling, bilingual UI (English / Simplified Chinese), atomic UTF-8 file saves, single-instance tab forwarding, and a per-machine (`HKLM`) installer with native Windows Default Apps integration and zero-residue uninstall. |
 
 ---
 
@@ -37,7 +37,7 @@ Get the latest Windows x64 builds from [**GitHub Releases**](https://github.com/
 
 | Distribution | Best For | Installation & System Footprint |
 | --- | --- | --- |
-| **Per-User Installer** (`*-win64-setup.exe`) | Daily Windows use & Explorer integration | Installs to `%LOCALAPPDATA%\Programs\Edit Markdown` with **no administrator privileges**. Optionally registers Explorer context menu and **Open With** for `.md`, `.markdown`, `.mdown`, and `.mkd` strictly under `HKCU`, with full cleanup on uninstall. |
+| **Windows Installer** (`*-win64-setup.exe`) | Daily Windows use & Explorer integration | Installs globally for all users into `C:\Program Files\Edit Markdown` (requires administrator privileges). Uses native Windows Default Apps registration (`HKLM`) for `.md` and `.markdown` so double-clicking lets Windows prompt and remember your default editor and lists Edit Markdown in **Settings → Apps → Default apps**, with complete registry cleanup on uninstall (and an optional prompt to remove personal settings/cache). Custom hotkeys are stored in `%APPDATA%\Edit Markdown\hotkeys.json`. |
 | **Portable Build** | USB drives, zero-install, or clean evaluation | Run directly with **no installation** and **no shell registry changes**. Custom hotkeys stay local in `hotkeys.json` alongside the executable. |
 
 ### System Requirements
@@ -81,7 +81,7 @@ Powered by **Scintilla** for source editing and **MD4C + Direct2D / DirectWrite*
 - **4-Category Font System:** Configure **Chinese (CJK)**, **English (Latin)**, **Code**, and **OpenType Math** fonts independently, or pick from 4 adaptive presets (*System*, *Modern Sans*, *Academic Serif*, *Literary*) tailored to fonts installed on your machine. Context-aware CJK/Latin script run splitting and DirectWrite fallback chains keep mixed-script documents visually balanced.
 - **Readable Line Width:** Centered `740 dp` reading and writing column enabled by default in both editor and preview (toggleable in Settings or via shortcut).
 - **Bilingual Interface:** Native English and Simplified Chinese UI with automatic Windows system language detection.
-- **Obsidian-Style Customizable Hotkeys:** 50+ bindable actions across 4 categories with live conflict detection, one-click conflict resolution, and human-editable `hotkeys.json` persistence next to the executable.
+- **Obsidian-Style Customizable Hotkeys:** 50+ bindable actions across 4 categories with live conflict detection, one-click conflict resolution, and human-editable `hotkeys.json` persistence (`%APPDATA%\Edit Markdown\hotkeys.json` when installed, or beside the executable in portable mode).
 - **Smart A4 Vector PDF Export:** Press `Ctrl+Shift+S` to save as Markdown, plain text, or a light-theme paginated **A4 PDF**. Pagination avoids mid-block splits and orphan headings, using native Direct2D 1.1 vector printing (*Microsoft Print to PDF*) with an automatic zero-dependency high-DPI PDF 1.4 fallback.
 - **Atomic UTF-8 I/O:** Reads UTF-8 files with or without a BOM (up to 4 MB per document) and writes via temp-file + flush + replace so interrupted saves never corrupt existing files.
 - **Single-Instance Forwarding & Clean Settings:** Opening files from Explorer, drag-and-drop, or the CLI opens them as new tabs in the running window. Preferences are stored under `HKCU\Software\Edit Markdown` (automatically migrating from `HKCU\Software\Moying` on first launch).
@@ -168,16 +168,16 @@ cmake --build build-msvc --config Release --parallel
 ctest --test-dir build-release --output-on-failure
 ```
 
-### Package the Per-User NSIS Installer
+### Package the Windows NSIS Installer
 
 Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.1.1-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.3.0-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.1.1-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.3.0-win64-setup.exe`.
 
 </details>
 
@@ -191,7 +191,7 @@ The generated installer is written to `dist\EditMarkdown-2.1.1-win64-setup.exe`.
 ├── README.md                             # Project documentation
 ├── icon/                                 # Application icon assets & generator script
 ├── installer/
-│   └── Moying.nsi                        # Per-user NSIS installer & clean uninstaller
+│   └── Moying.nsi                        # Per-machine (HKLM) NSIS installer & zero-residue uninstaller
 ├── src/
 │   ├── app.h, app.cpp                    # Main window, multi-tab workspace, editor & settings UI
 │   ├── apple_corners.h                   # Continuous squircle & concentric corner geometry

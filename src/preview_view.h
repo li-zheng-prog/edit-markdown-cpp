@@ -10,6 +10,22 @@
 
 namespace moying {
 
+// 纯 C++ 后台线程预解析的 Markdown 文档 AST 句柄（零 UI/COM/D2D 依赖）
+struct ParsedMarkdownDoc {
+    struct Data;
+    std::unique_ptr<Data> data;
+    ParsedMarkdownDoc();
+    ~ParsedMarkdownDoc();
+    ParsedMarkdownDoc(ParsedMarkdownDoc&&) noexcept;
+    ParsedMarkdownDoc& operator=(ParsedMarkdownDoc&&) noexcept;
+    ParsedMarkdownDoc(const ParsedMarkdownDoc&) = delete;
+    ParsedMarkdownDoc& operator=(const ParsedMarkdownDoc&) = delete;
+    void reset() noexcept;
+    explicit operator bool() const noexcept { return static_cast<bool>(data); }
+};
+
+ParsedMarkdownDoc parseMarkdownDocument(std::string_view utf8, bool englishUi = false);
+
 // 原生 Win32 Direct2D + DirectWrite Markdown 预览控件，支持平滑滚动、双向同步、文本选中复制、链接点击与图表交互。
 // Native Win32 Direct2D + DirectWrite Markdown preview control.
 // Renders Markdown (parsed via md4c) with crisp DirectWrite typography and
@@ -23,11 +39,16 @@ public:
     MarkdownPreview(const MarkdownPreview&) = delete;
     MarkdownPreview& operator=(const MarkdownPreview&) = delete;
 
-    bool create(HWND parent, HINSTANCE instance, int controlId, const MaterialPalette& palette, int baseFontPt);
+    bool create(HWND parent, HINSTANCE instance, int controlId, const MaterialPalette& palette, int baseFontPt,
+        const ResolvedFonts& fonts = {}, bool englishUi = false, bool limitLineWidth = true);
+    void configureInitial(const ResolvedFonts& fonts, bool englishUi, bool limitLineWidth, std::string_view utf8);
     HWND hwnd() const;
 
     void setMarkdown(std::string_view utf8);
+    void setParsedMarkdown(std::string_view utf8, ParsedMarkdownDoc&& parsed);
+    void setLoadingPlaceholder(bool loading);
     void setTheme(const MaterialPalette& palette);
+    void setRequireOpaqueAlpha(bool require);
     void setEnglishUi(bool english);
     void setLimitLineWidth(bool limit);
     void setFontSizePt(int pt);
@@ -47,6 +68,8 @@ public:
 
     // Notify after Per-Monitor DPI changes so Direct2D target & layout rescale cleanly.
     void onDpiChanged();
+    // 释放离屏后备 DIB 及可选设备相关 Direct2D 渲染目标（用于切入纯源码模式、设置页或最小化时降内存）
+    void releaseTransientBuffers(bool releaseDeviceTarget = false);
 
     // Fast copy from the already-rendered preview backbuffer (returns false if uninitialized/dirty).
     bool blitBackbuffer(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const;

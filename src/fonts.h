@@ -101,6 +101,8 @@ std::vector<InstalledFontInfo> enumerateSystemFonts();
 // Process-wide cached system font catalog (invalidate on WM_FONTCHANGE).
 const std::vector<InstalledFontInfo>& cachedSystemFonts();
 void invalidateSystemFontCache();
+// Releases cached system font catalog vectors when leaving Settings (keeping lightweight system default font).
+void trimSystemFontCache();
 // Starts low-priority background prewarm of the system font catalog (safe to call after window is shown).
 void prewarmSystemFontsAsync();
 // Cancels and joins any in-flight background font prewarm thread before process exit.
@@ -125,6 +127,13 @@ int matchFontPreset(const FontConfig& config, const std::vector<InstalledFontInf
 // Resolves empty / uninstalled entries in FontConfig to guaranteed-available system font families.
 ResolvedFonts resolveFontConfig(const FontConfig& config, const std::vector<InstalledFontInfo>& catalog);
 ResolvedFonts resolveFontConfig(const FontConfig& config);
+// Cold-start optimistic font resolution: fills empty slots with system defaults and trusts
+// non-empty persisted names without touching DirectWrite or EnumFontFamiliesExW.
+ResolvedFonts resolveFontConfigFast(const FontConfig& config);
+
+// Process-wide cached system default UI font family (re-read only on refreshSystemDefaultFontCache()).
+const std::wstring& systemDefaultFontFamilyCached();
+void refreshSystemDefaultFontCache();
 
 // Preferred default Windows code font ("Consolas" with fallback to "Courier New").
 const wchar_t* defaultCodeFontFamily();

@@ -42,6 +42,12 @@
 #include <windowsx.h>
 #include <zmouse.h>
 #include <ole2.h>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#define SCI_HAS_SSE2 1
+#else
+#define SCI_HAS_SSE2 0
+#endif
 
 #include <wrl.h>
 using Microsoft::WRL::ComPtr;
@@ -118,6 +124,8 @@ constexpr UINT SC_WIN_IDLE = 5001;
 // It is for shorter actions like restyling the text just inserted
 // and delivering SCN_UPDATEUI
 constexpr UINT SC_WORK_IDLE = 5002;
+constexpr unsigned int SCI_WIN_SET_OPAQUE_ALPHA = WM_APP + 0x201;
+constexpr unsigned int SCI_WIN_INIT_DRAGDROP = WM_APP + 0x202;
 
 constexpr int IndicatorInput = static_cast<int>(Scintilla::IndicatorNumbers::Ime);
 constexpr int IndicatorTarget = IndicatorInput + 1;
@@ -479,9 +487,12 @@ class ScintillaWin :
 	CLIPFORMAT cfVSLineTag;
 
 	HRESULT hrOle;
+	bool oleInitialized = false;
+	bool dragDropRegistered = false;
 	DropSource ds;
 	DataObject dob;
 	DropTarget dt;
+	void EnsureOleDragDrop() noexcept;
 
 	static HINSTANCE hInstance;
 	static ATOM scintillaClassAtom;
@@ -500,6 +511,18 @@ class ScintillaWin :
 	HMONITOR hCurrentMonitor;
 	std::shared_ptr<RenderingParams> renderingParams;
 #endif
+
+	HDC opaqueMemDc = {};
+	HBITMAP opaqueDib = {};
+	HBITMAP opaqueOldBmp = {};
+	uint32_t *opaqueBits = nullptr;
+	int opaqueW = 0;
+	int opaqueH = 0;
+	bool requireOpaqueAlpha = false;
+
+	bool EnsureOpaqueDib(HDC refDc, int w, int h) noexcept;
+	void ReleaseOpaqueDib() noexcept;
+	void MakeOpaqueRect(int x0, int y0, int x1, int y1) noexcept;
 
 	explicit ScintillaWin(HWND hwnd);
 	// Deleted so ScintillaWin objects can not be copied.
@@ -735,10 +758,8 @@ ScintillaWin::ScintillaWin(HWND hwnd) {
 	if (caret.period < 0)
 		caret.period = 0;
 
-	// Initialize COM.  If the app has already done this it will have
-	// no effect.  If the app hasn't, we really shouldn't ask them to call
-	// it just so this internal feature works.
-	hrOle = ::OleInitialize(nullptr);
+	// 延迟到首帧后按需初始化 OLE 与拖放注册，避免建窗期同步唤醒 COM/RPC。
+	hrOle = E_FAIL;
 
 	// Find SetCoalescableTimer which is only available from Windows 8+
 	HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
@@ -751,6 +772,7 @@ ScintillaWin::ScintillaWin(HWND hwnd) {
 }
 
 ScintillaWin::~ScintillaWin() {
+	ReleaseOpaqueDib();
 	if (sysCaretBitmap) {
 		::DeleteObject(sysCaretBitmap);
 		sysCaretBitmap = {};
@@ -765,9 +787,27 @@ void ScintillaWin::Finalise() {
 	}
 	SetIdle(false);
 	DropRenderTarget();
-	::RevokeDragDrop(MainHWND());
-	if (SUCCEEDED(hrOle)) {
+	ReleaseOpaqueDib();
+	if (dragDropRegistered && MainHWND()) {
+		::RevokeDragDrop(MainHWND());
+		dragDropRegistered = false;
+	}
+	if (oleInitialized) {
 		::OleUninitialize();
+		oleInitialized = false;
+		hrOle = E_FAIL;
+	}
+}
+
+void ScintillaWin::EnsureOleDragDrop() noexcept {
+	if (!oleInitialized) {
+		hrOle = ::OleInitialize(nullptr);
+		oleInitialized = SUCCEEDED(hrOle);
+	}
+	if (!dragDropRegistered && MainHWND() && ::IsWindow(MainHWND())) {
+		if (SUCCEEDED(::RegisterDragDrop(MainHWND(), &dt))) {
+			dragDropRegistered = true;
+		}
 	}
 }
 
@@ -854,6 +894,7 @@ void ScintillaWin::CreateRenderTarget() {
 	drtp.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
 
 	if (technology == Technology::DirectWriteDC) {
+		drtp.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
 		drtp.dpiX = 96.f;
 		drtp.dpiY = 96.f;
 		// Explicit pixel format needed.
@@ -1040,6 +1081,7 @@ bool ScintillaWin::DragThreshold(Point ptStart, Point ptNow) {
 }
 
 void ScintillaWin::StartDrag() {
+	EnsureOleDragDrop();
 	inDragDrop = DragDrop::dragging;
 	DWORD dwEffect = 0;
 	dropWentOutside = true;
@@ -1300,6 +1342,88 @@ bool ScintillaWin::PaintDC(HDC hdc) {
 	return true;
 }
 
+bool ScintillaWin::EnsureOpaqueDib(HDC refDc, int w, int h) noexcept {
+	if (!refDc || w <= 0 || h <= 0) {
+		return false;
+	}
+	if (opaqueMemDc && opaqueDib && opaqueBits && w <= opaqueW && h <= opaqueH) {
+		return true;
+	}
+	ReleaseOpaqueDib();
+	opaqueMemDc = ::CreateCompatibleDC(refDc);
+	if (!opaqueMemDc) {
+		return false;
+	}
+	const int allocW = ((w + 63) / 64) * 64;
+	const int allocH = ((h + 31) / 32) * 32;
+	BITMAPINFO bmi{};
+	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	bmi.bmiHeader.biWidth = allocW;
+	bmi.bmiHeader.biHeight = -allocH;
+	bmi.bmiHeader.biPlanes = 1;
+	bmi.bmiHeader.biBitCount = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+	void *bits = nullptr;
+	opaqueDib = ::CreateDIBSection(opaqueMemDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+	if (!opaqueDib || !bits) {
+		ReleaseOpaqueDib();
+		return false;
+	}
+	opaqueOldBmp = static_cast<HBITMAP>(::SelectObject(opaqueMemDc, opaqueDib));
+	opaqueBits = static_cast<uint32_t *>(bits);
+	opaqueW = allocW;
+	opaqueH = allocH;
+	return true;
+}
+
+void ScintillaWin::ReleaseOpaqueDib() noexcept {
+	if (opaqueMemDc) {
+		if (opaqueOldBmp) {
+			::SelectObject(opaqueMemDc, opaqueOldBmp);
+			opaqueOldBmp = {};
+		}
+		::DeleteDC(opaqueMemDc);
+		opaqueMemDc = {};
+	}
+	if (opaqueDib) {
+		::DeleteObject(opaqueDib);
+		opaqueDib = {};
+	}
+	opaqueBits = nullptr;
+	opaqueW = 0;
+	opaqueH = 0;
+}
+
+void ScintillaWin::MakeOpaqueRect(int x0, int y0, int x1, int y1) noexcept {
+	if (!opaqueBits || opaqueW <= 0 || opaqueH <= 0) {
+		return;
+	}
+	x0 = std::clamp(x0, 0, opaqueW);
+	y0 = std::clamp(y0, 0, opaqueH);
+	x1 = std::clamp(x1, 0, opaqueW);
+	y1 = std::clamp(y1, 0, opaqueH);
+	if (x1 <= x0 || y1 <= y0) {
+		return;
+	}
+	::GdiFlush();
+#if SCI_HAS_SSE2
+	const __m128i alphaOr = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+#endif
+	for (int y = y0; y < y1; ++y) {
+		uint32_t *row = opaqueBits + static_cast<size_t>(y) * static_cast<size_t>(opaqueW);
+		int x = x0;
+#if SCI_HAS_SSE2
+		for (; x + 4 <= x1; x += 4) {
+			const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row + x));
+			_mm_storeu_si128(reinterpret_cast<__m128i *>(row + x), _mm_or_si128(v, alphaOr));
+		}
+#endif
+		for (; x < x1; ++x) {
+			row[x] |= 0xFF000000u;
+		}
+	}
+}
+
 sptr_t ScintillaWin::WndPaint() {
 	//ElapsedPeriod ep;
 
@@ -1316,7 +1440,25 @@ sptr_t ScintillaWin::WndPaint() {
 	rcPaint = PRectangle::FromInts(ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
 	const PRectangle rcClient = GetClientRectangle();
 	paintingAllText = BoundsContains(rcPaint, hRgnUpdate, rcClient);
-	if (!PaintDC(ps.hdc)) {
+	const RECT clientRc = GetClientRect(MainHWND());
+	const int clientW = static_cast<int>(clientRc.right - clientRc.left);
+	const int clientH = static_cast<int>(clientRc.bottom - clientRc.top);
+	const bool paintHasArea = (ps.rcPaint.right > ps.rcPaint.left) && (ps.rcPaint.bottom > ps.rcPaint.top);
+	if (requireOpaqueAlpha && paintHasArea && clientW > 0 && clientH > 0 &&
+		EnsureOpaqueDib(ps.hdc, clientW, clientH)) {
+		if (!PaintDC(opaqueMemDc)) {
+			paintState = PaintState::abandoned;
+		} else {
+			const int x0 = std::clamp(static_cast<int>(ps.rcPaint.left), 0, clientW);
+			const int y0 = std::clamp(static_cast<int>(ps.rcPaint.top), 0, clientH);
+			const int x1 = std::clamp(static_cast<int>(ps.rcPaint.right), 0, clientW);
+			const int y1 = std::clamp(static_cast<int>(ps.rcPaint.bottom), 0, clientH);
+			if (x1 > x0 && y1 > y0) {
+				MakeOpaqueRect(x0, y0, x1, y1);
+				::BitBlt(ps.hdc, x0, y0, x1 - x0, y1 - y0, opaqueMemDc, x0, y0, SRCCOPY);
+			}
+		}
+	} else if (!PaintDC(ps.hdc)) {
 		paintState = PaintState::abandoned;
 	}
 	if (hRgnUpdate) {
@@ -1328,6 +1470,43 @@ sptr_t ScintillaWin::WndPaint() {
 	if (paintState == PaintState::abandoned) {
 		// Painting area was insufficient to cover new styling or brace highlight positions
 		FullPaint();
+		if (requireOpaqueAlpha) {
+			if (HDC fallbackDc = ::GetDC(MainHWND())) {
+				const RECT fbClientRc = GetClientRect(MainHWND());
+				const int fbW = static_cast<int>(fbClientRc.right - fbClientRc.left);
+				const int fbH = static_cast<int>(fbClientRc.bottom - fbClientRc.top);
+				if (fbW > 0 && fbH > 0 && EnsureOpaqueDib(fallbackDc, fbW, fbH)) {
+					const COLORREF bg = vs.styles[StyleDefault].back.OpaqueRGB();
+					const uint32_t bgPx = 0xFF000000u |
+						(static_cast<uint32_t>(GetRValue(bg)) << 16) |
+						(static_cast<uint32_t>(GetGValue(bg)) << 8) |
+						static_cast<uint32_t>(GetBValue(bg));
+					::GdiFlush();
+					for (int y = 0; y < fbH; ++y) {
+						uint32_t *row = opaqueBits + static_cast<size_t>(y) * static_cast<size_t>(opaqueW);
+						std::fill(row, row + fbW, bgPx);
+					}
+					::BitBlt(fallbackDc, 0, 0, fbW, fbH, opaqueMemDc, 0, 0, SRCCOPY);
+				}
+				::ReleaseDC(MainHWND(), fallbackDc);
+			}
+		}
+#if defined(USE_D2D)
+		else if ((technology != Technology::Default) && !targets.RenderTarget()) {
+			if (HDC fallbackDc = ::GetDC(MainHWND())) {
+				const RECT fbClientRc = GetClientRect(MainHWND());
+				if (fbClientRc.right > fbClientRc.left && fbClientRc.bottom > fbClientRc.top) {
+					const COLORREF bg = vs.styles[StyleDefault].back.OpaqueRGB();
+					const COLORREF prevBg = ::SetBkColor(fallbackDc, bg);
+					if (prevBg != CLR_INVALID) {
+						::ExtTextOutW(fallbackDc, 0, 0, ETO_OPAQUE, &fbClientRc, nullptr, 0, nullptr);
+						::SetBkColor(fallbackDc, prevBg);
+					}
+				}
+				::ReleaseDC(MainHWND(), fallbackDc);
+			}
+		}
+#endif
 		::ValidateRect(MainHWND(), nullptr);
 	}
 	paintState = PaintState::notPainting;
@@ -2323,12 +2502,26 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		const unsigned int msg = static_cast<unsigned int>(iMessage);
 		switch (msg) {
 
+		case SCI_WIN_SET_OPAQUE_ALPHA: {
+			const bool nextOpaque = (wParam != 0);
+			if (requireOpaqueAlpha != nextOpaque) {
+				requireOpaqueAlpha = nextOpaque;
+				if (!requireOpaqueAlpha) {
+					ReleaseOpaqueDib();
+				}
+			}
+			return 0;
+		}
+
+		case SCI_WIN_INIT_DRAGDROP:
+			EnsureOleDragDrop();
+			return 0;
+
 		case WM_CREATE:
 			ctrlID = ::GetDlgCtrlID(HwndFromWindow(wMain));
 			UpdateBaseElements();
 			// Get Intellimouse scroll line parameters
 			GetMouseParameters();
-			::RegisterDragDrop(MainHWND(), &dt);
 			break;
 
 		case WM_COMMAND:
@@ -2405,6 +2598,14 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			return KeyMessage(msg, wParam, lParam);
 
 		case WM_SETTINGCHANGE:
+			if (lParam != 0) {
+				const auto *area = reinterpret_cast<const wchar_t *>(lParam);
+				if (::lstrcmpiW(area, L"Environment") == 0 ||
+					::lstrcmpiW(area, L"intl") == 0 ||
+					::lstrcmpiW(area, L"Policy") == 0) {
+					break;
+				}
+			}
 			//Platform::DebugPrintf("Setting Changed\n");
 #if defined(USE_D2D)
 			if (technology != Technology::Default) {

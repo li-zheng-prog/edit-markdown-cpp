@@ -16,6 +16,7 @@
 
 #include "preview_view.h"
 #include "document.h"
+#include "dx_loader.h"
 #include "flowchart.h"
 #include "markdown.h"
 #include "math_ast.h"
@@ -49,6 +50,12 @@ extern "C" {
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#define MOYING_HAS_SSE2 1
+#else
+#define MOYING_HAS_SSE2 0
+#endif
 #include <limits>
 #include <memory>
 #include <unordered_map>
@@ -261,7 +268,7 @@ void copyTextToClipboard(HWND hwnd, const std::wstring& text) {
 }
 
 // 可复用的 32bpp Top-Down DIB 后备缓冲：供 ID2D1DCRenderTarget 绑定实现无撕裂离屏渲染，
-// 按 256px 步进对齐分配并在窗口大幅缩小时释放多余显存/内存
+// 按 64px 步进对齐分配并在窗口缩小时释放多余内存
 // Reusable 32bpp top-down GDI DIB section for zero-tear, zero-stall DC Direct2D rendering
 class DibBackbuffer {
 public:
@@ -274,12 +281,12 @@ public:
         const int reqW = std::max(1, width);
         const int reqH = std::max(1, height);
         if (!memDc_ || !bitmap_ || reqW > capW_ || reqH > capH_ ||
-            (capW_ > 2560 && reqW * 3 < capW_) || (capH_ > 2560 && reqH * 3 < capH_)) {
+            (capW_ > 512 && reqW * 3 < capW_ * 2) || (capH_ > 512 && reqH * 3 < capH_ * 2)) {
             reset();
             memDc_ = CreateCompatibleDC(targetDc);
             if (!memDc_) return nullptr;
-            const int allocW = ((reqW + 255) / 256) * 256;
-            const int allocH = ((reqH + 255) / 256) * 256;
+            const int allocW = ((reqW + 63) / 64) * 64;
+            const int allocH = ((reqH + 63) / 64) * 64;
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             bmi.bmiHeader.biWidth = allocW;
@@ -310,10 +317,48 @@ public:
         if (w <= 0 || h <= 0) return;
         GdiFlush();
         auto* pixels = static_cast<uint32_t*>(bits_);
+#if MOYING_HAS_SSE2
+        const __m128i alphaOr = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+#endif
         for (int y = 0; y < h; ++y) {
             uint32_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
-            for (int x = 0; x < w; ++x) {
+            int x = 0;
+#if MOYING_HAS_SSE2
+            for (; x + 4 <= w; x += 4) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x), _mm_or_si128(v, alphaOr));
+            }
+#endif
+            for (; x < w; ++x) {
                 row[x] |= 0xFF000000u;
+            }
+        }
+    }
+
+    void fillSolidOpaque(int width, int height, COLORREF color) {
+        if (!bits_ || capW_ <= 0 || capH_ <= 0) return;
+        const int w = std::min(width, capW_);
+        const int h = std::min(height, capH_);
+        if (w <= 0 || h <= 0) return;
+        GdiFlush();
+        const uint32_t px = 0xFF000000u |
+            (static_cast<uint32_t>(GetRValue(color)) << 16) |
+            (static_cast<uint32_t>(GetGValue(color)) << 8) |
+            static_cast<uint32_t>(GetBValue(color));
+        auto* pixels = static_cast<uint32_t*>(bits_);
+#if MOYING_HAS_SSE2
+        const __m128i v = _mm_set1_epi32(static_cast<int>(px));
+#endif
+        for (int y = 0; y < h; ++y) {
+            uint32_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
+            int x = 0;
+#if MOYING_HAS_SSE2
+            for (; x + 4 <= w; x += 4) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x), v);
+            }
+#endif
+            for (; x < w; ++x) {
+                row[x] = px;
             }
         }
     }
@@ -2028,6 +2073,8 @@ struct MarkdownPreview::Impl {
     bool limitLineWidth = true;
     std::string sourceUtf8;
     bool hasParsedSource = false;
+    bool astBlocksLoaded = false;
+    bool loadingPlaceholder = false;
     ParsedDocument parsed;
     std::function<void()> scrollCallback;
     std::function<void(bool)> scrollMetricsCallback;
@@ -2047,6 +2094,7 @@ struct MarkdownPreview::Impl {
     DibBackbuffer backbuffer;
     bool backbufferValid = false;
     bool backbufferOpaque = false;
+    bool requireOpaqueAlpha = false;
     int backbufferW = 0;
     int backbufferH = 0;
     float backbufferScrollY = -1.0f;
@@ -2077,6 +2125,7 @@ struct MarkdownPreview::Impl {
     bool blocksDirty = true;
     bool reflowDirty = true;
     bool inLayoutSync = false;
+    bool deferLayoutSync = false;
     int lastSbMax = -1;
     int lastSbPage = -1;
     int lastSbPos = -1;
@@ -2100,6 +2149,7 @@ struct MarkdownPreview::Impl {
     LARGE_INTEGER smoothLastTick{};
     LARGE_INTEGER qpcFreq{};
     LONGLONG lastWheelQpc = 0;
+    UINT cachedFrameIntervalMs = 0;
 
     // Selection, link, and copy-button interaction
     bool selecting = false;
@@ -2136,6 +2186,26 @@ struct MarkdownPreview::Impl {
         return std::max(96, px::windowDpi(hwnd));
     }
 
+    UINT frameIntervalMs() {
+        if (cachedFrameIntervalMs != 0) return cachedFrameIntervalMs;
+        double hz = 60.0;
+        if (hwnd) {
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (mon && GetMonitorInfoW(mon, &mi) &&
+                EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360) {
+                hz = static_cast<double>(dm.dmDisplayFrequency);
+            }
+        }
+        hz = std::clamp(hz, 60.0, 144.0);
+        cachedFrameIntervalMs = std::clamp(static_cast<UINT>(std::lround(1000.0 / hz)), 7u, 16u);
+        return cachedFrameIntervalMs;
+    }
+
     float maxScrollPx() const {
         return std::max(0.0f, contentHeightPx - static_cast<float>(viewHeightPx));
     }
@@ -2143,7 +2213,11 @@ struct MarkdownPreview::Impl {
     // 初始化设备无关工厂（ID2D1Factory、虚线描边样式、IDWriteFactory 与自定义文本渲染器）
     bool initFactories() {
         if (!d2dFactory) {
-            const HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory.put());
+            const HRESULT hr = createD2D1FactoryDynamic(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                __uuidof(ID2D1Factory),
+                nullptr,
+                reinterpret_cast<void**>(d2dFactory.put()));
             if (FAILED(hr)) return false;
         }
         if (!dashedStrokeStyle && d2dFactory) {
@@ -2159,7 +2233,7 @@ struct MarkdownPreview::Impl {
             d2dFactory->CreateStrokeStyle(&props, kDashes, 2, dashedStrokeStyle.put());
         }
         if (!dwriteFactory) {
-            const HRESULT hr = DWriteCreateFactory(
+            const HRESULT hr = createDWriteFactoryDynamic(
                 DWRITE_FACTORY_TYPE_SHARED,
                 __uuidof(IDWriteFactory),
                 reinterpret_cast<IUnknown**>(dwriteFactory.put()));
@@ -2184,7 +2258,7 @@ struct MarkdownPreview::Impl {
         if (dcTarget && brush) return true;
 
         D2D1_RENDER_TARGET_PROPERTIES props{};
-        props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+        props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
         props.pixelFormat = D2D1_PIXEL_FORMAT{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
         props.dpiX = 96.0f;
         props.dpiY = 96.0f;
@@ -2601,11 +2675,26 @@ struct MarkdownPreview::Impl {
         visuals.clear();
         copyButtons.clear();
 
+        if (loadingPlaceholder) {
+            builtDpi = currentDpi();
+            mindmapStates.clear();
+            flowchartStates.clear();
+            activeMindmapBlock = -1;
+            return;
+        }
+
+        if (!astBlocksLoaded && parsed.blocks.empty() && !sourceUtf8.empty()) {
+            parsed = parseMarkdownDoc(sourceUtf8, englishUi);
+            astBlocksLoaded = !parsed.blocks.empty();
+        }
+
         if (parsed.blocks.empty()) {
             builtDpi = currentDpi();
             mindmapStates.clear();
             flowchartStates.clear();
             activeMindmapBlock = -1;
+            std::vector<BlockAst>().swap(parsed.blocks);
+            astBlocksLoaded = false;
             return;
         }
 
@@ -2921,6 +3010,8 @@ struct MarkdownPreview::Impl {
              preparedBlocks[static_cast<size_t>(activeMindmapBlock)].kind != BlockKind::FlowchartBlock)) {
             activeMindmapBlock = -1;
         }
+        std::vector<BlockAst>().swap(parsed.blocks);
+        astBlocksLoaded = false;
     }
 
     // 为思维导图的所有节点预构建 DirectWrite 文本布局并按形状计算外框尺寸与内边距
@@ -4185,7 +4276,7 @@ struct MarkdownPreview::Impl {
         lastSbMax = maxVal;
         lastSbPage = pagePx;
         lastSbPos = posPx;
-        // Native Win32 WS_VSCROLL is intentionally omitted; parent renders the single frameless overlay scrollbar.
+        // Native Win32 WS_VSCROLL is intentionally omitted; parent renders the per-pane frameless overlay scrollbar.
         if ((changed || userActivity) && scrollMetricsCallback) {
             scrollMetricsCallback(userActivity);
         }
@@ -4193,7 +4284,7 @@ struct MarkdownPreview::Impl {
 
     // 同步客户端尺寸、重排布局与垂直滚动条；若滚动条显隐导致客户区宽度变化则执行二次重排确保贴合
     void syncLayoutAndScrollBar() {
-        if (!hwnd || inLayoutSync) return;
+        if (!hwnd || inLayoutSync || deferLayoutSync) return;
         inLayoutSync = true;
         RECT rc{};
         GetClientRect(hwnd, &rc);
@@ -4220,6 +4311,7 @@ struct MarkdownPreview::Impl {
         const int nextPixel = static_cast<int>(std::lround(clamped));
         scrollYPx = clamped;
         if (nextPixel == prevPixel) return;
+        backbufferValid = false;
         updateScrollBar(notify && !suppressScrollCb);
         if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
         if (notify && !suppressScrollCb && scrollCallback) {
@@ -4270,7 +4362,7 @@ struct MarkdownPreview::Impl {
         if (!smoothActive) {
             smoothActive = true;
             QueryPerformanceCounter(&smoothLastTick);
-            SetTimer(hwnd, kSmoothTimerId, 8, nullptr);
+            SetTimer(hwnd, kSmoothTimerId, frameIntervalMs(), nullptr);
         }
     }
 
@@ -5637,12 +5729,15 @@ struct MarkdownPreview::Impl {
             backbufferValid = false;
             backbufferOpaque = false;
             bool filledOk = false;
-            if (ensureOpaqueAlpha && fallbackMemDc) {
-                px::fillSolid(fallbackMemDc, RECT{0, 0, curW, curH}, palette.cardBg);
-                backbuffer.makeOpaque(curW, curH);
-                filledOk = (BitBlt(targetDc, destX, destY, curW, curH, fallbackMemDc, 0, 0, SRCCOPY) != FALSE);
-            }
-            if (!filledOk) {
+            if (ensureOpaqueAlpha) {
+                if (fallbackMemDc) {
+                    backbuffer.fillSolidOpaque(curW, curH, palette.cardBg);
+                    filledOk = (BitBlt(targetDc, destX, destY, curW, curH, fallbackMemDc, 0, 0, SRCCOPY) != FALSE);
+                }
+                if (!filledOk) {
+                    filledOk = px::fillSolidOpaque(targetDc, RECT{destX, destY, destX + curW, destY + curH}, palette.cardBg);
+                }
+            } else {
                 filledOk = fillSolidDirectGdi(targetDc, destX, destY, curW, curH, palette.cardBg);
             }
             if (forWindowPaint) {
@@ -5666,10 +5761,13 @@ struct MarkdownPreview::Impl {
             return;
         }
 
-        // 空白文档无需提前初始化 Direct2D DCRenderTarget，直接纯色填充后备缓冲并上屏
-        if (visuals.empty()) {
-            px::fillSolid(memDc, RECT{0, 0, curW, curH}, palette.cardBg);
-            if (ensureOpaqueAlpha) backbuffer.makeOpaque(curW, curH);
+        // 空白文档或启动加载占位期无需初始化 Direct2D DCRenderTarget，直接纯色填充后备缓冲并上屏
+        if (loadingPlaceholder || visuals.empty()) {
+            if (ensureOpaqueAlpha) {
+                backbuffer.fillSolidOpaque(curW, curH, palette.cardBg);
+            } else {
+                px::fillSolid(memDc, RECT{0, 0, curW, curH}, palette.cardBg);
+            }
             if (BitBlt(targetDc, destX, destY, curW, curH, memDc, 0, 0, SRCCOPY) != FALSE) {
                 backbufferValid = true;
                 backbufferOpaque = ensureOpaqueAlpha;
@@ -5792,12 +5890,43 @@ struct MarkdownPreview::Impl {
             return 0;
         }
 
+        case WM_DISPLAYCHANGE:
+            cachedFrameIntervalMs = 0;
+            return 0;
+
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC paintDc = BeginPaint(wnd, &ps);
             RECT rc{};
             GetClientRect(wnd, &rc);
-            paintToDc(paintDc, rc.right - rc.left, rc.bottom - rc.top, false, true);
+            const int curW = static_cast<int>(rc.right - rc.left);
+            const int curH = static_cast<int>(rc.bottom - rc.top);
+            if (paintDc && curW > 0 && curH > 0 &&
+                backbufferValid && !blocksDirty && !reflowDirty &&
+                backbufferW == curW && backbufferH == curH &&
+                std::abs(backbufferScrollY - scrollYPx) <= 0.5f &&
+                (!requireOpaqueAlpha || backbufferOpaque)) {
+                if (HDC memDc = backbuffer.dc()) {
+                    const int bx = std::clamp(static_cast<int>(ps.rcPaint.left), 0, curW);
+                    const int by = std::clamp(static_cast<int>(ps.rcPaint.top), 0, curH);
+                    const int br = std::clamp(static_cast<int>(ps.rcPaint.right), bx, curW);
+                    const int bb = std::clamp(static_cast<int>(ps.rcPaint.bottom), by, curH);
+                    const int bw = br - bx;
+                    const int bh = bb - by;
+                    if ((bw <= 0 || bh <= 0) ||
+                        BitBlt(paintDc, bx, by, bw, bh, memDc, bx, by, SRCCOPY) != FALSE) {
+                        resetPaintRetry();
+                        lastPaintCommitted = true;
+                        lastPaintFallback = false;
+                        lastPaintedW = curW;
+                        lastPaintedH = curH;
+                        ++committedPaintSeq;
+                        EndPaint(wnd, &ps);
+                        return 0;
+                    }
+                }
+            }
+            paintToDc(paintDc, curW, curH, requireOpaqueAlpha, true);
             EndPaint(wnd, &ps);
             return 0;
         }
@@ -5815,6 +5944,7 @@ struct MarkdownPreview::Impl {
             } else if (wParam == kCopyFeedbackTimerId) {
                 KillTimer(wnd, kCopyFeedbackTimerId);
                 copiedBlock = -1;
+                backbufferValid = false;
                 InvalidateRect(wnd, nullptr, FALSE);
             } else if (wParam == kPaintRetryTimerId) {
                 KillTimer(wnd, kPaintRetryTimerId);
@@ -5846,6 +5976,7 @@ struct MarkdownPreview::Impl {
                     if (ctrlHeld || isActive || maxScrollPx() <= 1.0f) {
                         const float factor = std::pow(1.12f, static_cast<float>(rawDelta) / static_cast<float>(WHEEL_DELTA));
                         zoomMindmapAt(static_cast<size_t>(mmIdx), docX, docY, factor);
+                        backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
                         return 0;
                     }
@@ -5858,6 +5989,7 @@ struct MarkdownPreview::Impl {
                     if (ctrlHeld || isActive || maxScrollPx() <= 1.0f) {
                         const float factor = std::pow(1.12f, static_cast<float>(rawDelta) / static_cast<float>(WHEEL_DELTA));
                         zoomFlowchartAt(static_cast<size_t>(fcIdx), docX, docY, factor);
+                        backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
                         return 0;
                     }
@@ -5944,6 +6076,7 @@ struct MarkdownPreview::Impl {
                     copyTextToClipboard(wnd, btn.text);
                     copiedBlock = static_cast<int>(btn.blockIndex);
                     SetTimer(wnd, kCopyFeedbackTimerId, 1500, nullptr);
+                    backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                     return 0;
                 }
@@ -5975,6 +6108,7 @@ struct MarkdownPreview::Impl {
                         st.userModifiedView = false;
                         fitMindmapToCanvas(static_cast<size_t>(mmIdx), s);
                     }
+                    backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                     return 0;
                 }
@@ -5985,6 +6119,7 @@ struct MarkdownPreview::Impl {
                     hitTestMindmapCanvas(static_cast<size_t>(mmIdx), xPx, yPx, toggleId, nodeId, srcLine);
                     if (toggleId != 0) {
                         toggleMindmapNodeCollapse(static_cast<size_t>(mmIdx), toggleId);
+                        backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
                         return 0;
                     }
@@ -5999,9 +6134,11 @@ struct MarkdownPreview::Impl {
                     pressedMindmapNodeId = nodeId;
                     pressedFlowNodeIdx = -1;
                     pressedMindmapSourceLine = srcLine;
+                    backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                     return 0;
                 }
+                backbufferValid = false;
                 InvalidateRect(wnd, nullptr, FALSE);
                 return 0;
             }
@@ -6022,6 +6159,7 @@ struct MarkdownPreview::Impl {
                         st.userModifiedView = false;
                         fitFlowchartToCanvas(static_cast<size_t>(fcIdx), s);
                     }
+                    backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                     return 0;
                 }
@@ -6040,9 +6178,11 @@ struct MarkdownPreview::Impl {
                     pressedMindmapNodeId = 0;
                     pressedFlowNodeIdx = nodeIdx;
                     pressedMindmapSourceLine = srcLine;
+                    backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                     return 0;
                 }
+                backbufferValid = false;
                 InvalidateRect(wnd, nullptr, FALSE);
                 return 0;
             }
@@ -6057,6 +6197,7 @@ struct MarkdownPreview::Impl {
             pressClientPt = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             selAnchor = hitTestDoc(xPx, yPx);
             selFocus = selAnchor;
+            backbufferValid = false;
             InvalidateRect(wnd, nullptr, FALSE);
             return 0;
         }
@@ -6080,6 +6221,7 @@ struct MarkdownPreview::Impl {
                     st.userModifiedView = false;
                     fitMindmapToCanvas(static_cast<size_t>(mmIdx), currentDpi() / 96.0f);
                 }
+                backbufferValid = false;
                 InvalidateRect(wnd, nullptr, FALSE);
                 return 0;
             }
@@ -6088,6 +6230,7 @@ struct MarkdownPreview::Impl {
                 auto& st = flowchartStates[static_cast<size_t>(fcIdx)];
                 st.userModifiedView = false;
                 fitFlowchartToCanvas(static_cast<size_t>(fcIdx), currentDpi() / 96.0f);
+                backbufferValid = false;
                 InvalidateRect(wnd, nullptr, FALSE);
                 return 0;
             }
@@ -6099,6 +6242,7 @@ struct MarkdownPreview::Impl {
                 if (tb.isMathBlock) {
                     selAnchor = {hit.box, 0};
                     selFocus = {hit.box, static_cast<uint32_t>(txt.size())};
+                    backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                 } else if (!txt.empty()) {
                     uint32_t s = std::min(hit.pos, static_cast<uint32_t>(txt.size() - 1));
@@ -6114,6 +6258,7 @@ struct MarkdownPreview::Impl {
                     }
                     selAnchor = {hit.box, s};
                     selFocus = {hit.box, e};
+                    backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                 }
             }
@@ -6145,6 +6290,7 @@ struct MarkdownPreview::Impl {
                         st.userModifiedView = true;
                     }
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                    backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                 }
                 return 0;
@@ -6165,6 +6311,7 @@ struct MarkdownPreview::Impl {
                     setScrollYPx(scrollYPx + autoStep, true);
                 }
                 selFocus = hitTestDoc(xPx, yPx);
+                backbufferValid = false;
                 InvalidateRect(wnd, nullptr, FALSE);
                 return 0;
             }
@@ -6209,7 +6356,10 @@ struct MarkdownPreview::Impl {
                 }
                 const bool hand = (nextBtn >= 0 || nextToggle != 0 || nextNode != 0);
                 SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
-                if (mmHoverChanged) InvalidateRect(wnd, nullptr, FALSE);
+                if (mmHoverChanged) {
+                    backbufferValid = false;
+                    InvalidateRect(wnd, nullptr, FALSE);
+                }
                 return 0;
             }
 
@@ -6243,7 +6393,10 @@ struct MarkdownPreview::Impl {
                 }
                 const bool hand = (nextBtn >= 0 || nextNodeIdx >= 0);
                 SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
-                if (mmHoverChanged) InvalidateRect(wnd, nullptr, FALSE);
+                if (mmHoverChanged) {
+                    backbufferValid = false;
+                    InvalidateRect(wnd, nullptr, FALSE);
+                }
                 return 0;
             }
 
@@ -6257,7 +6410,10 @@ struct MarkdownPreview::Impl {
                 hoveredHref = std::move(href);
                 const bool hand = !hoveredHref.empty() || hoveredCopyBlock >= 0;
                 SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_IBEAM));
-                if (mmHoverChanged || copyChanged) InvalidateRect(wnd, nullptr, FALSE);
+                if (mmHoverChanged || copyChanged) {
+                    backbufferValid = false;
+                    InvalidateRect(wnd, nullptr, FALSE);
+                }
             }
             return 0;
         }
@@ -6281,12 +6437,14 @@ struct MarkdownPreview::Impl {
                 if (wasClick) {
                     if (isFlow && clickedFlowIdx >= 0 && mmIdx < flowchartStates.size()) {
                         flowchartStates[mmIdx].activeNodeIdx = clickedFlowIdx;
+                        backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
                         if (clickedLine >= 0 && sourceLineCallback) {
                             sourceLineCallback(clickedLine);
                         }
                     } else if (!isFlow && clickedNodeId != 0 && mmIdx < mindmapStates.size()) {
                         mindmapStates[mmIdx].activeNodeId = clickedNodeId;
+                        backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
                         if (clickedLine >= 0 && sourceLineCallback) {
                             sourceLineCallback(clickedLine);
@@ -6337,7 +6495,10 @@ struct MarkdownPreview::Impl {
                     hoveredFlowchartIdx = -1;
                     needRepaint = true;
                 }
-                if (needRepaint) InvalidateRect(wnd, nullptr, FALSE);
+                if (needRepaint) {
+                    backbufferValid = false;
+                    InvalidateRect(wnd, nullptr, FALSE);
+                }
             }
             return 0;
 
@@ -6354,6 +6515,7 @@ struct MarkdownPreview::Impl {
                         static_cast<int>(textBoxes.size()) - 1,
                         static_cast<uint32_t>(textBoxes.back().displayText.size()),
                     };
+                    backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                 }
                 return 0;
@@ -6389,6 +6551,62 @@ struct MarkdownPreview::Impl {
         }
     }
 
+    void applyMarkdownContent(std::string_view utf8, ParsedDocument* preParsed) {
+        const bool hadPlaceholder = loadingPlaceholder;
+        loadingPlaceholder = false;
+        if (!preParsed && !hadPlaceholder && hasParsedSource && sourceUtf8 == utf8) {
+            if (hwnd && (blocksDirty || reflowDirty)) {
+                backbufferValid = false;
+                resetPaintRetry();
+                syncLayoutAndScrollBar();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        hasParsedSource = true;
+        if (utf8.empty()) {
+            std::string().swap(sourceUtf8);
+            std::vector<BlockAst>().swap(parsed.blocks);
+            parsed.quoteCallouts.clear();
+            parsed.quoteOuterListDepth.clear();
+            astBlocksLoaded = false;
+            std::vector<LaidOutTextBox>().swap(textBoxes);
+            std::vector<PreparedBlock>().swap(preparedBlocks);
+            std::vector<VisualItem>().swap(visuals);
+            std::vector<CopyButtonHit>().swap(copyButtons);
+            std::vector<MindmapRuntimeState>().swap(mindmapStates);
+            std::vector<FlowchartRuntimeState>().swap(flowchartStates);
+        } else {
+            sourceUtf8.assign(utf8.data(), utf8.size());
+            if (sourceUtf8.capacity() > 65536u && utf8.size() * 4u < sourceUtf8.capacity()) {
+                sourceUtf8.shrink_to_fit();
+            }
+            if (preParsed) {
+                parsed = std::move(*preParsed);
+            } else {
+                parsed = parseMarkdownDoc(sourceUtf8, englishUi);
+            }
+            astBlocksLoaded = true;
+        }
+        selAnchor = {};
+        selFocus = {};
+        hoveredHref.clear();
+        hoveredCopyBlock = -1;
+        copiedBlock = -1;
+        panningMindmap = false;
+        panningIsFlowchart = false;
+        hoveredMindmapIdx = -1;
+        hoveredFlowchartIdx = -1;
+        blocksDirty = true;
+        reflowDirty = true;
+        backbufferValid = false;
+        resetPaintRetry();
+        if (hwnd) {
+            syncLayoutAndScrollBar();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    }
+
     static LRESULT CALLBACK wndProc(HWND wnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(wnd, GWLP_USERDATA));
         if (msg == WM_NCCREATE) {
@@ -6405,6 +6623,26 @@ struct MarkdownPreview::Impl {
 // Public MarkdownPreview API
 // ---------------------------------------------------------------------------
 
+struct ParsedMarkdownDoc::Data {
+    ParsedDocument doc;
+};
+
+ParsedMarkdownDoc::ParsedMarkdownDoc() = default;
+ParsedMarkdownDoc::~ParsedMarkdownDoc() = default;
+ParsedMarkdownDoc::ParsedMarkdownDoc(ParsedMarkdownDoc&&) noexcept = default;
+ParsedMarkdownDoc& ParsedMarkdownDoc::operator=(ParsedMarkdownDoc&&) noexcept = default;
+
+void ParsedMarkdownDoc::reset() noexcept {
+    data.reset();
+}
+
+ParsedMarkdownDoc parseMarkdownDocument(std::string_view utf8, bool englishUi) {
+    ParsedMarkdownDoc out;
+    out.data = std::make_unique<ParsedMarkdownDoc::Data>();
+    out.data->doc = parseMarkdownDoc(utf8, englishUi);
+    return out;
+}
+
 MarkdownPreview::MarkdownPreview() : impl_(std::make_unique<Impl>()) {}
 
 MarkdownPreview::~MarkdownPreview() {
@@ -6413,11 +6651,21 @@ MarkdownPreview::~MarkdownPreview() {
     }
 }
 
-bool MarkdownPreview::create(HWND parent, HINSTANCE instance, int controlId, const MaterialPalette& palette, int baseFontPt) {
+bool MarkdownPreview::create(
+    HWND parent,
+    HINSTANCE instance,
+    int controlId,
+    const MaterialPalette& palette,
+    int baseFontPt,
+    const ResolvedFonts& fonts,
+    bool englishUi,
+    bool limitLineWidth) {
     impl_->instance = instance;
     impl_->palette = palette;
     impl_->baseFontPt = std::clamp(baseFontPt, 9, 22);
-    impl_->fonts = resolveFontConfig(FontConfig{});
+    impl_->fonts = fonts;
+    impl_->englishUi = englishUi;
+    impl_->limitLineWidth = limitLineWidth;
 
     static bool registered = false;
     if (!registered) {
@@ -6452,24 +6700,20 @@ bool MarkdownPreview::create(HWND parent, HINSTANCE instance, int controlId, con
     return true;
 }
 
-HWND MarkdownPreview::hwnd() const {
-    return impl_ ? impl_->hwnd : nullptr;
-}
-
-void MarkdownPreview::setMarkdown(std::string_view utf8) {
+void MarkdownPreview::configureInitial(
+    const ResolvedFonts& fonts,
+    bool englishUi,
+    bool limitLineWidth,
+    std::string_view utf8) {
     if (!impl_) return;
-    if (impl_->hasParsedSource && impl_->sourceUtf8 == utf8) {
-        if (impl_->hwnd && (impl_->blocksDirty || impl_->reflowDirty)) {
-            impl_->backbufferValid = false;
-            impl_->resetPaintRetry();
-            impl_->syncLayoutAndScrollBar();
-            InvalidateRect(impl_->hwnd, nullptr, FALSE);
-        }
-        return;
-    }
+    impl_->deferLayoutSync = true;
+    impl_->fonts = fonts;
+    impl_->englishUi = englishUi;
+    impl_->limitLineWidth = limitLineWidth;
     impl_->hasParsedSource = true;
     impl_->sourceUtf8.assign(utf8.data(), utf8.size());
     impl_->parsed = parseMarkdownDoc(impl_->sourceUtf8, impl_->englishUi);
+    impl_->astBlocksLoaded = !utf8.empty();
     impl_->selAnchor = {};
     impl_->selFocus = {};
     impl_->hoveredHref.clear();
@@ -6479,6 +6723,42 @@ void MarkdownPreview::setMarkdown(std::string_view utf8) {
     impl_->panningIsFlowchart = false;
     impl_->hoveredMindmapIdx = -1;
     impl_->hoveredFlowchartIdx = -1;
+    impl_->blocksDirty = true;
+    impl_->reflowDirty = true;
+    impl_->backbufferValid = false;
+    impl_->resetPaintRetry();
+    impl_->deferLayoutSync = false;
+    if (impl_->hwnd) {
+        impl_->syncLayoutAndScrollBar();
+        InvalidateRect(impl_->hwnd, nullptr, FALSE);
+    }
+}
+
+HWND MarkdownPreview::hwnd() const {
+    return impl_ ? impl_->hwnd : nullptr;
+}
+
+void MarkdownPreview::setMarkdown(std::string_view utf8) {
+    if (!impl_) return;
+    impl_->applyMarkdownContent(utf8, nullptr);
+}
+
+void MarkdownPreview::setParsedMarkdown(std::string_view utf8, ParsedMarkdownDoc&& parsed) {
+    if (!impl_) return;
+    ParsedDocument* pre = parsed.data ? &parsed.data->doc : nullptr;
+    impl_->applyMarkdownContent(utf8, pre);
+    parsed.data.reset();
+}
+
+void MarkdownPreview::setLoadingPlaceholder(bool loading) {
+    if (!impl_ || impl_->loadingPlaceholder == loading) return;
+    impl_->loadingPlaceholder = loading;
+    if (loading) {
+        std::vector<LaidOutTextBox>().swap(impl_->textBoxes);
+        std::vector<PreparedBlock>().swap(impl_->preparedBlocks);
+        std::vector<VisualItem>().swap(impl_->visuals);
+        std::vector<CopyButtonHit>().swap(impl_->copyButtons);
+    }
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
@@ -6503,10 +6783,23 @@ void MarkdownPreview::setTheme(const MaterialPalette& palette) {
     }
 }
 
+void MarkdownPreview::setRequireOpaqueAlpha(bool require) {
+    if (!impl_ || impl_->requireOpaqueAlpha == require) return;
+    impl_->requireOpaqueAlpha = require;
+    if (require && !impl_->backbufferOpaque) {
+        impl_->backbufferValid = false;
+        impl_->lastPaintCommitted = false;
+        if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+            InvalidateRect(impl_->hwnd, nullptr, FALSE);
+        }
+    }
+}
+
 void MarkdownPreview::setEnglishUi(bool english) {
     if (!impl_ || impl_->englishUi == english) return;
     impl_->englishUi = english;
     impl_->parsed = parseMarkdownDoc(impl_->sourceUtf8, impl_->englishUi);
+    impl_->astBlocksLoaded = !impl_->sourceUtf8.empty();
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
@@ -6620,6 +6913,7 @@ void MarkdownPreview::resetScroll() {
 
 void MarkdownPreview::onDpiChanged() {
     if (!impl_ || !impl_->hwnd) return;
+    impl_->cachedFrameIntervalMs = 0;
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
@@ -6627,6 +6921,22 @@ void MarkdownPreview::onDpiChanged() {
     impl_->resetPaintRetry();
     impl_->syncLayoutAndScrollBar();
     InvalidateRect(impl_->hwnd, nullptr, FALSE);
+}
+
+void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget) {
+    if (!impl_) return;
+    impl_->backbuffer.reset();
+    impl_->backbufferValid = false;
+    impl_->backbufferOpaque = false;
+    impl_->backbufferW = 0;
+    impl_->backbufferH = 0;
+    impl_->backbufferScrollY = -1.0f;
+    impl_->lastPaintedW = 0;
+    impl_->lastPaintedH = 0;
+    impl_->lastPaintCommitted = false;
+    if (releaseDeviceTarget) {
+        impl_->discardDeviceResources();
+    }
 }
 
 bool MarkdownPreview::blitBackbuffer(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const {
@@ -7099,7 +7409,7 @@ static bool exportPdfViaD2DPrintControl(
     if (FAILED(hr) || !dxgiDevice) return false;
 
     ComPtr<ID2D1Factory1> d2dFactory1;
-    hr = D2D1CreateFactory(
+    hr = createD2D1FactoryDynamic(
         D2D1_FACTORY_TYPE_SINGLE_THREADED,
         __uuidof(ID2D1Factory1),
         nullptr,
