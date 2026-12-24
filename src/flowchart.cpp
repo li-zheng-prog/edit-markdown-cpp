@@ -155,12 +155,20 @@ bool consumeNodeToken(std::string_view stmt, size_t& pos, ParsedNodeToken& out) 
     const size_t idStart = pos;
     while (pos < n) {
         const char c = stmt[pos];
+        if (c == '.') {
+            if (pos > idStart && pos + 1 < n && (stmt[pos + 1] == '-' || stmt[pos + 1] == '.')) {
+                break;
+            }
+            ++pos;
+            continue;
+        }
         if (isFlowIdChar(c)) {
             ++pos;
             continue;
         }
         // Allow single '-' inside an identifier ONLY if not beginning an arrow (`--`, `-.`, `->`)
-        if (c == '-' && pos > idStart && pos + 1 < n && isFlowIdChar(stmt[pos + 1])) {
+        if (c == '-' && pos > idStart && pos + 1 < n &&
+            stmt[pos + 1] != '.' && isFlowIdChar(stmt[pos + 1])) {
             ++pos;
             continue;
         }
@@ -185,43 +193,79 @@ bool consumeNodeToken(std::string_view stmt, size_t& pos, ParsedNodeToken& out) 
         {"[[", "]]", FlowNodeShape::Subroutine},
         {"[(", ")]", FlowNodeShape::Cylinder},
         {"{{", "}}", FlowNodeShape::Hexagon},
-        {"[/", "/]", FlowNodeShape::Parallelogram},
-        {"[\\", "\\]", FlowNodeShape::ParallelogramAlt},
-        {"[/", "\\]", FlowNodeShape::Trapezoid},
-        {"[\\", "/]", FlowNodeShape::TrapezoidAlt},
         {"[", "]", FlowNodeShape::Rect},
         {"(", ")", FlowNodeShape::Rounded},
         {"{", "}", FlowNodeShape::Diamond},
     };
 
-    for (const auto& sp : kShapes) {
-        if (pos + sp.open.size() <= n && stmt.compare(pos, sp.open.size(), sp.open) == 0) {
-            size_t scan = pos + sp.open.size();
-            bool inQuotes = false;
-            size_t foundClose = std::string_view::npos;
-            while (scan + sp.close.size() <= n) {
-                if (stmt[scan] == '\\' && scan + 1 < n) {
-                    scan += 2;
-                    continue;
-                }
-                if (stmt[scan] == '"') {
-                    inQuotes = !inQuotes;
-                    ++scan;
-                    continue;
-                }
-                if (!inQuotes && stmt.compare(scan, sp.close.size(), sp.close) == 0) {
-                    foundClose = scan;
+    auto scanQuotedClose = [&](size_t scanStart, std::string_view openSeq, std::string_view closeSeq) -> size_t {
+        bool inQuotes = false;
+        const bool trackNest = (openSeq.size() == 1 && closeSeq.size() == 1 && openSeq[0] != closeSeq[0]);
+        int depth = 1;
+        size_t scan = scanStart;
+        while (scan + closeSeq.size() <= n) {
+            if (inQuotes) {
+                if (stmt[scan] == '\\' && scan + 1 < n) { scan += 2; continue; }
+                if (stmt[scan] == '"') inQuotes = false;
+                ++scan;
+                continue;
+            }
+            if (stmt[scan] == '"') {
+                inQuotes = true;
+                ++scan;
+                continue;
+            }
+            if (trackNest && stmt[scan] == openSeq[0]) {
+                ++depth;
+                ++scan;
+                continue;
+            }
+            if (stmt.compare(scan, closeSeq.size(), closeSeq) == 0) {
+                if (!trackNest || depth == 1) return scan;
+                --depth;
+                scan += closeSeq.size();
+                continue;
+            }
+            ++scan;
+        }
+        return std::string_view::npos;
+    };
+
+    // Disambiguate shared prefixes `[/` (Parallelogram `/]` vs Trapezoid `\]`) and `[\` (ParallelogramAlt `\]` vs TrapezoidAlt `/]`)
+    if (pos + 2 <= n && (stmt.compare(pos, 2, "[/") == 0 || stmt.compare(pos, 2, "[\\") == 0)) {
+        const bool slashOpen = (stmt[pos + 1] == '/');
+        const size_t slashClose = scanQuotedClose(pos + 2, {}, "/]");
+        const size_t backClose = scanQuotedClose(pos + 2, {}, "\\]");
+        size_t foundClose = std::string_view::npos;
+        FlowNodeShape chosenShape = FlowNodeShape::Rect;
+        if (slashClose != std::string_view::npos &&
+            (backClose == std::string_view::npos || slashClose <= backClose)) {
+            foundClose = slashClose;
+            chosenShape = slashOpen ? FlowNodeShape::Parallelogram : FlowNodeShape::TrapezoidAlt;
+        } else if (backClose != std::string_view::npos) {
+            foundClose = backClose;
+            chosenShape = slashOpen ? FlowNodeShape::Trapezoid : FlowNodeShape::ParallelogramAlt;
+        }
+        if (foundClose != std::string_view::npos) {
+            out.shape = chosenShape;
+            out.hasShape = true;
+            out.labelUtf8 = cleanFlowLabel(stmt.substr(pos + 2, foundClose - (pos + 2)));
+            if (out.labelUtf8.empty()) out.labelUtf8 = out.id;
+            pos = foundClose + 2;
+        }
+    }
+    if (!out.hasShape) {
+        for (const auto& sp : kShapes) {
+            if (pos + sp.open.size() <= n && stmt.compare(pos, sp.open.size(), sp.open) == 0) {
+                const size_t foundClose = scanQuotedClose(pos + sp.open.size(), sp.open, sp.close);
+                if (foundClose != std::string_view::npos) {
+                    out.shape = sp.shape;
+                    out.hasShape = true;
+                    out.labelUtf8 = cleanFlowLabel(stmt.substr(pos + sp.open.size(), foundClose - (pos + sp.open.size())));
+                    if (out.labelUtf8.empty()) out.labelUtf8 = out.id;
+                    pos = foundClose + sp.close.size();
                     break;
                 }
-                ++scan;
-            }
-            if (foundClose != std::string_view::npos) {
-                out.shape = sp.shape;
-                out.hasShape = true;
-                out.labelUtf8 = cleanFlowLabel(stmt.substr(pos + sp.open.size(), foundClose - (pos + sp.open.size())));
-                if (out.labelUtf8.empty()) out.labelUtf8 = out.id;
-                pos = foundClose + sp.close.size();
-                break;
             }
         }
     }
@@ -264,37 +308,22 @@ bool consumeArrowToken(std::string_view stmt, size_t& pos, ParsedArrowToken& out
     const char c0 = stmt[p];
     if (c0 != '-' && c0 != '=') return false;
 
-    // Case A: Dashed link `-.` ... (either `-.->`, `-.-`, or `-. label .->`)
+    // Case A: Dashed link `-.` ... (either `-.->`, `-.-`, or `-. label .->` / `-. label .-`)
     if (c0 == '-' && p + 1 < n && stmt[p + 1] == '.') {
         out.style = FlowEdgeStyle::Dashed;
         out.arrowStart = startArr;
         size_t q = p + 2;
-        // Direct `-.->`, `-..->`, `-.-`
         while (q < n && (stmt[q] == '.' || stmt[q] == '-')) ++q;
         if (q < n && (stmt[q] == '>' || stmt[q] == 'o' || stmt[q] == 'x')) {
             out.arrowEnd = (stmt[q] == '>');
             pos = q + 1;
         } else if (q > p + 2 && stmt[q - 1] == '-') {
-            // Check if followed by inline label `-. text .->`
-            const size_t dotEnd = stmt.find(".->", p + 2);
-            const size_t dotPlain = stmt.find(".-", p + 2);
-            if (dotEnd != std::string_view::npos && dotEnd >= q) {
-                out.labelUtf8 = cleanFlowLabel(stmt.substr(p + 2, dotEnd - (p + 2)));
-                out.arrowEnd = true;
-                pos = dotEnd + 3;
-            } else if (dotPlain != std::string_view::npos && dotPlain > q) {
-                out.labelUtf8 = cleanFlowLabel(stmt.substr(p + 2, dotPlain - (p + 2)));
-                out.arrowEnd = false;
-                pos = dotPlain + 2;
-            } else {
-                out.arrowEnd = false;
-                pos = q;
-            }
+            out.arrowEnd = false;
+            pos = q;
         } else {
-            // Inline label `-. label .->` or `-. label .-`
             const size_t dotEnd = stmt.find(".->", p + 2);
             const size_t dotPlain = stmt.find(".-", p + 2);
-            if (dotEnd != std::string_view::npos) {
+            if (dotEnd != std::string_view::npos && (dotPlain == std::string_view::npos || dotEnd <= dotPlain)) {
                 out.labelUtf8 = cleanFlowLabel(stmt.substr(p + 2, dotEnd - (p + 2)));
                 out.arrowEnd = true;
                 pos = dotEnd + 3;
@@ -399,7 +428,7 @@ std::vector<std::string_view> splitStatementsOnLine(std::string_view line) {
     int parenDepth = 0;
     for (size_t i = 0; i < line.size(); ++i) {
         const char c = line[i];
-        if (c == '\\' && i + 1 < line.size()) { ++i; continue; }
+        if (inQuotes && c == '\\' && i + 1 < line.size()) { ++i; continue; }
         if (c == '"') { inQuotes = !inQuotes; continue; }
         if (!inQuotes) {
             if (c == '%' && i + 1 < line.size() && line[i + 1] == '%') {
@@ -1002,6 +1031,97 @@ FlowLayout layoutFlowchart(
         return frac * maxSpan * factor;
     };
 
+    // Group parallel forward edges sharing the same (from, to) pair for symmetric curve separation
+    std::vector<int> parallelIdx(m, 0);
+    std::vector<int> parallelCount(m, 1);
+    for (size_t ei = 0; ei < m; ++ei) {
+        if (isSelfLoop[ei] || isBackEdge[ei]) continue;
+        const uint32_t u = graph.edges[ei].from;
+        const uint32_t v = graph.edges[ei].to;
+        std::vector<size_t> samePair;
+        for (size_t ej = 0; ej < m; ++ej) {
+            if (isSelfLoop[ej] || isBackEdge[ej]) continue;
+            if (graph.edges[ej].from == u && graph.edges[ej].to == v) samePair.push_back(ej);
+        }
+        if (samePair.size() > 1) {
+            for (size_t k = 0; k < samePair.size(); ++k) {
+                if (samePair[k] == ei) {
+                    parallelIdx[ei] = static_cast<int>(k);
+                    parallelCount[ei] = static_cast<int>(samePair.size());
+                    break;
+                }
+            }
+        }
+    }
+
+    auto selfLoopAnchor = [](const LaidOutFlowNode& node, bool horizLayout, float signedFrac, FlowPointF& pt) {
+        const float w = node.width;
+        const float h = node.height;
+        const float cx = node.x + w * 0.5f;
+        const float cy = node.y + h * 0.5f;
+        const float sk = std::min(w * 0.16f, 12.0f);
+        const float hx = std::min(w * 0.22f, 13.0f);
+        if (horizLayout) {
+            float dx = signedFrac * w;
+            if (node.shape == FlowNodeShape::Parallelogram) dx += sk * 0.35f;
+            else if (node.shape == FlowNodeShape::ParallelogramAlt) dx -= sk * 0.35f;
+            else if (node.shape == FlowNodeShape::Trapezoid) {
+                const float maxHalf = std::max(4.0f, w * 0.5f - sk - 2.0f);
+                dx = std::clamp(dx, -maxHalf, maxHalf);
+            }
+            float yAnchor = node.y;
+            if (node.shape == FlowNodeShape::Circle || node.shape == FlowNodeShape::DoubleCircle) {
+                const float rx = std::max(1.0f, w * 0.5f);
+                const float ry = std::max(1.0f, h * 0.5f);
+                const float t = std::clamp(dx / rx, -0.95f, 0.95f);
+                yAnchor = cy - ry * std::sqrt(std::max(0.0f, 1.0f - t * t));
+            } else if (node.shape == FlowNodeShape::Diamond) {
+                const float frac = std::min(1.0f, std::abs(dx) / std::max(1.0f, w * 0.5f));
+                yAnchor = node.y + frac * (h * 0.5f);
+            } else if (node.shape == FlowNodeShape::Hexagon) {
+                const float flatHalf = std::max(0.0f, w * 0.5f - hx);
+                if (std::abs(dx) > flatHalf && hx > 0.5f) {
+                    const float over = std::min(1.0f, (std::abs(dx) - flatHalf) / hx);
+                    yAnchor = node.y + over * (h * 0.5f);
+                }
+            } else if (node.shape == FlowNodeShape::Stadium) {
+                const float rad = std::min(h * 0.5f, w * 0.5f);
+                const float flatHalf = std::max(0.0f, w * 0.5f - rad);
+                if (std::abs(dx) > flatHalf && rad > 0.5f) {
+                    const float t = std::clamp((std::abs(dx) - flatHalf) / rad, 0.0f, 0.98f);
+                    yAnchor = cy - rad * std::sqrt(std::max(0.0f, 1.0f - t * t));
+                }
+            }
+            pt = {cx + dx, yAnchor};
+        } else {
+            const float dy = signedFrac * h;
+            const float yAnchor = cy + dy;
+            const float vFrac = std::clamp((yAnchor - node.y) / std::max(1.0f, h), 0.0f, 1.0f);
+            float xAnchor = node.x + w;
+            if (node.shape == FlowNodeShape::Circle || node.shape == FlowNodeShape::DoubleCircle) {
+                const float rx = std::max(1.0f, w * 0.5f);
+                const float ry = std::max(1.0f, h * 0.5f);
+                const float t = std::clamp(dy / ry, -0.95f, 0.95f);
+                xAnchor = cx + rx * std::sqrt(std::max(0.0f, 1.0f - t * t));
+            } else if (node.shape == FlowNodeShape::Diamond) {
+                const float frac = std::min(1.0f, std::abs(dy) / std::max(1.0f, h * 0.5f));
+                xAnchor = node.x + w - frac * (w * 0.5f);
+            } else if (node.shape == FlowNodeShape::Hexagon) {
+                const float frac = std::min(1.0f, std::abs(dy) / std::max(1.0f, h * 0.5f));
+                xAnchor = node.x + w - frac * hx;
+            } else if (node.shape == FlowNodeShape::Stadium) {
+                const float rad = std::min(h * 0.5f, w * 0.5f);
+                const float t = std::clamp(std::abs(dy) / std::max(1.0f, rad), 0.0f, 0.98f);
+                xAnchor = (node.x + w - rad) + rad * std::sqrt(std::max(0.0f, 1.0f - t * t));
+            } else if (node.shape == FlowNodeShape::Parallelogram || node.shape == FlowNodeShape::TrapezoidAlt) {
+                xAnchor = node.x + w - vFrac * sk;
+            } else if (node.shape == FlowNodeShape::ParallelogramAlt || node.shape == FlowNodeShape::Trapezoid) {
+                xAnchor = (node.x + w - sk) + vFrac * sk;
+            }
+            pt = {xAnchor, yAnchor};
+        }
+    };
+
     int backTrackIdx = 0;
     int skipTrackIdx = 0;
     out.edges.reserve(m);
@@ -1025,23 +1145,24 @@ FlowLayout layoutFlowchart(
         le.labelSize = edgeLabelSizes[ei];
 
         if (le.isSelfLoop) {
-            const float cx = nu.x + nu.width * 0.5f;
             const float rOut = 28.0f;
+            FlowPointF pEnd{};
             if (horiz) {
-                le.start = {cx + nu.width * 0.18f, nu.y};
-                const FlowPointF pEnd = {cx - nu.width * 0.18f, nu.y};
-                const FlowPointF c1 = {le.start.x + rOut * 0.7f, nu.y - rOut * 1.45f};
-                const FlowPointF c2 = {pEnd.x - rOut * 0.7f, nu.y - rOut * 1.45f};
+                selfLoopAnchor(nu, true, +0.18f, le.start);
+                selfLoopAnchor(nu, true, -0.18f, pEnd);
+                const float topY = std::min(le.start.y, pEnd.y);
+                const FlowPointF c1 = {le.start.x + rOut * 0.7f, topY - rOut * 1.45f};
+                const FlowPointF c2 = {pEnd.x - rOut * 0.7f, topY - rOut * 1.45f};
                 le.segments.push_back({c1, c2, pEnd});
                 le.endTangent = evalCubicTangent(le.start, c1, c2, pEnd, 1.0f);
                 le.startTangent = evalCubicTangent(pEnd, c2, c1, le.start, 1.0f);
                 le.labelCenter = evalCubic(le.start, c1, c2, pEnd, 0.5f);
             } else {
-                const float cy = nu.y + nu.height * 0.5f;
-                le.start = {nu.x + nu.width, cy - nu.height * 0.18f};
-                const FlowPointF pEnd = {nu.x + nu.width, cy + nu.height * 0.18f};
-                const FlowPointF c1 = {nu.x + nu.width + rOut * 1.45f, le.start.y - rOut * 0.65f};
-                const FlowPointF c2 = {nu.x + nu.width + rOut * 1.45f, pEnd.y + rOut * 0.65f};
+                selfLoopAnchor(nu, false, -0.18f, le.start);
+                selfLoopAnchor(nu, false, +0.18f, pEnd);
+                const float rightX = std::max(le.start.x, pEnd.x);
+                const FlowPointF c1 = {rightX + rOut * 1.45f, le.start.y - rOut * 0.65f};
+                const FlowPointF c2 = {rightX + rOut * 1.45f, pEnd.y + rOut * 0.65f};
                 le.segments.push_back({c1, c2, pEnd});
                 le.endTangent = evalCubicTangent(le.start, c1, c2, pEnd, 1.0f);
                 le.startTangent = evalCubicTangent(pEnd, c2, c1, le.start, 1.0f);
@@ -1170,15 +1291,21 @@ FlowLayout layoutFlowchart(
                 le.labelCenter = mid;
             }
         } else {
+            float paraOffset = 0.0f;
+            if (parallelCount[ei] > 1) {
+                const float sym = static_cast<float>(parallelIdx[ei]) -
+                                  0.5f * static_cast<float>(parallelCount[ei] - 1);
+                paraOffset = sym * 34.0f;
+            }
             FlowPointF c1{}, c2{};
             if (horiz) {
                 const float dx = p1.x - p0.x;
-                c1 = {p0.x + dx * 0.48f, p0.y};
-                c2 = {p1.x - dx * 0.48f, p1.y};
+                c1 = {p0.x + dx * 0.48f, p0.y + paraOffset};
+                c2 = {p1.x - dx * 0.48f, p1.y + paraOffset};
             } else {
                 const float dy = p1.y - p0.y;
-                c1 = {p0.x, p0.y + dy * 0.48f};
-                c2 = {p1.x, p1.y - dy * 0.48f};
+                c1 = {p0.x + paraOffset, p0.y + dy * 0.48f};
+                c2 = {p1.x + paraOffset, p1.y - dy * 0.48f};
             }
             le.segments.push_back({c1, c2, p1});
             le.endTangent = evalCubicTangent(p0, c1, c2, p1, 1.0f);

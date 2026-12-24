@@ -32,11 +32,10 @@ extern "C" {
 #include <d2d1_1.h>
 #include <d3d11.h>
 #include <documenttarget.h>
-#include <dwrite.h>
+#include <dwrite_3.h>
 #include <dxgi.h>
 #include <ocidl.h>
 #include <shellapi.h>
-#include <shlwapi.h>
 #include <uxtheme.h>
 #include <wincodec.h>
 #include <windowsx.h>
@@ -230,6 +229,287 @@ std::wstring decodeEntity(std::string_view t) {
     return toWide(t);
 }
 
+// 严格按 RFC 3629 将 UTF-8 字节串转为 UTF-16，遇到截断或非法字节序列时替换为 U+FFFD
+std::wstring utf8ToWideStrict(std::string_view s) {
+    std::wstring out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80u) {
+            out.push_back(static_cast<wchar_t>(b0));
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0xFFFDu;
+        size_t adv = 1;
+        if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0u) == 0x80u) {
+                const uint32_t c = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+                if (c >= 0x80u) { cp = c; adv = 2; }
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                const uint32_t c = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+                if (c >= 0x800u && !(c >= 0xD800u && c <= 0xDFFFu)) { cp = c; adv = 3; }
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                const uint32_t c = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
+                                   ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+                if (c >= 0x10000u && c <= 0x10FFFFu) { cp = c; adv = 4; }
+            }
+        }
+        appendCodepointUtf16(out, cp);
+        i += adv;
+    }
+    return out;
+}
+
+std::wstring decodeMdAttributeWide(const MD_ATTRIBUTE& attr) {
+    if (!attr.text || attr.size == 0) return {};
+    if (!attr.substr_offsets || !attr.substr_types) {
+        return utf8ToWideStrict(std::string_view(attr.text, attr.size));
+    }
+    std::wstring out;
+    out.reserve(attr.size);
+    for (MD_SIZE i = 0; attr.substr_offsets[i] < attr.size; ++i) {
+        const MD_SIZE off = attr.substr_offsets[i];
+        const MD_SIZE next = std::min<MD_SIZE>(attr.substr_offsets[i + 1], attr.size);
+        if (next <= off) continue;
+        const std::string_view seg(attr.text + off, next - off);
+        switch (attr.substr_types[i]) {
+        case MD_TEXT_ENTITY:
+            out += decodeEntity(seg);
+            break;
+        case MD_TEXT_NULLCHAR:
+            appendCodepointUtf16(out, 0xFFFDu);
+            break;
+        default:
+            out += utf8ToWideStrict(seg);
+            break;
+        }
+    }
+    return out;
+}
+
+std::string decodeMdAttributeUtf8(const MD_ATTRIBUTE& attr) {
+    const std::wstring w = decodeMdAttributeWide(attr);
+    if (w.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+inline constexpr wchar_t kHighlightSentinelStart = L'\uE011';
+inline constexpr wchar_t kHighlightSentinelEnd = L'\uE012';
+inline constexpr std::string_view kHighlightSentinelStartUtf8 = "\xEE\x80\x91";
+inline constexpr std::string_view kHighlightSentinelEndUtf8 = "\xEE\x80\x92";
+
+// 预处理 Obsidian 行内注释 %%comment%%（移除）与 ==highlight==（转为 PUA 哨兵），
+// 自动避开围栏代码块、数学公式哨兵及行内反引号代码段
+std::string preprocessObsidianSyntax(std::string_view md) {
+    std::string out;
+    out.reserve(md.size());
+
+    size_t fenceWidth = 0;
+    char fenceChar = 0;
+    bool prevBlankOrIndented = true;
+
+    for (size_t pos = 0; pos < md.size();) {
+        const size_t nl = md.find('\n', pos);
+        const size_t lineEnd = (nl == std::string_view::npos) ? md.size() : nl;
+        const size_t nextPos = (nl == std::string_view::npos) ? md.size() : (nl + 1);
+        const std::string_view line = md.substr(pos, lineEnd - pos);
+
+        // Strip leading blockquotes cleanly when checking fence/indented lines
+        size_t qPos = 0;
+        while (qPos < line.size()) {
+            size_t sp = qPos;
+            while (sp < line.size() && line[sp] == ' ' && sp - qPos < 3) ++sp;
+            if (sp < line.size() && line[sp] == '>') {
+                qPos = sp + 1;
+                if (qPos < line.size() && line[qPos] == ' ') ++qPos;
+            } else {
+                break;
+            }
+        }
+        size_t fIdx = qPos;
+        size_t indentCols = 0;
+        while (fIdx < line.size() && (line[fIdx] == ' ' || line[fIdx] == '\t')) {
+            indentCols += (line[fIdx] == '\t') ? 4 : 1;
+            ++fIdx;
+        }
+        const bool isBlank = (fIdx >= line.size() || (fIdx + 1 == line.size() && line[fIdx] == '\r'));
+
+        if (fenceWidth > 0) {
+            out.append(md.substr(pos, nextPos - pos));
+            if (indentCols <= 3 && fIdx < line.size() && line[fIdx] == fenceChar) {
+                size_t k = fIdx;
+                while (k < line.size() && line[k] == fenceChar) ++k;
+                if (k - fIdx >= fenceWidth) {
+                    bool tailWs = true;
+                    for (size_t t = k; t < line.size(); ++t) {
+                        if (line[t] != ' ' && line[t] != '\t' && line[t] != '\r') { tailWs = false; break; }
+                    }
+                    if (tailWs) fenceWidth = 0;
+                }
+            }
+            prevBlankOrIndented = false;
+            pos = nextPos;
+            continue;
+        }
+
+        if (indentCols <= 3 && fIdx + 2 < line.size() && (line[fIdx] == '`' || line[fIdx] == '~')) {
+            const char fc = line[fIdx];
+            size_t k = fIdx;
+            while (k < line.size() && line[k] == fc) ++k;
+            const size_t fw = k - fIdx;
+            if (fw >= 3 && (fc == '~' || line.find('`', k) == std::string_view::npos)) {
+                fenceWidth = fw;
+                fenceChar = fc;
+                out.append(md.substr(pos, nextPos - pos));
+                prevBlankOrIndented = false;
+                pos = nextPos;
+                continue;
+            }
+        }
+
+        if (indentCols >= 4 && prevBlankOrIndented && !isBlank) {
+            out.append(md.substr(pos, nextPos - pos));
+            prevBlankOrIndented = true;
+            pos = nextPos;
+            continue;
+        }
+        prevBlankOrIndented = isBlank;
+
+        // Scan inline text of line
+        std::string processed;
+        processed.reserve(line.size());
+        size_t i = 0;
+        while (i < line.size()) {
+            // Preserve math sentinels verbatim
+            if (i + 3 <= line.size() && line.compare(i, 3, "\xEE\x80\x81") == 0) {
+                const size_t endSent = line.find("\xEE\x80\x82", i + 3);
+                if (endSent != std::string_view::npos) {
+                    processed.append(line.substr(i, endSent + 3 - i));
+                    i = endSent + 3;
+                    continue;
+                }
+            }
+            if (line[i] == '\\' && i + 1 < line.size()) {
+                processed.append(line.substr(i, 2));
+                i += 2;
+                continue;
+            }
+            // Skip inline code spans (matched backtick count)
+            if (line[i] == '`') {
+                size_t ticks = 0;
+                while (i + ticks < line.size() && line[i + ticks] == '`') ++ticks;
+                size_t j = i + ticks;
+                size_t closeAt = std::string_view::npos;
+                while (j < line.size()) {
+                    if (line[j] == '`') {
+                        size_t ct = 0;
+                        while (j + ct < line.size() && line[j + ct] == '`') ++ct;
+                        if (ct == ticks) {
+                            closeAt = j + ct;
+                            break;
+                        }
+                        j += ct;
+                        continue;
+                    }
+                    ++j;
+                }
+                if (closeAt != std::string_view::npos) {
+                    processed.append(line.substr(i, closeAt - i));
+                    i = closeAt;
+                } else {
+                    processed.append(line.substr(i, ticks));
+                    i += ticks;
+                }
+                continue;
+            }
+            // Hide %% ... %% inline Obsidian comment
+            if (i + 1 < line.size() && line[i] == '%' && line[i + 1] == '%') {
+                const size_t closeC = line.find("%%", i + 2);
+                if (closeC != std::string_view::npos) {
+                    i = closeC + 2;
+                    continue;
+                }
+            }
+            // Convert ==text== to PUA highlight sentinels (preserving nested Markdown)
+            if (i + 1 < line.size() && line[i] == '=' && line[i + 1] == '=') {
+                size_t runEq = 0;
+                while (i + runEq < line.size() && line[i + runEq] == '=') ++runEq;
+                if (runEq == 2 && i + 2 < line.size() && line[i + 2] != ' ' && line[i + 2] != '\t') {
+                    size_t j = i + 2;
+                    size_t closeAt = std::string_view::npos;
+                    while (j < line.size()) {
+                        if (j + 3 <= line.size() && line.compare(j, 3, "\xEE\x80\x81") == 0) {
+                            const size_t es = line.find("\xEE\x80\x82", j + 3);
+                            if (es != std::string_view::npos) { j = es + 3; continue; }
+                        }
+                        if (line[j] == '\\' && j + 1 < line.size()) { j += 2; continue; }
+                        if (line[j] == '`') {
+                            size_t ct = 0;
+                            while (j + ct < line.size() && line[j + ct] == '`') ++ct;
+                            size_t k = j + ct;
+                            while (k < line.size()) {
+                                if (line[k] == '`') {
+                                    size_t dt = 0;
+                                    while (k + dt < line.size() && line[k + dt] == '`') ++dt;
+                                    k += dt;
+                                    if (dt == ct) break;
+                                    continue;
+                                }
+                                ++k;
+                            }
+                            j = k;
+                            continue;
+                        }
+                        if (line[j] == '=' && j + 1 < line.size() && line[j + 1] == '=') {
+                            size_t cr = 0;
+                            while (j + cr < line.size() && line[j + cr] == '=') ++cr;
+                            if (cr == 2 && j > i + 2 && line[j - 1] != ' ' && line[j - 1] != '\t') {
+                                closeAt = j;
+                                break;
+                            }
+                            j += cr;
+                            continue;
+                        }
+                        ++j;
+                    }
+                    if (closeAt != std::string_view::npos) {
+                        processed.append(kHighlightSentinelStartUtf8);
+                        processed.append(line.substr(i + 2, closeAt - (i + 2)));
+                        processed.append(kHighlightSentinelEndUtf8);
+                        i = closeAt + 2;
+                        continue;
+                    }
+                }
+                processed.append(line.substr(i, runEq));
+                i += runEq;
+                continue;
+            }
+            processed.push_back(line[i]);
+            ++i;
+        }
+        out.append(processed);
+        if (nl != std::string_view::npos) out.push_back('\n');
+        pos = nextPos;
+    }
+    return out;
+}
+
 bool isHtmlBreakTag(std::string_view html) {
     size_t s = 0, e = html.size();
     while (s < e && (html[s] == ' ' || html[s] == '\t')) ++s;
@@ -406,10 +686,16 @@ static const GUID IID_MoyingColorEffect = {
     0x76f8278e, 0x3b2f, 0x49a1, {0x97, 0x8f, 0x48, 0xa6, 0xd6, 0x28, 0xb6, 0xd1}
 };
 
-// 附加到 DirectWrite 文本区间的颜色效果对象，用于在单段布局中区分链接、弱化文字及代码高亮颜色
+// {4A5B32E1-8C19-4F36-9B62-0D9E8E5A71C3}
+static const GUID IID_MoyingCodePill = {
+    0x4a5b32e1, 0x8c19, 0x4f36, {0x9b, 0x62, 0x0d, 0x9e, 0x8e, 0x5a, 0x71, 0xc3}
+};
+
+// 附加到 DirectWrite 文本区间的颜色/上下标偏移效果对象，用于在单段布局中区分链接、弱化文字、高亮及上下标基线
 class ColorDrawingEffect final : public IUnknown {
 public:
-    explicit ColorDrawingEffect(D2D1_COLOR_F c) : color(c) {}
+    explicit ColorDrawingEffect(D2D1_COLOR_F c, float yShift = 0.0f, bool explicitColor = true)
+        : color(c), baselineShiftY(yShift), hasExplicitColor(explicitColor) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -429,6 +715,8 @@ public:
     }
 
     D2D1_COLOR_F color;
+    float baselineShiftY = 0.0f;
+    bool hasExplicitColor = true;
 
 private:
     std::atomic<ULONG> refCount_{1};
@@ -473,13 +761,18 @@ public:
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWriteInlineObject)) {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWriteInlineObject) || riid == IID_MoyingCodePill) {
             *ppv = this;
             AddRef();
             return S_OK;
         }
         *ppv = nullptr;
         return E_NOINTERFACE;
+    }
+
+    void releaseCachedGeometries() {
+        fillGeom_.reset();
+        strokeGeom_.reset();
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refCount_; }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -585,11 +878,26 @@ private:
 };
 
 // 行内 LaTeX 公式内联对象（实现 IDWriteInlineObject）：
-// 将已排版的 MathBox 按基线对齐嵌入 DirectWrite 段落行内
+// 将已排版的 MathBox 按基线对齐嵌入 DirectWrite 段落行内，并透传删除线/链接下划线修饰
 class MathInlineObject final : public IDWriteInlineObject {
 public:
-    MathInlineObject(std::shared_ptr<MathBox> box, float padX, D2D1_COLOR_F fgColor)
-        : box_(std::move(box)), padX_(padX), fgColor_(fgColor) {}
+    MathInlineObject(
+        std::shared_ptr<MathBox> box,
+        float padX,
+        D2D1_COLOR_F fgColor,
+        bool strike = false,
+        bool underline = false,
+        float strikeOffset = 0.0f,
+        float underlineOffset = 0.0f,
+        float ruleThickness = 1.0f)
+        : box_(std::move(box)),
+          padX_(padX),
+          fgColor_(fgColor),
+          strike_(strike),
+          underline_(underline),
+          strikeOffset_(strikeOffset),
+          underlineOffset_(underlineOffset),
+          ruleThickness_(ruleThickness) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -618,7 +926,21 @@ public:
         IUnknown*) override {
         auto* ctx = static_cast<DrawContext*>(clientDrawingContext);
         if (!ctx || !ctx->rt || !ctx->brush || !box_) return S_OK;
-        box_->draw(ctx->rt, ctx->brush, originX + padX_, originY + box_->ascent, fgColor_);
+        const float baseY = originY + box_->ascent;
+        box_->draw(ctx->rt, ctx->brush, originX + padX_, baseY, fgColor_);
+        if (underline_ || strike_) {
+            ctx->brush->SetColor(fgColor_);
+            const float x0 = originX + padX_;
+            const float x1 = x0 + box_->width;
+            if (underline_) {
+                const float uy = std::floor(baseY + underlineOffset_) + 0.5f;
+                ctx->rt->DrawLine(D2D1_POINT_2F{x0, uy}, D2D1_POINT_2F{x1, uy}, ctx->brush, ruleThickness_);
+            }
+            if (strike_) {
+                const float sy = std::floor(baseY - strikeOffset_) + 0.5f;
+                ctx->rt->DrawLine(D2D1_POINT_2F{x0, sy}, D2D1_POINT_2F{x1, sy}, ctx->brush, ruleThickness_);
+            }
+        }
         return S_OK;
     }
 
@@ -652,8 +974,13 @@ public:
 private:
     std::atomic<ULONG> refCount_{1};
     std::shared_ptr<MathBox> box_;
-    float padX_ = 2.0f;
+    float padX_ = 0.0f;
     D2D1_COLOR_F fgColor_{};
+    bool strike_ = false;
+    bool underline_ = false;
+    float strikeOffset_ = 0.0f;
+    float underlineOffset_ = 0.0f;
+    float ruleThickness_ = 1.0f;
 };
 
 // 自定义 DirectWrite 文本渲染器（IDWriteTextRenderer）：
@@ -718,8 +1045,9 @@ public:
         IUnknown* drawingEffect) override {
         auto* ctx = static_cast<DrawContext*>(clientDrawingContext);
         if (!ctx || !ctx->rt || !ctx->brush) return S_OK;
-        ctx->brush->SetColor(resolveColor(ctx, drawingEffect));
-        ctx->rt->DrawGlyphRun(makePointF(baselineOriginX, baselineOriginY), glyphRun, ctx->brush, mode);
+        float yShift = 0.0f;
+        ctx->brush->SetColor(resolveEffect(ctx, drawingEffect, yShift));
+        ctx->rt->DrawGlyphRun(makePointF(baselineOriginX, baselineOriginY + yShift), glyphRun, ctx->brush, mode);
         return S_OK;
     }
 
@@ -731,13 +1059,14 @@ public:
         IUnknown* drawingEffect) override {
         auto* ctx = static_cast<DrawContext*>(clientDrawingContext);
         if (!ctx || !ctx->rt || !ctx->brush || !underline) return S_OK;
-        ctx->brush->SetColor(resolveColor(ctx, drawingEffect));
+        float yShift = 0.0f;
+        ctx->brush->SetColor(resolveEffect(ctx, drawingEffect, yShift));
         const float thick = std::max(1.0f, underline->thickness);
         const D2D1_RECT_F r = makeRectF(
             baselineOriginX,
-            baselineOriginY + underline->offset,
+            baselineOriginY + yShift + underline->offset,
             baselineOriginX + underline->width,
-            baselineOriginY + underline->offset + thick);
+            baselineOriginY + yShift + underline->offset + thick);
         ctx->rt->FillRectangle(&r, ctx->brush);
         return S_OK;
     }
@@ -750,13 +1079,14 @@ public:
         IUnknown* drawingEffect) override {
         auto* ctx = static_cast<DrawContext*>(clientDrawingContext);
         if (!ctx || !ctx->rt || !ctx->brush || !strikethrough) return S_OK;
-        ctx->brush->SetColor(resolveColor(ctx, drawingEffect));
+        float yShift = 0.0f;
+        ctx->brush->SetColor(resolveEffect(ctx, drawingEffect, yShift));
         const float thick = std::max(1.0f, strikethrough->thickness);
         const D2D1_RECT_F r = makeRectF(
             baselineOriginX,
-            baselineOriginY + strikethrough->offset,
+            baselineOriginY + yShift + strikethrough->offset,
             baselineOriginX + strikethrough->width,
-            baselineOriginY + strikethrough->offset + thick);
+            baselineOriginY + yShift + strikethrough->offset + thick);
         ctx->rt->FillRectangle(&r, ctx->brush);
         return S_OK;
     }
@@ -774,12 +1104,14 @@ public:
     }
 
 private:
-    static D2D1_COLOR_F resolveColor(DrawContext* ctx, IUnknown* effect) {
+    static D2D1_COLOR_F resolveEffect(DrawContext* ctx, IUnknown* effect, float& outYShift) {
+        outYShift = 0.0f;
         if (effect) {
             void* raw = nullptr;
             if (SUCCEEDED(effect->QueryInterface(IID_MoyingColorEffect, &raw)) && raw) {
                 auto* ce = static_cast<ColorDrawingEffect*>(raw);
-                const D2D1_COLOR_F c = ce->color;
+                const D2D1_COLOR_F c = ce->hasExplicitColor ? ce->color : ctx->defaultColor;
+                outYShift = ce->baselineShiftY;
                 ce->Release();
                 return c;
             }
@@ -815,6 +1147,9 @@ struct InlineRun {
     bool mathDisplay = false;
     bool link = false;
     bool muted = false;
+    bool highlight = false;
+    bool underline = false;
+    int8_t scriptPos = 0; // +1 = superscript, -1 = subscript
     std::wstring href;
 };
 
@@ -904,10 +1239,30 @@ struct ParseState {
     int italicDepth = 0;
     int strikeDepth = 0;
     int codeSpanDepth = 0;
-    int imageDepth = 0;
-    bool imageHadAlt = false;
+    int underlineDepth = 0;
+    int markDepth = 0;
+    int supDepth = 0;
+    int subDepth = 0;
+    bool inHtmlComment = false;
+    int htmlBoldDepth = 0;
+    int htmlItalicDepth = 0;
+    int htmlStrikeDepth = 0;
+    int htmlCodeDepth = 0;
+    std::vector<bool> imageHadAltStack;
     bool englishUi = false;
     std::vector<std::wstring> linkStack;
+
+    void resetInlineHtmlStates() {
+        while (htmlBoldDepth > 0) { if (boldDepth > 0) --boldDepth; --htmlBoldDepth; }
+        while (htmlItalicDepth > 0) { if (italicDepth > 0) --italicDepth; --htmlItalicDepth; }
+        while (htmlStrikeDepth > 0) { if (strikeDepth > 0) --strikeDepth; --htmlStrikeDepth; }
+        while (htmlCodeDepth > 0) { if (codeSpanDepth > 0) --codeSpanDepth; --htmlCodeDepth; }
+        underlineDepth = 0;
+        markDepth = 0;
+        supDepth = 0;
+        subDepth = 0;
+        inHtmlComment = false;
+    }
 
     void attachContext(BlockAst& b) {
         b.quoteIds = activeQuoteIds;
@@ -944,13 +1299,16 @@ struct ParseState {
         inParagraph = true;
     }
 
-    void appendInlineRun(const std::wstring& s, bool isMath = false, bool isMathDisplay = false) {
+    void appendInlineRun(const std::wstring& s, bool isMath = false, bool isMathDisplay = false, bool forceMuted = false) {
         if (s.empty()) return;
         ensureParagraphForInline();
         auto* runs = activeRuns();
         if (!runs) return;
 
-        if (imageDepth > 0) imageHadAlt = true;
+        if (!forceMuted && !imageHadAltStack.empty() && !imageHadAltStack.back()) {
+            imageHadAltStack.back() = true;
+            appendInlineRun(englishUi ? L": " : L"\uFF1A", false, false, true);
+        }
 
         InlineRun r{};
         r.text = s;
@@ -961,13 +1319,18 @@ struct ParseState {
         r.math = isMath;
         r.mathDisplay = isMathDisplay;
         r.link = !linkStack.empty();
-        r.muted = imageDepth > 0;
+        r.muted = forceMuted || !imageHadAltStack.empty();
+        r.highlight = !isMath && !r.code && (markDepth > 0);
+        r.underline = underlineDepth > 0;
+        r.scriptPos = (supDepth > 0) ? 1 : (subDepth > 0 ? -1 : 0);
         if (r.link) r.href = linkStack.back();
 
         if (!isMath && !runs->empty()) {
             auto& prev = runs->back();
             if (!prev.math && prev.bold == r.bold && prev.italic == r.italic && prev.strike == r.strike &&
-                prev.code == r.code && prev.link == r.link && prev.muted == r.muted && prev.href == r.href) {
+                prev.code == r.code && prev.link == r.link && prev.muted == r.muted &&
+                prev.highlight == r.highlight && prev.underline == r.underline &&
+                prev.scriptPos == r.scriptPos && prev.href == r.href) {
                 prev.text += r.text;
                 return;
             }
@@ -978,14 +1341,40 @@ struct ParseState {
     void pushTextWithMathSentinels(const std::wstring& s) {
         if (s.empty()) return;
         if (inCode) {
-            if (!doc.blocks.empty() && doc.blocks.back().kind == BlockKind::CodeBlock) {
-                doc.blocks.back().codeText += s;
-            }
             return;
         }
 
-        if (codeSpanDepth > 0 || !mathItems || s.find(kMathSentinelStart) == std::wstring::npos) {
-            appendInlineRun(s, false, false);
+        auto pushSegmentWithHighlights = [&](const std::wstring& seg) {
+            if (seg.empty()) return;
+            if (codeSpanDepth > 0 ||
+                (seg.find(kHighlightSentinelStart) == std::wstring::npos &&
+                 seg.find(kHighlightSentinelEnd) == std::wstring::npos)) {
+                appendInlineRun(seg, false, false);
+                return;
+            }
+            size_t p = 0;
+            while (p < seg.size()) {
+                const size_t nOpen = seg.find(kHighlightSentinelStart, p);
+                const size_t nClose = seg.find(kHighlightSentinelEnd, p);
+                const size_t next = std::min(nOpen, nClose);
+                if (next == std::wstring::npos) {
+                    appendInlineRun(seg.substr(p), false, false);
+                    break;
+                }
+                if (next > p) {
+                    appendInlineRun(seg.substr(p, next - p), false, false);
+                }
+                if (next == nOpen) {
+                    ++markDepth;
+                } else if (markDepth > 0) {
+                    --markDepth;
+                }
+                p = next + 1;
+            }
+        };
+
+        if (!mathItems || s.find(kMathSentinelStart) == std::wstring::npos) {
+            pushSegmentWithHighlights(s);
             return;
         }
 
@@ -993,11 +1382,11 @@ struct ParseState {
         while (pos < s.size()) {
             const size_t open = s.find(kMathSentinelStart, pos);
             if (open == std::wstring::npos) {
-                appendInlineRun(s.substr(pos), false, false);
+                pushSegmentWithHighlights(s.substr(pos));
                 break;
             }
             if (open > pos) {
-                appendInlineRun(s.substr(pos, open - pos), false, false);
+                pushSegmentWithHighlights(s.substr(pos, open - pos));
             }
             const size_t close = s.find(kMathSentinelEnd, open + 1);
             if (close != std::wstring::npos && open + 2 < close && s[open + 1] == L'M') {
@@ -1006,10 +1395,16 @@ struct ParseState {
                 for (size_t k = open + 2; k < close; ++k) {
                     if (s[k] < L'0' || s[k] > L'9') { valid = false; break; }
                     idx = idx * 10 + static_cast<size_t>(s[k] - L'0');
+                    if (idx >= mathItems->size()) { valid = false; break; }
                 }
                 if (valid && idx < mathItems->size()) {
                     const auto& item = (*mathItems)[idx];
-                    appendInlineRun(toWide(item.latex), true, item.display);
+                    if (codeSpanDepth > 0) {
+                        const std::wstring rawDelim = item.display ? L"$$" : L"$";
+                        appendInlineRun(rawDelim + toWide(item.latex) + rawDelim, false, false);
+                    } else {
+                        appendInlineRun(toWide(item.latex), true, item.display);
+                    }
                     pos = close + 1;
                     continue;
                 }
@@ -1022,13 +1417,13 @@ struct ParseState {
     void pushCodeUtf8(std::string_view chunk) {
         if (!doc.blocks.empty() && doc.blocks.back().kind == BlockKind::CodeBlock) {
             doc.blocks.back().codeUtf8.append(chunk);
-            doc.blocks.back().codeText += toWide(chunk);
         }
     }
 
     void closeParagraphIfOpen() {
         inParagraph = false;
         inHeading = false;
+        resetInlineHtmlStates();
     }
 };
 
@@ -1054,10 +1449,12 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
             break;
         }
         case MD_BLOCK_UL:
+            if (st.pendingListMarker) st.ensureParagraphForInline();
             st.closeParagraphIfOpen();
             st.lists.push_back({false, 1});
             break;
         case MD_BLOCK_OL: {
+            if (st.pendingListMarker) st.ensureParagraphForInline();
             st.closeParagraphIfOpen();
             const auto* d = static_cast<const MD_BLOCK_OL_DETAIL*>(detail);
             st.lists.push_back({true, d ? d->start : 1u});
@@ -1127,7 +1524,7 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
                 st.attachContext(b);
             }
             if (d && d->lang.text && d->lang.size > 0) {
-                b.codeLangUtf8.assign(d->lang.text, d->lang.size);
+                b.codeLangUtf8 = decodeMdAttributeUtf8(d->lang);
                 if (!isBlankSpacer) {
                     b.codeLangDisplay = displayCodeLang(b.codeLangUtf8);
                 }
@@ -1208,7 +1605,7 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
                 bool onlyDisplayMath = true;
                 for (size_t i = 0; i < b.runs.size(); ++i) {
                     const auto& r = b.runs[i];
-                    if (r.math && r.mathDisplay) {
+                    if (r.math && r.mathDisplay && !r.link) {
                         if (displayMathIdx >= 0) { onlyDisplayMath = false; break; }
                         displayMathIdx = static_cast<int>(i);
                     } else {
@@ -1232,9 +1629,6 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
         case MD_BLOCK_CODE:
             if (!st.doc.blocks.empty() && st.doc.blocks.back().kind == BlockKind::CodeBlock) {
                 auto& b = st.doc.blocks.back();
-                while (!b.codeText.empty() && (b.codeText.back() == L'\n' || b.codeText.back() == L'\r')) {
-                    b.codeText.pop_back();
-                }
                 while (!b.codeUtf8.empty() && (b.codeUtf8.back() == '\n' || b.codeUtf8.back() == '\r')) {
                     b.codeUtf8.pop_back();
                 }
@@ -1280,9 +1674,11 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
                         }
                     }
                     b.kind = BlockKind::MathBlock;
-                    b.mathLatex = std::move(b.codeText);
+                    b.mathLatex = utf8ToWideStrict(b.codeUtf8);
+                    b.codeText.clear();
                     b.codeUtf8.clear();
                 } else {
+                    b.codeText = utf8ToWideStrict(b.codeUtf8);
                     int bodyStartLine = 0;
                     if (st.scannedFences && !b.codeLangUtf8.empty()) {
                         const std::string wantLang = normalizeCodeLang(b.codeLangUtf8);
@@ -1318,6 +1714,7 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
         case MD_BLOCK_TH:
         case MD_BLOCK_TD:
             st.inCell = false;
+            st.resetInlineHtmlStates();
             break;
         case MD_BLOCK_THEAD:
             st.inThead = false;
@@ -1338,19 +1735,23 @@ int mdEnterSpan(MD_SPANTYPE type, void* detail, void* userdata) {
         case MD_SPAN_EM: ++st.italicDepth; break;
         case MD_SPAN_DEL: ++st.strikeDepth; break;
         case MD_SPAN_CODE: ++st.codeSpanDepth; break;
+        case MD_SPAN_U: ++st.underlineDepth; break;
         case MD_SPAN_A: {
             const auto* d = static_cast<const MD_SPAN_A_DETAIL*>(detail);
             std::wstring href;
             if (d && d->href.text && d->href.size > 0) {
-                href = toWide(std::string_view(d->href.text, d->href.size));
+                href = decodeMdAttributeWide(d->href);
             }
             st.linkStack.push_back(std::move(href));
             break;
         }
         case MD_SPAN_IMG:
-            ++st.imageDepth;
-            st.imageHadAlt = false;
-            st.appendInlineRun(st.englishUi ? L"[Image" : L"[\u56FE\u7247", false, false);
+            if (!st.imageHadAltStack.empty() && !st.imageHadAltStack.back()) {
+                st.imageHadAltStack.back() = true;
+                st.appendInlineRun(st.englishUi ? L": " : L"\uFF1A", false, false, true);
+            }
+            st.appendInlineRun(st.englishUi ? L"[Image" : L"[\u56FE\u7247", false, false, true);
+            st.imageHadAltStack.push_back(false);
             break;
         default:
             break;
@@ -1365,15 +1766,123 @@ int mdLeaveSpan(MD_SPANTYPE type, void*, void* userdata) {
         case MD_SPAN_EM: if (st.italicDepth > 0) --st.italicDepth; break;
         case MD_SPAN_DEL: if (st.strikeDepth > 0) --st.strikeDepth; break;
         case MD_SPAN_CODE: if (st.codeSpanDepth > 0) --st.codeSpanDepth; break;
+        case MD_SPAN_U: if (st.underlineDepth > 0) --st.underlineDepth; break;
         case MD_SPAN_A: if (!st.linkStack.empty()) st.linkStack.pop_back(); break;
         case MD_SPAN_IMG:
-            st.appendInlineRun(L"]", false, false);
-            if (st.imageDepth > 0) --st.imageDepth;
+            st.appendInlineRun(L"]", false, false, true);
+            if (!st.imageHadAltStack.empty()) st.imageHadAltStack.pop_back();
             break;
         default:
             break;
         }
     });
+}
+
+bool handleInlineHtmlTag(ParseState& st, std::string_view sv) {
+    if (st.inHtmlComment) {
+        if (sv.find("-->") != std::string_view::npos) st.inHtmlComment = false;
+        return true;
+    }
+    size_t s = 0, e = sv.size();
+    while (s < e && (sv[s] == ' ' || sv[s] == '\t' || sv[s] == '\r' || sv[s] == '\n')) ++s;
+    while (e > s && (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\r' || sv[e - 1] == '\n')) --e;
+    if (e - s >= 4 && sv.compare(s, 4, "<!--") == 0) {
+        if (sv.find("-->", s + 4) == std::string_view::npos) st.inHtmlComment = true;
+        return true;
+    }
+    if (e - s < 3 || sv[s] != '<' || sv[e - 1] != '>') return false;
+    ++s;
+    --e;
+    while (s < e && (sv[s] == ' ' || sv[s] == '\t')) ++s;
+    bool closing = false;
+    if (s < e && sv[s] == '/') {
+        closing = true;
+        ++s;
+        while (s < e && (sv[s] == ' ' || sv[s] == '\t')) ++s;
+    }
+    size_t nameEnd = s;
+    while (nameEnd < e && ((sv[nameEnd] >= 'a' && sv[nameEnd] <= 'z') ||
+                           (sv[nameEnd] >= 'A' && sv[nameEnd] <= 'Z') ||
+                           (sv[nameEnd] >= '0' && sv[nameEnd] <= '9'))) {
+        ++nameEnd;
+    }
+    if (nameEnd == s) return false;
+    char lowerBuf[16]{};
+    const size_t nLen = nameEnd - s;
+    if (nLen >= sizeof(lowerBuf)) return false;
+    for (size_t k = 0; k < nLen; ++k) {
+        char ch = sv[s + k];
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        lowerBuf[k] = ch;
+    }
+    const std::string_view tag(lowerBuf, nLen);
+    const bool selfClosing = (!closing && e > nameEnd && sv[e - 1] == '/');
+
+    if (tag == "b" || tag == "strong") {
+        if (closing) {
+            if (st.htmlBoldDepth > 0) { --st.htmlBoldDepth; if (st.boldDepth > 0) --st.boldDepth; }
+        } else if (!selfClosing) {
+            ++st.boldDepth; ++st.htmlBoldDepth;
+        }
+        return true;
+    }
+    if (tag == "i" || tag == "em") {
+        if (closing) {
+            if (st.htmlItalicDepth > 0) { --st.htmlItalicDepth; if (st.italicDepth > 0) --st.italicDepth; }
+        } else if (!selfClosing) {
+            ++st.italicDepth; ++st.htmlItalicDepth;
+        }
+        return true;
+    }
+    if (tag == "u" || tag == "ins") {
+        if (closing) {
+            if (st.underlineDepth > 0) --st.underlineDepth;
+        } else if (!selfClosing) {
+            ++st.underlineDepth;
+        }
+        return true;
+    }
+    if (tag == "s" || tag == "del" || tag == "strike") {
+        if (closing) {
+            if (st.htmlStrikeDepth > 0) { --st.htmlStrikeDepth; if (st.strikeDepth > 0) --st.strikeDepth; }
+        } else if (!selfClosing) {
+            ++st.strikeDepth; ++st.htmlStrikeDepth;
+        }
+        return true;
+    }
+    if (tag == "code" || tag == "kbd") {
+        if (closing) {
+            if (st.htmlCodeDepth > 0) { --st.htmlCodeDepth; if (st.codeSpanDepth > 0) --st.codeSpanDepth; }
+        } else if (!selfClosing) {
+            ++st.codeSpanDepth; ++st.htmlCodeDepth;
+        }
+        return true;
+    }
+    if (tag == "mark") {
+        if (closing) {
+            if (st.markDepth > 0) --st.markDepth;
+        } else if (!selfClosing) {
+            ++st.markDepth;
+        }
+        return true;
+    }
+    if (tag == "sup") {
+        if (closing) {
+            if (st.supDepth > 0) --st.supDepth;
+        } else if (!selfClosing) {
+            ++st.supDepth;
+        }
+        return true;
+    }
+    if (tag == "sub") {
+        if (closing) {
+            if (st.subDepth > 0) --st.subDepth;
+        } else if (!selfClosing) {
+            ++st.subDepth;
+        }
+        return true;
+    }
+    return false;
 }
 
 int mdText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) {
@@ -1388,8 +1897,8 @@ int mdText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) 
             }
             return;
         }
-        if (st.imageDepth > 0 && !st.imageHadAlt && text && size > 0) {
-            st.appendInlineRun(st.englishUi ? L": " : L"\uFF1A", false, false);
+        if (st.inHtmlComment && type != MD_TEXT_HTML) {
+            return;
         }
         switch (type) {
         case MD_TEXT_NULLCHAR: {
@@ -1412,6 +1921,8 @@ int mdText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) 
                 const std::string_view sv(text, size);
                 if (isHtmlBreakTag(sv)) {
                     st.appendInlineRun(L"\n", false, false);
+                } else if (handleInlineHtmlTag(st, sv)) {
+                    // Applied inline style toggle or hidden comment
                 } else {
                     st.pushTextWithMathSentinels(toWide(sv));
                 }
@@ -1469,10 +1980,19 @@ void detectQuoteCallouts(ParsedDocument& doc) {
         auto& b = doc.blocks[i];
         if (b.quoteIds.empty()) continue;
         const uint32_t qid = b.quoteIds.back();
-        if (seenQuote[qid]) continue;
-        seenQuote[qid] = true;
+        const bool alreadySeenInner = seenQuote[qid];
+        for (uint32_t ancestorQid : b.quoteIds) {
+            seenQuote[ancestorQid] = true;
+        }
+        if (alreadySeenInner) continue;
 
-        if (b.kind == BlockKind::Paragraph && b.listDepth == 0 && !b.runs.empty() && !b.runs[0].code && !b.runs[0].math) {
+        int outerListD = 0;
+        if (auto it = doc.quoteOuterListDepth.find(qid); it != doc.quoteOuterListDepth.end()) {
+            outerListD = it->second;
+        }
+
+        if (b.kind == BlockKind::Paragraph && b.listDepth == outerListD &&
+            !b.runs.empty() && !b.runs[0].code && !b.runs[0].math) {
             size_t consumed = 0;
             const CalloutKind ck = matchCalloutPrefix(b.runs[0].text, consumed);
             if (ck != CalloutKind::None) {
@@ -1486,6 +2006,14 @@ void detectQuoteCallouts(ParsedDocument& doc) {
                     if (i + 1 < doc.blocks.size() &&
                         std::find(doc.blocks[i + 1].quoteIds.begin(), doc.blocks[i + 1].quoteIds.end(), qid) !=
                             doc.blocks[i + 1].quoteIds.end()) {
+                        auto& nextB = doc.blocks[i + 1];
+                        if (b.isListItemStart && !nextB.isListItemStart && b.listDepth == nextB.listDepth) {
+                            nextB.isListItemStart = b.isListItemStart;
+                            nextB.listOrdered = b.listOrdered;
+                            nextB.listIndex = b.listIndex;
+                            nextB.isTask = b.isTask;
+                            nextB.taskChecked = b.taskChecked;
+                        }
                         removeIndices.push_back(i);
                     }
                 }
@@ -1550,7 +2078,8 @@ void normalizeBlankSpacers(ParsedDocument& doc) {
 // 解析完整 Markdown 文本：先抽取公式与代码块围栏行号、保留连续多余空行，再运行 md4c 解析并识别 Callout
 ParsedDocument parseMarkdownDoc(std::string_view utf8, bool englishUi = false) {
     const MathPreprocessResult pre = extractMarkdownMath(utf8);
-    const std::string withSpacers = preserveExtraBlankLines(pre.markdown);
+    const std::string withObsidian = preprocessObsidianSyntax(pre.markdown);
+    const std::string withSpacers = preserveExtraBlankLines(withObsidian);
     const std::vector<ScannedFenceBlock> scannedFences = scanFencedCodeBlocks(utf8);
     ParseState st{};
     st.mathItems = &pre.items;
@@ -1591,6 +2120,12 @@ struct WrappedCodeSpan {
     float pillRadius = 6.0f;
 };
 
+struct WrappedHighlightSpan {
+    uint32_t start = 0;
+    uint32_t length = 0;
+    float radius = 4.0f;
+};
+
 struct LinkHitSpan {
     uint32_t start = 0;
     uint32_t length = 0;
@@ -1604,6 +2139,43 @@ uint32_t countExplicitLines(std::wstring_view text) {
     }
     return lines;
 }
+
+std::string wideToUtf8Simple(std::wstring_view w) {
+    if (w.empty()) return {};
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+template <typename T>
+void shrinkVectorIfOversized(std::vector<T>& v) {
+    if (v.capacity() > 64u && v.size() * 4u < v.capacity()) {
+        v.shrink_to_fit();
+    }
+}
+
+struct RichSpanStyle {
+    uint32_t start = 0;
+    uint32_t len = 0;
+    bool bold = false;
+    bool italic = false;
+    bool strike = false;
+    bool link = false;
+    bool muted = false;
+    bool highlight = false;
+    bool underline = false;
+    int8_t scriptPos = 0;
+    bool wrappedCode = false;
+};
+
+struct InlineAttachment {
+    uint32_t pos = 0;
+    ComPtr<IDWriteInlineObject> obj;
+};
 
 // 单个可重排、可划选的文本盒子：封装 IDWriteTextLayout、链接命中区间及内联对象原始文本映射；
 // reflowWidth() 针对未折行的左对齐文本做快速短路，extractRange() 复制时将占位符还原为代码/LaTeX 源码
@@ -1626,7 +2198,21 @@ struct LaidOutTextBox {
     std::wstring displayText;
     std::vector<InlineReplacement> inlineReplacements;
     std::vector<WrappedCodeSpan> wrappedCodeSpans;
+    std::vector<WrappedHighlightSpan> wrappedHighlightSpans;
     std::vector<LinkHitSpan> links;
+    // 大文档惰性驱逐与按需重建状态（仅 preparedBlocks.size() > 80 时填充 spanStyles/inlineObjects/codeLangNorm）
+    bool canEvict = false;
+    bool isCodeBlock = false;
+    float fontPx = 0.0f;
+    float codeFontPx = 0.0f;
+    float fmtLineSpacingPx = 0.0f;
+    float fmtLineBaselinePx = 0.0f;
+    bool defaultBold = false;
+    bool defaultItalic = false;
+    std::vector<RichSpanStyle> spanStyles;
+    std::vector<InlineAttachment> inlineObjects;
+    std::string codeLangNorm;
+
     bool sameRowNext = false;
     bool isTableCell = false;
     bool isTableRowEnd = false;
@@ -1636,10 +2222,21 @@ struct LaidOutTextBox {
     bool hasHitRect = false;
     D2D1_RECT_F hitRect{};
 
+    bool needsReflow(float newWidth) const {
+        const float targetW = std::max(20.0f, newWidth);
+        if (hasMeasuredOnce && !didSoftWrap && textAlign == DWRITE_TEXT_ALIGNMENT_LEADING &&
+            targetW >= unwrappedWidth + 1.0f && lastMaxWidth >= unwrappedWidth + 1.0f) {
+            return false;
+        }
+        return std::abs(lastMaxWidth - targetW) > 0.5f;
+    }
+
     void reflowWidth(float newWidth) {
         width = std::max(20.0f, newWidth);
         if (!layout) {
-            height = minLineHeight;
+            if (!hasMeasuredOnce) {
+                height = minLineHeight;
+            }
             return;
         }
         // 左对齐且未发生自动折行的文本块（如标题、短表格单元格、未超宽代码块），
@@ -1663,10 +2260,17 @@ struct LaidOutTextBox {
                 didSoftWrap = true;
             }
             if (!hasMeasuredOnce || hasTallInlineMath) {
-                DWRITE_LINE_METRICS lm{};
+                DWRITE_LINE_METRICS stackLm[8]{};
+                std::vector<DWRITE_LINE_METRICS> heapLm;
+                const UINT32 needed = std::max<UINT32>(1u, tm.lineCount);
+                DWRITE_LINE_METRICS* lmPtr = stackLm;
+                if (needed > 8u) {
+                    heapLm.resize(needed);
+                    lmPtr = heapLm.data();
+                }
                 UINT32 lc = 0;
-                if (SUCCEEDED(layout->GetLineMetrics(&lm, 1, &lc)) && lc > 0 && lm.baseline > 0.0f) {
-                    firstLineBaseline = lm.baseline;
+                if (SUCCEEDED(layout->GetLineMetrics(lmPtr, needed, &lc)) && lc > 0 && lmPtr[0].baseline > 0.0f) {
+                    firstLineBaseline = lmPtr[0].baseline;
                 }
             }
             hasMeasuredOnce = true;
@@ -1716,9 +2320,7 @@ struct PreparedBlock {
     bool taskChecked = false;
     size_t textBoxIndex = 0;
     std::wstring codeLangDisplay;
-    std::wstring rawCodeCopyText;
     std::shared_ptr<MathBox> mathBox;
-    std::wstring mathLatex;
     size_t mindmapIndex = 0;
     MindmapDoc mindmap;
     std::unordered_map<uint32_t, ComPtr<IDWriteTextLayout>> mindmapNodeLayouts;
@@ -1794,7 +2396,6 @@ struct VisualItem {
 struct CopyButtonHit {
     D2D1_RECT_F rect{};
     size_t blockIndex = 0;
-    std::wstring text;
 };
 
 struct TextPos {
@@ -2063,6 +2664,15 @@ struct FlowchartRuntimeState {
 // - Direct2D / DirectWrite 工厂与设备相关渲染目标、画刷、DibBackbuffer；
 // - 解析 AST（parsed）、预构建块（preparedBlocks / textBoxes）与重排图元（visuals）；
 // - 垂直平滑滚动、划词选择、链接/复制按钮反馈以及思维导图/流程图画布交互状态。
+uint64_t hashUtf8Source(std::string_view s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 struct MarkdownPreview::Impl {
     HWND hwnd = nullptr;
     HINSTANCE instance = nullptr;
@@ -2071,11 +2681,24 @@ struct MarkdownPreview::Impl {
     ResolvedFonts fonts{};
     bool englishUi = false;
     bool limitLineWidth = true;
-    std::string sourceUtf8;
+    uint64_t sourceHash = 0;
+    size_t sourceLen = 0;
+    std::string fallbackSourceUtf8;
+    std::function<std::string_view()> sourceProvider;
     bool hasParsedSource = false;
     bool astBlocksLoaded = false;
     bool loadingPlaceholder = false;
     ParsedDocument parsed;
+
+    std::string_view resolveSourceUtf8() const {
+        if (sourceProvider) {
+            const std::string_view live = sourceProvider();
+            if (live.size() == sourceLen && hashUtf8Source(live) == sourceHash) {
+                return live;
+            }
+        }
+        return fallbackSourceUtf8;
+    }
     std::function<void()> scrollCallback;
     std::function<void(bool)> scrollMetricsCallback;
     std::function<void(int)> sourceLineCallback;
@@ -2107,6 +2730,83 @@ struct MarkdownPreview::Impl {
     ComPtr<IDWriteTextFormat> mindmapBadgeFmt;
     ComPtr<IDWriteTextFormat> mindmapHintFmt;
 
+    // 16 项 IDWriteTextFormat LRU 池（仅存创建时固化不可变属性的格式对象）
+    struct TextFormatPoolKey {
+        std::wstring family;
+        std::wstring fallbackFamily;
+        int fontPxTenths = 0;
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+        DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+        DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING;
+        DWRITE_PARAGRAPH_ALIGNMENT paraAlign = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
+        DWRITE_WORD_WRAPPING wrap = DWRITE_WORD_WRAPPING_EMERGENCY_BREAK;
+        DWRITE_LINE_SPACING_METHOD lineSpacingMethod = DWRITE_LINE_SPACING_METHOD_DEFAULT;
+        int lineSpacingTenths = 0;
+        int lineBaselineTenths = 0;
+        int tabStopTenths = 0;
+
+        bool operator==(const TextFormatPoolKey& o) const {
+            return fontPxTenths == o.fontPxTenths &&
+                   weight == o.weight &&
+                   style == o.style &&
+                   align == o.align &&
+                   paraAlign == o.paraAlign &&
+                   wrap == o.wrap &&
+                   lineSpacingMethod == o.lineSpacingMethod &&
+                   lineSpacingTenths == o.lineSpacingTenths &&
+                   lineBaselineTenths == o.lineBaselineTenths &&
+                   tabStopTenths == o.tabStopTenths &&
+                   family == o.family &&
+                   fallbackFamily == o.fallbackFamily;
+        }
+    };
+    struct TextFormatPoolEntry {
+        TextFormatPoolKey key;
+        ComPtr<IDWriteTextFormat> fmt;
+        uint64_t lastUsed = 0;
+    };
+    static constexpr size_t kMaxTextFormatPool = 16;
+    std::vector<TextFormatPoolEntry> textFormatPool;
+    uint64_t textFormatPoolTick = 0;
+
+    // 跨段落/单元格复用的 ColorDrawingEffect 对象池
+    ComPtr<ColorDrawingEffect> sharedLinkEffect;
+    ComPtr<ColorDrawingEffect> sharedMutedEffect;
+    ComPtr<ColorDrawingEffect> sharedCodeEffect;
+    std::array<ComPtr<ColorDrawingEffect>, kCodeTokenCount> sharedTokenEffects;
+    struct ScriptEffectEntry {
+        uint32_t rgba = 0;
+        int shiftTenths = 0;
+        bool explicitColor = false;
+        ComPtr<ColorDrawingEffect> effect;
+    };
+    std::vector<ScriptEffectEntry> scriptEffectPool;
+    bool sharedEffectsValid = false;
+    bool sharedEffectsDark = false;
+    COLORREF sharedEffectsPrimary = 0;
+    COLORREF sharedEffectsMuted = 0;
+    COLORREF sharedEffectsCode = 0;
+
+    // 24 项局部原点 (0,0) Apple 连续圆角几何 LRU 缓存（供大卡片/边框复用）
+    struct RoundRectGeomKey {
+        int wTenths = 0;
+        int hTenths = 0;
+        int rTenths = 0;
+        uint8_t cornerMask = 0x0F;
+        bool operator==(const RoundRectGeomKey& o) const {
+            return wTenths == o.wTenths && hTenths == o.hTenths &&
+                   rTenths == o.rTenths && cornerMask == o.cornerMask;
+        }
+    };
+    struct RoundRectGeomEntry {
+        RoundRectGeomKey key;
+        ComPtr<ID2D1PathGeometry> geom;
+        uint64_t lastUsed = 0;
+    };
+    static constexpr size_t kMaxRoundRectGeomPool = 24;
+    std::vector<RoundRectGeomEntry> roundRectGeomPool;
+    uint64_t roundRectGeomTick = 0;
+
     std::vector<LaidOutTextBox> textBoxes;
     std::vector<PreparedBlock> preparedBlocks;
     std::vector<VisualItem> visuals;
@@ -2121,6 +2821,7 @@ struct MarkdownPreview::Impl {
     int viewHeightPx = 1;
     float contentHeightPx = 0.0f;
     float scrollYPx = 0.0f;
+    double savedScrollRatio = -1.0;
     bool suppressScrollCb = false;
     bool blocksDirty = true;
     bool reflowDirty = true;
@@ -2130,10 +2831,11 @@ struct MarkdownPreview::Impl {
     int lastSbPage = -1;
     int lastSbPos = -1;
 
-    // Smooth vertical scrolling + Copy feedback timer + Bounded paint recovery retry timer
+    // Smooth vertical scrolling + Copy feedback timer + Bounded paint recovery retry timer + Lazy layout eviction timer
     static constexpr UINT_PTR kSmoothTimerId = 1;
     static constexpr UINT_PTR kCopyFeedbackTimerId = 2;
     static constexpr UINT_PTR kPaintRetryTimerId = 3;
+    static constexpr UINT_PTR kLayoutEvictTimerId = 4;
     static constexpr int kMaxPaintRetries = 3;
     int paintRetryCount = 0;
     uint64_t committedPaintSeq = 0;
@@ -2248,8 +2950,142 @@ struct MarkdownPreview::Impl {
     void discardDeviceResources() {
         dotGridBrush.reset();
         cachedDotStepPx = 0;
+        roundRectGeomPool.clear();
         brush.reset();
         dcTarget.reset();
+    }
+
+    void clearSharedEffects() {
+        sharedLinkEffect.reset();
+        sharedMutedEffect.reset();
+        sharedCodeEffect.reset();
+        for (auto& eff : sharedTokenEffects) eff.reset();
+        scriptEffectPool.clear();
+        sharedEffectsValid = false;
+    }
+
+    void ensureSharedEffects() {
+        if (sharedEffectsValid &&
+            sharedEffectsDark == palette.dark &&
+            sharedEffectsPrimary == palette.primary &&
+            sharedEffectsMuted == palette.onSurfaceVariant &&
+            sharedEffectsCode == palette.syntaxCode) {
+            return;
+        }
+        sharedLinkEffect.reset(new ColorDrawingEffect(toD2dColor(palette.primary)));
+        sharedMutedEffect.reset(new ColorDrawingEffect(toD2dColor(palette.onSurfaceVariant)));
+        sharedCodeEffect.reset(new ColorDrawingEffect(toD2dColor(palette.syntaxCode)));
+        const VsCodePalette vsPal = vscodeCodePalette(palette.dark);
+        for (size_t t = 0; t < kCodeTokenCount; ++t) {
+            sharedTokenEffects[t].reset(new ColorDrawingEffect(toD2dColor(vsPal.tokens[t])));
+        }
+        scriptEffectPool.clear();
+        sharedEffectsValid = true;
+        sharedEffectsDark = palette.dark;
+        sharedEffectsPrimary = palette.primary;
+        sharedEffectsMuted = palette.onSurfaceVariant;
+        sharedEffectsCode = palette.syntaxCode;
+    }
+
+    ColorDrawingEffect* getScriptEffect(D2D1_COLOR_F color, float yShift, bool explicitColor) {
+        const auto quantByte = [](float v) -> uint32_t {
+            return static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(v * 255.0f)), 0, 255));
+        };
+        const uint32_t rgba = (quantByte(color.r) << 24) | (quantByte(color.g) << 16) |
+                              (quantByte(color.b) << 8) | quantByte(color.a);
+        const int shiftTenths = static_cast<int>(std::lround(yShift * 10.0f));
+        for (const auto& entry : scriptEffectPool) {
+            if (entry.rgba == rgba && entry.shiftTenths == shiftTenths &&
+                entry.explicitColor == explicitColor && entry.effect) {
+                return entry.effect.get();
+            }
+        }
+        ComPtr<ColorDrawingEffect> eff;
+        eff.reset(new ColorDrawingEffect(color, yShift, explicitColor));
+        ColorDrawingEffect* raw = eff.get();
+        if (scriptEffectPool.size() >= 24u) {
+            scriptEffectPool.erase(scriptEffectPool.begin());
+        }
+        scriptEffectPool.push_back({rgba, shiftTenths, explicitColor, std::move(eff)});
+        return raw;
+    }
+
+    ID2D1PathGeometry* getCachedContinuousRect(
+        float w, float h, float radius,
+        bool roundTL = true, bool roundTR = true, bool roundBR = true, bool roundBL = true) {
+        if (!d2dFactory || w <= 0.0f || h <= 0.0f) return nullptr;
+        const uint8_t mask = static_cast<uint8_t>((roundTL ? 1u : 0u) | (roundTR ? 2u : 0u) |
+                                                  (roundBR ? 4u : 0u) | (roundBL ? 8u : 0u));
+        const RoundRectGeomKey key{
+            static_cast<int>(std::lround(w * 10.0f)),
+            static_cast<int>(std::lround(h * 10.0f)),
+            static_cast<int>(std::lround(radius * 10.0f)),
+            mask,
+        };
+        if (key.wTenths <= 0 || key.hTenths <= 0) return nullptr;
+        ++roundRectGeomTick;
+        for (auto& entry : roundRectGeomPool) {
+            if (entry.key == key && entry.geom) {
+                entry.lastUsed = roundRectGeomTick;
+                return entry.geom.get();
+            }
+        }
+        auto geom = buildContinuousRectGeometry(
+            d2dFactory.get(), 0.0f, 0.0f,
+            static_cast<float>(key.wTenths) * 0.1f,
+            static_cast<float>(key.hTenths) * 0.1f,
+            static_cast<float>(key.rTenths) * 0.1f,
+            roundTL, roundTR, roundBR, roundBL);
+        if (!geom) return nullptr;
+        ID2D1PathGeometry* raw = geom.get();
+        if (roundRectGeomPool.size() >= kMaxRoundRectGeomPool) {
+            auto oldest = std::min_element(roundRectGeomPool.begin(), roundRectGeomPool.end(),
+                [](const RoundRectGeomEntry& a, const RoundRectGeomEntry& b) { return a.lastUsed < b.lastUsed; });
+            *oldest = {key, std::move(geom), roundRectGeomTick};
+        } else {
+            roundRectGeomPool.push_back({key, std::move(geom), roundRectGeomTick});
+        }
+        return raw;
+    }
+
+    void fillContinuousRectCached(
+        ID2D1RenderTarget* rt, ID2D1Brush* br,
+        float l, float t, float r, float b, float radius,
+        bool roundTL = true, bool roundTR = true, bool roundBR = true, bool roundBL = true) {
+        if (!rt || !br || r <= l || b <= t) return;
+        if (ID2D1PathGeometry* geom = getCachedContinuousRect(r - l, b - t, radius, roundTL, roundTR, roundBR, roundBL)) {
+            D2D1_MATRIX_3X2_F savedMat{};
+            rt->GetTransform(&savedMat);
+            D2D1_MATRIX_3X2_F trans = savedMat;
+            trans._31 += l * savedMat._11 + t * savedMat._21;
+            trans._32 += l * savedMat._12 + t * savedMat._22;
+            rt->SetTransform(trans);
+            rt->FillGeometry(geom, br);
+            rt->SetTransform(savedMat);
+        } else {
+            const D2D1_ROUNDED_RECT rr = makeRoundedRect(l, t, r, b, radius);
+            rt->FillRoundedRectangle(&rr, br);
+        }
+    }
+
+    void drawContinuousRectCached(
+        ID2D1RenderTarget* rt, ID2D1Brush* br,
+        float l, float t, float r, float b, float radius, float strokeWidth,
+        bool roundTL = true, bool roundTR = true, bool roundBR = true, bool roundBL = true) {
+        if (!rt || !br || r <= l || b <= t || strokeWidth <= 0.0f) return;
+        if (ID2D1PathGeometry* geom = getCachedContinuousRect(r - l, b - t, radius, roundTL, roundTR, roundBR, roundBL)) {
+            D2D1_MATRIX_3X2_F savedMat{};
+            rt->GetTransform(&savedMat);
+            D2D1_MATRIX_3X2_F trans = savedMat;
+            trans._31 += l * savedMat._11 + t * savedMat._21;
+            trans._32 += l * savedMat._12 + t * savedMat._22;
+            rt->SetTransform(trans);
+            rt->DrawGeometry(geom, br, strokeWidth);
+            rt->SetTransform(savedMat);
+        } else {
+            const D2D1_ROUNDED_RECT rr = makeRoundedRect(l, t, r, b, radius);
+            rt->DrawRoundedRectangle(&rr, br, strokeWidth);
+        }
     }
 
     // 按需创建设备相关 DC 渲染目标与主画刷（在设备丢失或窗口重建后自动恢复）
@@ -2295,26 +3131,362 @@ struct MarkdownPreview::Impl {
         DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL,
         DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
-        bool attachCjkFallback = false) {
+        bool attachCjkFallback = false,
+        DWRITE_WORD_WRAPPING wrap = DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+        DWRITE_PARAGRAPH_ALIGNMENT paraAlign = DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        DWRITE_LINE_SPACING_METHOD lineSpacingMethod = DWRITE_LINE_SPACING_METHOD_DEFAULT,
+        float lineSpacingPx = 0.0f,
+        float lineBaselinePx = 0.0f,
+        float tabStopPx = 0.0f,
+        bool allowPool = true) {
         ComPtr<IDWriteTextFormat> fmt;
         if (!dwriteFactory) return fmt;
+
+        const bool usePool = allowPool && (lineSpacingMethod != DWRITE_LINE_SPACING_METHOD_PROPORTIONAL);
+        const int fontPxTenths = std::max(1, static_cast<int>(std::lround(fontPx * 10.0f)));
+        const int lsTenths = (lineSpacingMethod == DWRITE_LINE_SPACING_METHOD_UNIFORM)
+            ? static_cast<int>(std::lround(lineSpacingPx * 10.0f)) : 0;
+        const int lbTenths = (lineSpacingMethod == DWRITE_LINE_SPACING_METHOD_UNIFORM)
+            ? static_cast<int>(std::lround(lineBaselinePx * 10.0f)) : 0;
+        const int tabTenths = (tabStopPx > 0.0f) ? static_cast<int>(std::lround(tabStopPx * 10.0f)) : 0;
+
+        TextFormatPoolKey key{};
+        if (usePool) {
+            key.family = family ? family : L"";
+            key.fallbackFamily = attachCjkFallback ? bodyZhFont() : L"";
+            key.fontPxTenths = fontPxTenths;
+            key.weight = weight;
+            key.style = style;
+            key.align = align;
+            key.paraAlign = paraAlign;
+            key.wrap = wrap;
+            key.lineSpacingMethod = lineSpacingMethod;
+            key.lineSpacingTenths = lsTenths;
+            key.lineBaselineTenths = lbTenths;
+            key.tabStopTenths = tabTenths;
+            ++textFormatPoolTick;
+            for (auto& entry : textFormatPool) {
+                if (entry.key == key && entry.fmt) {
+                    entry.lastUsed = textFormatPoolTick;
+                    return entry.fmt;
+                }
+            }
+        }
+
+        const float createPx = usePool ? (static_cast<float>(fontPxTenths) * 0.1f) : fontPx;
         HRESULT hr = dwriteFactory->CreateTextFormat(
             family,
             nullptr,
             weight,
             style,
             DWRITE_FONT_STRETCH_NORMAL,
-            fontPx,
+            createPx,
             px::systemDefaultLocaleName(),
             fmt.put());
         if (FAILED(hr) || !fmt) return fmt;
         // EMERGENCY_BREAK wraps cleanly on words and breaks super-long unbroken tokens before they overflow containers!
-        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+        fmt->SetWordWrapping(wrap);
         fmt->SetTextAlignment(align);
+        if (paraAlign != DWRITE_PARAGRAPH_ALIGNMENT_NEAR) {
+            fmt->SetParagraphAlignment(paraAlign);
+        }
+        if (lineSpacingMethod == DWRITE_LINE_SPACING_METHOD_UNIFORM && lsTenths > 0) {
+            fmt->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                static_cast<float>(lsTenths) * 0.1f, static_cast<float>(lbTenths) * 0.1f);
+        }
+        if (tabTenths > 0) {
+            fmt->SetIncrementalTabStop(static_cast<float>(tabTenths) * 0.1f);
+        }
         if (attachCjkFallback) {
             applyFontFallback(dwriteFactory.get(), fmt.get(), bodyZhFont());
         }
+        if (usePool) {
+            if (textFormatPool.size() >= kMaxTextFormatPool) {
+                auto oldest = std::min_element(textFormatPool.begin(), textFormatPool.end(),
+                    [](const TextFormatPoolEntry& a, const TextFormatPoolEntry& b) { return a.lastUsed < b.lastUsed; });
+                *oldest = {std::move(key), fmt, textFormatPoolTick};
+            } else {
+                textFormatPool.push_back({std::move(key), fmt, textFormatPoolTick});
+            }
+        }
         return fmt;
+    }
+
+    // 首次构建与大文档惰性重建共用的富文本 DirectWrite 布局装配器
+    bool buildRichTextLayoutInto(
+        LaidOutTextBox& box,
+        const std::vector<RichSpanStyle>& spanStyles,
+        const std::vector<InlineAttachment>& inlineObjects) {
+        if (!dwriteFactory) return false;
+        ensureSharedEffects();
+
+        const wchar_t* bodyFont = bodyEnFont();
+        const wchar_t* zhFont = bodyZhFont();
+        const wchar_t* monoFont = monoCodeFont();
+        const D2D1_COLOR_F linkColor = toD2dColor(palette.primary);
+        const D2D1_COLOR_F mutedColor = toD2dColor(palette.onSurfaceVariant);
+
+        ComPtr<IDWriteTextFormat> fmt;
+        if (!box.hasTallInlineMath) {
+            fmt = createTextFormat(
+                bodyFont,
+                box.fontPx,
+                box.defaultBold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                box.defaultItalic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
+                box.textAlign,
+                true,
+                DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                box.fmtLineSpacingPx,
+                box.fmtLineBaselinePx,
+                0.0f,
+                true);
+        } else {
+            fmt = createTextFormat(
+                bodyFont,
+                box.fontPx,
+                box.defaultBold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                box.defaultItalic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
+                box.textAlign,
+                true,
+                DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                DWRITE_LINE_SPACING_METHOD_DEFAULT,
+                0.0f,
+                0.0f,
+                0.0f,
+                false);
+            if (fmt) {
+                float natH = box.fontPx * 1.32f;
+                {
+                    ComPtr<IDWriteTextLayout> refLayout;
+                    if (SUCCEEDED(dwriteFactory->CreateTextLayout(
+                            L"Ag\u4E2D", 3, fmt.get(), 1000.0f, 1000.0f, refLayout.put())) && refLayout) {
+                        applyMixedScriptFonts(refLayout.get(), L"Ag\u4E2D", 0, bodyFont, zhFont);
+                        DWRITE_TEXT_METRICS rtm{};
+                        if (SUCCEEDED(refLayout->GetMetrics(&rtm)) && rtm.height > 0.0f) {
+                            natH = rtm.height;
+                        }
+                    }
+                }
+                const float propFactor = std::clamp(box.fmtLineSpacingPx / std::max(1.0f, natH), 1.0f, 1.55f);
+                ComPtr<IDWriteTextFormat3> fmt3;
+                ComPtr<IDWriteTextFormat2> fmt2;
+                if (SUCCEEDED(fmt->QueryInterface(__uuidof(IDWriteTextFormat3), reinterpret_cast<void**>(fmt3.put()))) && fmt3) {
+                    DWRITE_LINE_SPACING sp{};
+                    sp.method = DWRITE_LINE_SPACING_METHOD_PROPORTIONAL;
+                    sp.height = propFactor;
+                    sp.baseline = 1.0f;
+                    sp.leadingBefore = 0.5f;
+                    sp.fontLineGapUsage = DWRITE_FONT_LINE_GAP_USAGE_DEFAULT;
+                    fmt3->SetLineSpacing(&sp);
+                } else if (SUCCEEDED(fmt->QueryInterface(__uuidof(IDWriteTextFormat2), reinterpret_cast<void**>(fmt2.put()))) && fmt2) {
+                    DWRITE_LINE_SPACING sp{};
+                    sp.method = DWRITE_LINE_SPACING_METHOD_PROPORTIONAL;
+                    sp.height = propFactor;
+                    sp.baseline = 1.0f;
+                    sp.leadingBefore = 0.5f;
+                    sp.fontLineGapUsage = DWRITE_FONT_LINE_GAP_USAGE_DEFAULT;
+                    fmt2->SetLineSpacing(&sp);
+                } else {
+                    fmt->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, propFactor, 1.0f);
+                }
+            }
+        }
+        if (!fmt) return false;
+
+        const float initMaxW = (box.hasMeasuredOnce && box.width > 0.0f) ? box.width : 1000.0f;
+        const HRESULT hr = dwriteFactory->CreateTextLayout(
+            box.displayText.c_str(),
+            static_cast<UINT32>(box.displayText.size()),
+            fmt.get(),
+            initMaxW,
+            200000.0f,
+            box.layout.put());
+        if (FAILED(hr) || !box.layout) return false;
+
+        applyMixedScriptFonts(box.layout.get(), box.displayText, 0, bodyFont, zhFont);
+
+        for (const auto& sp : spanStyles) {
+            const DWRITE_TEXT_RANGE range{sp.start, sp.len};
+            if (sp.wrappedCode) {
+                box.layout->SetFontFamilyName(monoFont, range);
+                applyMixedScriptFonts(box.layout.get(),
+                    std::wstring_view(box.displayText).substr(sp.start, sp.len),
+                    sp.start, monoFont, zhFont);
+                box.layout->SetFontSize(sp.scriptPos != 0 ? (box.codeFontPx * 0.72f) : box.codeFontPx, range);
+                box.layout->SetDrawingEffect(sp.link ? sharedLinkEffect.get() : sharedCodeEffect.get(), range);
+            } else if (sp.scriptPos != 0) {
+                box.layout->SetFontSize(box.fontPx * 0.72f, range);
+            }
+            if (sp.bold) box.layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+            if (sp.italic) box.layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+            if (sp.strike) box.layout->SetStrikethrough(TRUE, range);
+            if (sp.link || sp.underline) {
+                box.layout->SetUnderline(TRUE, range);
+            }
+            if (sp.scriptPos != 0) {
+                const float yShift = (sp.scriptPos > 0) ? (-box.fontPx * 0.28f) : (box.fontPx * 0.14f);
+                if (sp.link) {
+                    box.layout->SetDrawingEffect(getScriptEffect(linkColor, yShift, true), range);
+                } else if (sp.muted) {
+                    box.layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+                    box.layout->SetDrawingEffect(getScriptEffect(mutedColor, yShift, true), range);
+                } else if (!sp.wrappedCode) {
+                    box.layout->SetDrawingEffect(getScriptEffect(box.defaultColor, yShift, false), range);
+                }
+            } else if (sp.link) {
+                box.layout->SetDrawingEffect(sharedLinkEffect.get(), range);
+            } else if (sp.muted) {
+                box.layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+                box.layout->SetDrawingEffect(sharedMutedEffect.get(), range);
+            }
+        }
+
+        for (const auto& ia : inlineObjects) {
+            box.layout->SetInlineObject(ia.obj.get(), DWRITE_TEXT_RANGE{ia.pos, 1});
+        }
+        if (box.hasMeasuredOnce && box.width > 0.0f) {
+            box.lastMaxWidth = box.width;
+        }
+        return true;
+    }
+
+    // 首次构建与大文档惰性重建共用的代码块 DirectWrite 布局装配器
+    bool buildCodeBlockLayoutInto(
+        LaidOutTextBox& box,
+        std::string_view codeUtf8,
+        const std::string& normLang) {
+        if (!dwriteFactory) return false;
+        ensureSharedEffects();
+
+        const wchar_t* cFont = monoCodeFont();
+        const wchar_t* zFont = bodyZhFont();
+        auto fmt = createTextFormat(
+            cFont,
+            box.codeFontPx,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+            DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            DWRITE_LINE_SPACING_METHOD_UNIFORM,
+            box.fmtLineSpacingPx,
+            box.fmtLineBaselinePx,
+            box.codeFontPx * 2.4f,
+            true);
+        if (!fmt) return false;
+
+        const float initMaxW = (box.hasMeasuredOnce && box.width > 0.0f) ? box.width : 1000.0f;
+        if (FAILED(dwriteFactory->CreateTextLayout(
+                box.displayText.c_str(),
+                static_cast<UINT32>(box.displayText.size()),
+                fmt.get(),
+                initMaxW,
+                200000.0f,
+                box.layout.put())) || !box.layout) {
+            return false;
+        }
+
+        applyMixedScriptFonts(box.layout.get(), box.displayText, 0, cFont, zFont);
+        if (!normLang.empty() && normLang != "text") {
+            const auto spans = tokenizeCodeForUtf16(codeUtf8, normLang);
+            const uint32_t maxLen = static_cast<uint32_t>(box.displayText.size());
+            for (const auto& sp : spans) {
+                if (sp.start >= maxLen || sp.length == 0) continue;
+                const uint32_t clampedLen = std::min(sp.length, maxLen - sp.start);
+                const DWRITE_TEXT_RANGE range{sp.start, clampedLen};
+                const size_t ti = static_cast<size_t>(sp.token);
+                if (sp.token != CodeToken::Plain && ti < kCodeTokenCount && sharedTokenEffects[ti]) {
+                    box.layout->SetDrawingEffect(sharedTokenEffects[ti].get(), range);
+                }
+                if (sp.token == CodeToken::Comment) {
+                    box.layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+                }
+            }
+        }
+        if (box.hasMeasuredOnce && box.width > 0.0f) {
+            box.lastMaxWidth = box.width;
+        }
+        return true;
+    }
+
+    // 按需物化已被视口驱逐的 LaidOutTextBox::layout（绘制、命中测试、跨宽重排或 PDF 分页前调用）
+    bool ensureTextBoxLayout(LaidOutTextBox& tb) {
+        if (tb.layout) return true;
+        if (tb.isMathBlock || !tb.canEvict) return false;
+        if (tb.isCodeBlock) {
+            const std::string utf8 = wideToUtf8Simple(tb.displayText);
+            return buildCodeBlockLayoutInto(tb, utf8, tb.codeLangNorm);
+        }
+        return buildRichTextLayoutInto(tb, tb.spanStyles, tb.inlineObjects);
+    }
+
+    void scheduleLayoutEviction() {
+        if (printMode || preparedBlocks.size() <= 80u || !hwnd || !IsWindow(hwnd)) return;
+        SetTimer(hwnd, kLayoutEvictTimerId, 300, nullptr);
+    }
+
+    void evictOffscreenLayouts() {
+        if (printMode || preparedBlocks.size() <= 80u) return;
+        const float vh = static_cast<float>(std::max(1, viewHeightPx));
+        const float keepTop = scrollYPx - 3.0f * vh;
+        const float keepBot = scrollYPx + 4.0f * vh;
+        for (auto& tb : textBoxes) {
+            if (!tb.canEvict || !tb.layout || !tb.hasMeasuredOnce) continue;
+            const float tbTop = tb.hasHitRect ? tb.hitRect.top : tb.y;
+            const float tbBot = tb.hasHitRect ? tb.hitRect.bottom : (tb.y + tb.height);
+            if (tbBot < keepTop || tbTop > keepBot) {
+                tb.layout.reset();
+                for (auto& ia : tb.inlineObjects) {
+                    if (!ia.obj) continue;
+                    ComPtr<CodePillInlineObject> pill;
+                    if (SUCCEEDED(ia.obj->QueryInterface(IID_MoyingCodePill, reinterpret_cast<void**>(pill.put()))) && pill) {
+                        pill->releaseCachedGeometries();
+                    }
+                }
+            }
+        }
+    }
+
+    struct MathBoxCacheKey {
+        std::wstring latex;
+        int fontPxTenths = 0;
+        bool displayStyle = false;
+        bool operator==(const MathBoxCacheKey& o) const {
+            return fontPxTenths == o.fontPxTenths && displayStyle == o.displayStyle && latex == o.latex;
+        }
+    };
+    struct MathBoxCacheHash {
+        size_t operator()(const MathBoxCacheKey& k) const {
+            size_t h = std::hash<std::wstring>{}(k.latex);
+            h ^= static_cast<size_t>(k.fontPxTenths) * 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= (k.displayStyle ? 0x517cc1b7u : 0u) + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    using MathBoxCache = std::unordered_map<MathBoxCacheKey, std::shared_ptr<MathBox>, MathBoxCacheHash>;
+
+    std::shared_ptr<MathBox> getOrLayoutMath(
+        const std::wstring& latex,
+        float fontPx,
+        bool displayStyle,
+        float scale,
+        MathBoxCache* cache) {
+        if (!dwriteFactory) return nullptr;
+        const int tenths = static_cast<int>(std::round(fontPx * 10.0f));
+        if (cache) {
+            MathBoxCacheKey key{latex, tenths, displayStyle};
+            if (auto it = cache->find(key); it != cache->end()) {
+                return it->second;
+            }
+            auto box = layoutLatexMath(latex, dwriteFactory.get(), static_cast<float>(tenths) * 0.1f, displayStyle, scale, &fonts);
+            cache->emplace(std::move(key), box);
+            return box;
+        }
+        return layoutLatexMath(latex, dwriteFactory.get(), fontPx, displayStyle, scale, &fonts);
     }
 
     // 一次性构造与宽度无关的富文本盒子：处理行内公式（MathInlineObject）、短代码原子胶囊
@@ -2335,7 +3507,9 @@ struct MarkdownPreview::Impl {
         DWRITE_TEXT_ALIGNMENT align,
         bool isTableCell,
         bool sameRowNext,
-        bool isTableRowEnd) {
+        bool isTableRowEnd,
+        MathBoxCache* mathCache = nullptr,
+        bool largeDoc = false) {
 
         LaidOutTextBox box{};
         box.minLineHeight = lineSpacingPx;
@@ -2345,8 +3519,13 @@ struct MarkdownPreview::Impl {
         box.isTableCell = isTableCell;
         box.sameRowNext = sameRowNext;
         box.isTableRowEnd = isTableRowEnd;
+        box.fontPx = fontPx;
+        box.codeFontPx = codeFontPx;
+        box.fmtLineSpacingPx = lineSpacingPx;
+        box.fmtLineBaselinePx = lineBaselinePx;
+        box.defaultBold = defaultBold;
+        box.defaultItalic = defaultItalic;
 
-        const wchar_t* bodyFont = bodyEnFont();
         const wchar_t* zhFont = bodyZhFont();
         const wchar_t* monoFont = monoCodeFont();
 
@@ -2364,7 +3543,7 @@ struct MarkdownPreview::Impl {
         const D2D1_COLOR_F linkColor = toD2dColor(palette.primary);
         const D2D1_COLOR_F mutedColor = toD2dColor(palette.onSurfaceVariant);
 
-        // 仅当本块含行内代码时才创建等宽字体格式，避免无代码的段落/标题白白构建字体回退链
+        // 仅当本块含行内代码时才获取等宽字体格式，避免无代码的段落/标题白白构建字体回退链
         bool blockHasInlineCode = false;
         for (const auto& cr : runs) {
             if (cr.code && !cr.text.empty()) {
@@ -2375,26 +3554,10 @@ struct MarkdownPreview::Impl {
         ComPtr<IDWriteTextFormat> codeFmt;
         if (blockHasInlineCode) {
             codeFmt = createTextFormat(monoFont, codeFontPx, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            if (codeFmt) codeFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                DWRITE_TEXT_ALIGNMENT_LEADING, true, DWRITE_WORD_WRAPPING_NO_WRAP);
         }
 
-        struct SpanStyle {
-            uint32_t start = 0;
-            uint32_t len = 0;
-            bool bold = false;
-            bool italic = false;
-            bool strike = false;
-            bool link = false;
-            bool muted = false;
-            bool wrappedCode = false;
-        };
-        struct InlineAttachment {
-            uint32_t pos = 0;
-            ComPtr<IDWriteInlineObject> obj;
-        };
-
-        std::vector<SpanStyle> spanStyles;
+        std::vector<RichSpanStyle> spanStyles;
         std::vector<InlineAttachment> inlineObjects;
         bool hasTallInlineMath = false;
 
@@ -2403,7 +3566,7 @@ struct MarkdownPreview::Impl {
 
             // Inline LaTeX Math ($...$ or inline $$...$$)
             if (r.math && dwriteFactory) {
-                auto mbox = layoutLatexMath(r.text, dwriteFactory.get(), fontPx * 1.04f, r.mathDisplay, scale, &fonts);
+                auto mbox = getOrLayoutMath(r.text, fontPx * 1.04f, r.mathDisplay, scale, mathCache);
                 if (mbox) {
                     if (mbox->height() > lineSpacingPx * 0.94f || mbox->ascent > lineBaselinePx * 0.94f) {
                         hasTallInlineMath = true;
@@ -2416,8 +3579,14 @@ struct MarkdownPreview::Impl {
                     if (r.link && !r.href.empty()) {
                         box.links.push_back({pos, 1, r.href});
                     }
+                    const D2D1_COLOR_F mathColor = r.link ? linkColor : (r.muted ? mutedColor : defaultColor);
+                    const float strikeOff = fontPx * 0.30f;
+                    const float underlineOff = std::max(fontPx * 0.14f, mbox->descent * 0.85f);
+                    const float ruleThick = std::max(1.0f, fontPx * 0.062f);
                     ComPtr<IDWriteInlineObject> mobj;
-                    mobj.reset(new MathInlineObject(std::move(mbox), mathPadX, r.link ? linkColor : defaultColor));
+                    mobj.reset(new MathInlineObject(
+                        std::move(mbox), mathPadX, mathColor,
+                        r.strike, r.link || r.underline, strikeOff, underlineOff, ruleThick));
                     inlineObjects.push_back({pos, std::move(mobj)});
                     continue;
                 }
@@ -2448,7 +3617,7 @@ struct MarkdownPreview::Impl {
                     const DWRITE_TEXT_RANGE fullRange{0, static_cast<UINT32>(r.text.size())};
                     if (r.bold || defaultBold) innerLayout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, fullRange);
                     if (r.strike) innerLayout->SetStrikethrough(TRUE, fullRange);
-                    if (r.link) innerLayout->SetUnderline(TRUE, fullRange);
+                    if (r.link || r.underline) innerLayout->SetUnderline(TRUE, fullRange);
 
                     const uint32_t pos = static_cast<uint32_t>(box.displayText.size());
                     box.displayText.push_back(kInlineObjectChar);
@@ -2479,7 +3648,8 @@ struct MarkdownPreview::Impl {
                 const uint32_t start = static_cast<uint32_t>(box.displayText.size());
                 box.displayText += r.text;
                 const uint32_t len = static_cast<uint32_t>(r.text.size());
-                spanStyles.push_back({start, len, r.bold || defaultBold, false, r.strike, r.link, false, true});
+                spanStyles.push_back({start, len, r.bold || defaultBold, false, r.strike, r.link, false,
+                    false, r.underline, r.scriptPos, true});
                 box.wrappedCodeSpans.push_back({start, len, pillHeightPx, pillRadiusPx});
                 if (r.link && !r.href.empty()) {
                     box.links.push_back({start, len, r.href});
@@ -2490,73 +3660,27 @@ struct MarkdownPreview::Impl {
             const uint32_t start = static_cast<uint32_t>(box.displayText.size());
             box.displayText += r.text;
             const uint32_t len = static_cast<uint32_t>(r.text.size());
-            spanStyles.push_back({start, len, r.bold || defaultBold, r.italic || defaultItalic, r.strike, r.link, r.muted, false});
+            spanStyles.push_back({start, len, r.bold || defaultBold, r.italic || defaultItalic, r.strike,
+                r.link, r.muted, r.highlight, r.underline, r.scriptPos, false});
+            if (r.highlight) {
+                box.wrappedHighlightSpans.push_back({start, len, std::round(4.0f * scale)});
+            }
             if (r.link && !r.href.empty()) {
                 box.links.push_back({start, len, r.href});
             }
         }
 
-        if (dwriteFactory) {
-            auto fmt = createTextFormat(
-                bodyFont,
-                fontPx,
-                defaultBold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-                defaultItalic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
-                align,
-                true);
-            if (fmt) {
-                // Allow DirectWrite to auto-expand lines containing tall inline fractions/sums without overlap
-                if (!hasTallInlineMath) {
-                    fmt->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lineSpacingPx, lineBaselinePx);
-                }
-                const HRESULT hr = dwriteFactory->CreateTextLayout(
-                    box.displayText.c_str(),
-                    static_cast<UINT32>(box.displayText.size()),
-                    fmt.get(),
-                    1000.0f,
-                    200000.0f,
-                    box.layout.put());
-                if (SUCCEEDED(hr) && box.layout) {
-                    applyMixedScriptFonts(box.layout.get(), box.displayText, 0, bodyFont, zhFont);
-
-                    ComPtr<ColorDrawingEffect> linkEffect;
-                    linkEffect.reset(new ColorDrawingEffect(linkColor));
-                    ComPtr<ColorDrawingEffect> mutedEffect;
-                    mutedEffect.reset(new ColorDrawingEffect(mutedColor));
-                    ComPtr<ColorDrawingEffect> codeEffect;
-                    codeEffect.reset(new ColorDrawingEffect(pillFg));
-
-                    for (const auto& sp : spanStyles) {
-                        const DWRITE_TEXT_RANGE range{sp.start, sp.len};
-                        if (sp.wrappedCode) {
-                            box.layout->SetFontFamilyName(monoFont, range);
-                            applyMixedScriptFonts(box.layout.get(),
-                                std::wstring_view(box.displayText).substr(sp.start, sp.len),
-                                sp.start, monoFont, zhFont);
-                            box.layout->SetFontSize(codeFontPx, range);
-                            box.layout->SetDrawingEffect(sp.link ? linkEffect.get() : codeEffect.get(), range);
-                        }
-                        if (sp.bold) box.layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
-                        if (sp.italic) box.layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
-                        if (sp.strike) box.layout->SetStrikethrough(TRUE, range);
-                        if (sp.link) {
-                            box.layout->SetUnderline(TRUE, range);
-                            box.layout->SetDrawingEffect(linkEffect.get(), range);
-                        } else if (sp.muted) {
-                            box.layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
-                            box.layout->SetDrawingEffect(mutedEffect.get(), range);
-                        }
-                    }
-
-                    for (const auto& ia : inlineObjects) {
-                        box.layout->SetInlineObject(ia.obj.get(), DWRITE_TEXT_RANGE{ia.pos, 1});
-                    }
-                }
-            }
-        }
-
         box.hasTallInlineMath = hasTallInlineMath;
         box.explicitLineCount = countExplicitLines(box.displayText);
+        if (dwriteFactory) {
+            buildRichTextLayoutInto(box, spanStyles, inlineObjects);
+        }
+        if (largeDoc && !printMode) {
+            box.canEvict = true;
+            box.spanStyles = std::move(spanStyles);
+            box.inlineObjects = std::move(inlineObjects);
+        }
+
         const size_t idx = textBoxes.size();
         textBoxes.push_back(std::move(box));
         return idx;
@@ -2568,7 +3692,12 @@ struct MarkdownPreview::Impl {
     };
 
     // 逐行测量表格单元格的自然理想宽度（idealW）与最长不可断词宽（minW），供列宽平衡分配使用
-    CellWidthMetrics measureCellWidths(const TableCellAst& cell, float fontPx, float codeFontPx, float scale) {
+    CellWidthMetrics measureCellWidths(
+        const TableCellAst& cell,
+        float fontPx,
+        float codeFontPx,
+        float scale,
+        MathBoxCache* mathCache = nullptr) {
         CellWidthMetrics out{48.0f * scale, 56.0f * scale};
         if (!dwriteFactory) return out;
         const wchar_t* bodyFont = bodyEnFont();
@@ -2579,8 +3708,8 @@ struct MarkdownPreview::Impl {
 
         auto bodyFmt = createTextFormat(bodyFont, fontPx,
             cell.isHeader ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        // 仅当单元格含行内代码时才创建等宽字体格式，避免无代码单元格白白构建字体回退链
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true, DWRITE_WORD_WRAPPING_NO_WRAP);
+        // 仅当单元格含行内代码时才获取等宽字体格式，避免无代码单元格白白构建字体回退链
         bool cellHasInlineCode = false;
         for (const auto& cr : cell.runs) {
             if (cr.code && !cr.text.empty()) {
@@ -2591,10 +3720,9 @@ struct MarkdownPreview::Impl {
         ComPtr<IDWriteTextFormat> codeFmt;
         if (cellHasInlineCode) {
             codeFmt = createTextFormat(monoFont, codeFontPx,
-                DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true,
+                DWRITE_WORD_WRAPPING_NO_WRAP);
         }
-        if (bodyFmt) bodyFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        if (codeFmt) codeFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
         auto measurePiece = [&](std::wstring_view piece, IDWriteTextFormat* fmt, const wchar_t* primaryFam) -> float {
             if (piece.empty() || !fmt) return 0.0f;
@@ -2616,7 +3744,7 @@ struct MarkdownPreview::Impl {
         for (const auto& r : cell.runs) {
             if (r.text.empty()) continue;
             if (r.math) {
-                auto mbox = layoutLatexMath(r.text, dwriteFactory.get(), fontPx * 1.04f, r.mathDisplay, scale, &fonts);
+                auto mbox = getOrLayoutMath(r.text, fontPx * 1.04f, r.mathDisplay, scale, mathCache);
                 const float mw = mbox ? (mbox->width + fontPx * 0.3f) : (fontPx * 2.0f);
                 curLineW += mw;
                 maxTokenW = std::max(maxTokenW, std::min(mw, 120.0f * scale));
@@ -2683,9 +3811,12 @@ struct MarkdownPreview::Impl {
             return;
         }
 
-        if (!astBlocksLoaded && parsed.blocks.empty() && !sourceUtf8.empty()) {
-            parsed = parseMarkdownDoc(sourceUtf8, englishUi);
-            astBlocksLoaded = !parsed.blocks.empty();
+        if (!astBlocksLoaded && parsed.blocks.empty()) {
+            const std::string_view src = resolveSourceUtf8();
+            if (!src.empty()) {
+                parsed = parseMarkdownDoc(src, englishUi);
+                astBlocksLoaded = !parsed.blocks.empty();
+            }
         }
 
         if (parsed.blocks.empty()) {
@@ -2711,52 +3842,35 @@ struct MarkdownPreview::Impl {
         const float unifiedPillRadius = std::clamp(std::round(unifiedPillHeight * 0.24f), 4.0f * s, 6.0f * s);
 
         listNumFmt = createTextFormat(bodyEnFont(), baseFontPx,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
-        if (listNumFmt) listNumFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, true,
+            DWRITE_WORD_WRAPPING_NO_WRAP);
 
         codeLangFmt = createTextFormat(bodyEnFont(), std::max(10.5f * s, baseFontPx * 0.74f),
-            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        if (codeLangFmt) {
-            codeLangFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            codeLangFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true,
+            DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         copyBtnFmt = createTextFormat(englishUi ? bodyEnFont() : bodyZhFont(), std::max(10.0f * s, baseFontPx * 0.72f),
-            DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        if (copyBtnFmt) {
-            copyBtnFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            copyBtnFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+            DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true,
+            DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         calloutTitleFmt = createTextFormat(bodyEnFont(), std::max(11.0f * s, baseFontPx * 0.82f),
-            DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        if (calloutTitleFmt) {
-            calloutTitleFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            calloutTitleFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+            DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true,
+            DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         mindmapBadgeFmt = createTextFormat(bodyEnFont(), std::max(9.0f * s, baseFontPx * 0.68f),
-            DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        if (mindmapBadgeFmt) {
-            mindmapBadgeFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            mindmapBadgeFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+            DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true,
+            DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         mindmapHintFmt = createTextFormat(englishUi ? bodyEnFont() : bodyZhFont(), std::max(9.5f * s, baseFontPx * 0.68f),
-            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-        if (mindmapHintFmt) {
-            mindmapHintFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            mindmapHintFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true,
+            DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        // Pre-build reusable VS Code token color effects for code blocks
         const VsCodePalette vsPal = vscodeCodePalette(palette.dark);
-        std::array<ComPtr<ColorDrawingEffect>, kCodeTokenCount> tokenEffects;
-        for (size_t t = 0; t < kCodeTokenCount; ++t) {
-            tokenEffects[t].reset(new ColorDrawingEffect(toD2dColor(vsPal.tokens[t])));
-        }
+        ensureSharedEffects();
 
+        const bool largeDoc = parsed.blocks.size() > 80u;
         preparedBlocks.reserve(parsed.blocks.size());
+        MathBoxCache mathBoxCache;
         size_t mindmapCount = 0;
         size_t flowchartCount = 0;
 
@@ -2791,7 +3905,7 @@ struct MarkdownPreview::Impl {
 
                 pb.textBoxIndex = buildRichTextBox(
                     b.runs, hFont, hLine, hBase, hPillH, hPillR, hFont * 0.85f, s,
-                    hColor, true, false, DWRITE_TEXT_ALIGNMENT_LEADING, false, false, false);
+                    hColor, true, false, DWRITE_TEXT_ALIGNMENT_LEADING, false, false, false, &mathBoxCache, largeDoc);
                 break;
             }
             case BlockKind::Paragraph: {
@@ -2803,7 +3917,7 @@ struct MarkdownPreview::Impl {
                 pb.textBoxIndex = buildRichTextBox(
                     b.runs, baseFontPx, bodyLineSpacing, bodyLineBaseline,
                     unifiedPillHeight, unifiedPillRadius, unifiedCodeFontPx, s,
-                    pColor, false, false, DWRITE_TEXT_ALIGNMENT_LEADING, false, false, false);
+                    pColor, false, false, DWRITE_TEXT_ALIGNMENT_LEADING, false, false, false, &mathBoxCache, largeDoc);
                 break;
             }
             case BlockKind::CodeBlock: {
@@ -2818,52 +3932,25 @@ struct MarkdownPreview::Impl {
                 box.defaultColor = toD2dColor(vsPal.tokens[static_cast<size_t>(CodeToken::Plain)]);
                 box.displayText = b.codeText;
                 box.explicitLineCount = countExplicitLines(box.displayText);
-                pb.rawCodeCopyText = b.codeText;
+                box.isCodeBlock = true;
+                box.codeFontPx = codeFontPx;
+                box.fmtLineSpacingPx = codeLine;
+                box.fmtLineBaselinePx = codeBase;
 
+                const std::string normLang = normalizeCodeLang(b.codeLangUtf8);
                 if (dwriteFactory) {
-                    const wchar_t* cFont = monoCodeFont();
-                    const wchar_t* zFont = bodyZhFont();
-                    auto fmt = createTextFormat(cFont, codeFontPx,
-                        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-                    if (fmt) {
-                        fmt->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, codeLine, codeBase);
-                        fmt->SetIncrementalTabStop(codeFontPx * 2.4f); // Clean 4-space monospace tab stops
-                        if (SUCCEEDED(dwriteFactory->CreateTextLayout(
-                                box.displayText.c_str(),
-                                static_cast<UINT32>(box.displayText.size()),
-                                fmt.get(),
-                                1000.0f,
-                                200000.0f,
-                                box.layout.put())) && box.layout) {
-                            applyMixedScriptFonts(box.layout.get(), box.displayText, 0, cFont, zFont);
-                            const std::string normLang = normalizeCodeLang(b.codeLangUtf8);
-                            if (!normLang.empty() && normLang != "text") {
-                                const auto spans = tokenizeCodeForUtf16(b.codeUtf8, normLang);
-                                const uint32_t maxLen = static_cast<uint32_t>(box.displayText.size());
-                                for (const auto& sp : spans) {
-                                    if (sp.start >= maxLen || sp.length == 0) continue;
-                                    const uint32_t clampedLen = std::min(sp.length, maxLen - sp.start);
-                                    const DWRITE_TEXT_RANGE range{sp.start, clampedLen};
-                                    const size_t ti = static_cast<size_t>(sp.token);
-                                    if (sp.token != CodeToken::Plain && ti < kCodeTokenCount && tokenEffects[ti]) {
-                                        box.layout->SetDrawingEffect(tokenEffects[ti].get(), range);
-                                    }
-                                    if (sp.token == CodeToken::Comment) {
-                                        box.layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    buildCodeBlockLayoutInto(box, b.codeUtf8, normLang);
+                }
+                if (largeDoc && !printMode) {
+                    box.canEvict = true;
+                    box.codeLangNorm = normLang;
                 }
                 pb.textBoxIndex = textBoxes.size();
                 textBoxes.push_back(std::move(box));
                 break;
             }
             case BlockKind::MathBlock: {
-                pb.mathLatex = b.mathLatex;
-                pb.rawCodeCopyText = b.mathLatex;
-                pb.mathBox = layoutLatexMath(b.mathLatex, dwriteFactory.get(), baseFontPx * 1.18f, true, s, &fonts);
+                pb.mathBox = getOrLayoutMath(b.mathLatex, baseFontPx * 1.18f, true, s, &mathBoxCache);
 
                 // Register a hidden selectable textBox holding `$$...$$` so Ctrl+A / Ctrl+C copies original LaTeX
                 LaidOutTextBox box{};
@@ -2879,7 +3966,6 @@ struct MarkdownPreview::Impl {
                 const size_t mmIdx = mindmapCount++;
                 pb.mindmapIndex = mmIdx;
                 pb.mindmap = b.mindmap;
-                pb.rawCodeCopyText = b.codeText;
 
                 prepareMindmapNodeLayouts(pb, baseFontPx, s);
 
@@ -2921,7 +4007,6 @@ struct MarkdownPreview::Impl {
                 const size_t fcIdx = flowchartCount++;
                 pb.flowchartIndex = fcIdx;
                 pb.flowchart = b.flowchart;
-                pb.rawCodeCopyText = b.codeText;
 
                 prepareFlowchartLayouts(pb, baseFontPx, s);
 
@@ -2970,7 +4055,7 @@ struct MarkdownPreview::Impl {
                         const bool hasCell = c < static_cast<int>(row.cells.size());
                         const auto& cell = hasCell ? row.cells[static_cast<size_t>(c)] : TableCellAst{};
                         if (hasCell) {
-                            const auto m = measureCellWidths(cell, baseFontPx, unifiedCodeFontPx, s);
+                            const auto m = measureCellWidths(cell, baseFontPx, unifiedCodeFontPx, s, &mathBoxCache);
                             pb.tableColIdeal[static_cast<size_t>(c)] =
                                 std::max(pb.tableColIdeal[static_cast<size_t>(c)], m.idealW + cellPadX * 2.0f);
                             pb.tableColMin[static_cast<size_t>(c)] =
@@ -2990,7 +4075,9 @@ struct MarkdownPreview::Impl {
                             align,
                             true,
                             c + 1 < cols,
-                            c + 1 == cols);
+                            c + 1 == cols,
+                            &mathBoxCache,
+                            largeDoc);
                         pr.cellBoxIndices.push_back(tbIdx);
                     }
                     pb.tableRows.push_back(std::move(pr));
@@ -3012,6 +4099,10 @@ struct MarkdownPreview::Impl {
         }
         std::vector<BlockAst>().swap(parsed.blocks);
         astBlocksLoaded = false;
+        shrinkVectorIfOversized(textBoxes);
+        shrinkVectorIfOversized(preparedBlocks);
+        shrinkVectorIfOversized(visuals);
+        shrinkVectorIfOversized(copyButtons);
     }
 
     // 为思维导图的所有节点预构建 DirectWrite 文本布局并按形状计算外框尺寸与内边距
@@ -3736,11 +4827,18 @@ struct MarkdownPreview::Impl {
                 tk.checked = b.taskChecked;
                 visuals.push_back(std::move(tk));
             } else if (b.listOrdered) {
-                const float numW = std::max(listIndentStep, baseFontPx * 2.5f);
-                const float rightX = anchorX - std::round(7.0f * s);
+                size_t digits = 1;
+                for (unsigned tmp = b.listIndex; tmp >= 10; tmp /= 10) ++digits;
+                const float numW = std::max(listIndentStep, baseFontPx * (1.25f + 0.62f * static_cast<float>(digits)));
+                float rightX = anchorX - std::round(7.0f * s);
+                float leftX = rightX - numW;
+                if (printMode && leftX < 0.0f) {
+                    leftX = 0.0f;
+                    rightX = std::max(rightX, leftX + baseFontPx * (0.9f + 0.62f * static_cast<float>(digits)));
+                }
                 VisualItem num{};
                 num.kind = VisualItem::Kind::ListNumber;
-                num.rect = makeRectF(rightX - numW, firstLineY, rightX, firstLineY + firstLineH);
+                num.rect = makeRectF(leftX, firstLineY, rightX, firstLineY + firstLineH);
                 num.label = std::to_wstring(b.listIndex) + L".";
                 visuals.push_back(std::move(num));
             } else {
@@ -3774,9 +4872,16 @@ struct MarkdownPreview::Impl {
                 if (auto it = parsed.quoteOuterListDepth.find(qid); it != parsed.quoteOuterListDepth.end()) {
                     outerListD = it->second;
                 }
+                int parentBaseListD = 0;
+                if (!openQuotes.empty()) {
+                    if (auto it = parsed.quoteOuterListDepth.find(openQuotes.back().id); it != parsed.quoteOuterListDepth.end()) {
+                        parentBaseListD = it->second;
+                    }
+                }
                 const float outerLeft = openQuotes.empty()
                     ? (padLeft + outerListD * listIndentStep)
-                    : openQuotes.back().contentLeft;
+                    : std::min(openQuotes.back().contentRight - 60.0f * s,
+                               openQuotes.back().contentLeft + std::max(0, outerListD - parentBaseListD) * listIndentStep);
                 const float outerRight = openQuotes.empty()
                     ? (padLeft + contentW)
                     : openQuotes.back().contentRight;
@@ -3840,9 +4945,19 @@ struct MarkdownPreview::Impl {
                 ? (padLeft + b.listDepth * listIndentStep)
                 : std::min(containerRight - 60.0f * s, containerLeft + relListDepth * listIndentStep);
             const float blockW = std::max(60.0f * s, containerRight - blockLeft);
-            const float markerAnchorX = (!openQuotes.empty() && relListDepth == 0 && b.listDepth > 0)
-                ? openQuotes.front().left
-                : blockLeft;
+            float markerAnchorX = blockLeft;
+            if (!openQuotes.empty() && relListDepth == 0 && b.listDepth > 0) {
+                for (const auto& oq : openQuotes) {
+                    int oqListD = 0;
+                    if (auto it = parsed.quoteOuterListDepth.find(oq.id); it != parsed.quoteOuterListDepth.end()) {
+                        oqListD = it->second;
+                    }
+                    if (oqListD >= b.listDepth) {
+                        markerAnchorX = oq.left;
+                        break;
+                    }
+                }
+            }
 
             switch (b.kind) {
             case BlockKind::Heading: {
@@ -3855,6 +4970,9 @@ struct MarkdownPreview::Impl {
                 auto& tb = textBoxes[b.textBoxIndex];
                 tb.x = blockLeft;
                 tb.y = y;
+                if (!tb.layout && tb.canEvict && tb.needsReflow(blockW)) {
+                    ensureTextBoxLayout(tb);
+                }
                 tb.reflowWidth(blockW);
                 emitListMarker(b, markerAnchorX, tb.y, tb.firstLineBaseline, tb.minLineHeight);
                 auto hVis = VisualItem::make(VisualItem::Kind::TextBoxRef,
@@ -3880,6 +4998,9 @@ struct MarkdownPreview::Impl {
                 auto& tb = textBoxes[b.textBoxIndex];
                 tb.x = blockLeft;
                 tb.y = y;
+                if (!tb.layout && tb.canEvict && tb.needsReflow(blockW)) {
+                    ensureTextBoxLayout(tb);
+                }
                 tb.reflowWidth(blockW);
                 emitListMarker(b, markerAnchorX, tb.y, tb.firstLineBaseline, bodyLineSpacing);
                 visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
@@ -3901,7 +5022,11 @@ struct MarkdownPreview::Impl {
                 auto& tb = textBoxes[b.textBoxIndex];
                 tb.x = blockLeft + padX;
                 tb.y = y + hdrH + padY;
-                tb.reflowWidth(std::max(50.0f * s, blockW - padX * 2.0f));
+                const float codeInnerW = std::max(50.0f * s, blockW - padX * 2.0f);
+                if (!tb.layout && tb.canEvict && tb.needsReflow(codeInnerW)) {
+                    ensureTextBoxLayout(tb);
+                }
+                tb.reflowWidth(codeInnerW);
                 const float cardH = hdrH + tb.height + padY * 2.0f;
 
                 emitListMarker(b, markerAnchorX, y + std::round(4.0f * s), bodyLineBaseline, bodyLineSpacing);
@@ -3926,7 +5051,7 @@ struct MarkdownPreview::Impl {
                 card.blockIndex = i;
                 visuals.push_back(std::move(card));
 
-                copyButtons.push_back({copyBtnR, i, b.rawCodeCopyText});
+                copyButtons.push_back({copyBtnR, i});
 
                 visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
                     makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex));
@@ -3940,13 +5065,13 @@ struct MarkdownPreview::Impl {
                 const float padY = std::round(8.0f * s);
                 const float innerW = std::max(60.0f * s, blockW - padX * 2.0f);
                 const float rawW = b.mathBox ? std::max(1.0f, b.mathBox->width) : 1.0f;
-                const float rawH = b.mathBox ? std::max(bodyLineSpacing, b.mathBox->height()) : bodyLineSpacing;
+                const float rawH = b.mathBox ? b.mathBox->height() : bodyLineSpacing;
                 const float rawA = b.mathBox ? b.mathBox->ascent : bodyLineBaseline;
                 // Smoothly scale down super-wide equations so they never clip outside the viewport
                 const float mathScale = (rawW > innerW) ? std::max(0.45f, innerW / rawW) : 1.0f;
                 const float scaledW = rawW * mathScale;
-                const float scaledH = rawH * mathScale;
-                const float cardH = std::max(bodyLineSpacing + padY * 2.0f, scaledH + padY * 2.0f);
+                const float actualH = rawH * mathScale;
+                const float cardH = std::max(bodyLineSpacing + padY * 2.0f, actualH + padY * 2.0f);
 
                 emitListMarker(b, markerAnchorX, y + padY, bodyLineBaseline, bodyLineSpacing);
 
@@ -3958,8 +5083,10 @@ struct MarkdownPreview::Impl {
                 card.blockIndex = i;
                 card.mathBox = b.mathBox;
                 card.mathScale = mathScale;
-                card.mathOriginX = blockLeft + padX + (innerW - scaledW) * 0.5f;
-                card.mathBaselineY = y + (cardH - scaledH) * 0.5f + rawA * mathScale;
+                card.mathOriginX = (scaledW > innerW)
+                    ? (blockLeft + padX)
+                    : (blockLeft + padX + (innerW - scaledW) * 0.5f);
+                card.mathBaselineY = y + (cardH - actualH) * 0.5f + rawA * mathScale;
                 visuals.push_back(std::move(card));
 
                 auto& tb = textBoxes[b.textBoxIndex];
@@ -4109,6 +5236,7 @@ struct MarkdownPreview::Impl {
             }
 
             case BlockKind::Hr: {
+                emitListMarker(b, markerAnchorX, y, bodyLineBaseline, bodyLineSpacing);
                 y += std::round(8.0f * s);
                 const float hh = std::max(1.0f, std::round(1.5f * s));
                 visuals.push_back(VisualItem::make(VisualItem::Kind::HrLine,
@@ -4210,6 +5338,9 @@ struct MarkdownPreview::Impl {
                         const float innerW = std::max(8.0f, actualColW - effPadX * 2.0f);
                         tb.x = colXs[static_cast<size_t>(c)] + effPadX;
                         tb.y = ry + cellPadY;
+                        if (!tb.layout && tb.canEvict && tb.needsReflow(innerW)) {
+                            ensureTextBoxLayout(tb);
+                        }
                         tb.reflowWidth(innerW);
                         rowH = std::max(rowH, std::ceil(tb.height + cellPadY * 2.0f));
                     }
@@ -4259,11 +5390,18 @@ struct MarkdownPreview::Impl {
 
         contentHeightPx = std::max(static_cast<float>(viewHeightPx), y + padBottom);
         const float maxS = maxScrollPx();
-        scrollYPx = std::clamp(scrollYPx, 0.0f, maxS);
+        if (savedScrollRatio >= 0.0) {
+            scrollYPx = std::clamp(static_cast<float>(savedScrollRatio * static_cast<double>(maxS)), 0.0f, maxS);
+            savedScrollRatio = -1.0;
+        } else {
+            scrollYPx = std::clamp(scrollYPx, 0.0f, maxS);
+        }
         if (smoothActive) {
             smoothCurrentY = std::clamp(smoothCurrentY, 0.0, static_cast<double>(maxS));
             smoothTargetY = std::clamp(smoothTargetY, 0.0, static_cast<double>(maxS));
         }
+        shrinkVectorIfOversized(visuals);
+        shrinkVectorIfOversized(copyButtons);
     }
 
     void updateScrollBar(bool userActivity = false) {
@@ -4317,6 +5455,7 @@ struct MarkdownPreview::Impl {
         if (notify && !suppressScrollCb && scrollCallback) {
             scrollCallback();
         }
+        scheduleLayoutEviction();
     }
 
     float wheelStepPx() const {
@@ -4451,7 +5590,7 @@ struct MarkdownPreview::Impl {
     }
 
     // 文档坐标命中测试：优先匹配带显式热区的表格单元格/公式卡，再按最近文本盒反查字符偏移与链接地址
-    TextPos hitTestDoc(float xPx, float yPx, std::wstring* outHref = nullptr) const {
+    TextPos hitTestDoc(float xPx, float yPx, std::wstring* outHref = nullptr) {
         if (outHref) outHref->clear();
         if (textBoxes.empty()) return {};
 
@@ -4470,7 +5609,7 @@ struct MarkdownPreview::Impl {
             float bestDist = std::numeric_limits<float>::max();
             for (size_t i = 0; i < textBoxes.size(); ++i) {
                 const auto& tb = textBoxes[i];
-                if (!tb.layout && !tb.isMathBlock) continue;
+                if (!tb.layout && !tb.canEvict && !tb.isMathBlock) continue;
                 const D2D1_RECT_F r = tb.hasHitRect
                     ? tb.hitRect
                     : makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height);
@@ -4486,7 +5625,10 @@ struct MarkdownPreview::Impl {
         }
         if (bestIdx < 0) return {};
 
-        const auto& tb = textBoxes[static_cast<size_t>(bestIdx)];
+        auto& tb = textBoxes[static_cast<size_t>(bestIdx)];
+        if (!tb.isMathBlock && !tb.layout && tb.canEvict) {
+            ensureTextBoxLayout(tb);
+        }
         if (tb.isMathBlock || !tb.layout) {
             const float midX = tb.x + tb.width * 0.5f;
             return {bestIdx, (xPx >= midX) ? static_cast<uint32_t>(tb.displayText.size()) : 0u};
@@ -4555,8 +5697,9 @@ struct MarkdownPreview::Impl {
         brush->SetColor(toD2dColor(palette.selectionBg, 0.92f));
         for (UINT32 k = 0; k < count; ++k) {
             const auto& m = metrics[k];
-            fillContinuousRect(d2dFactory.get(), dcTarget.get(), brush.get(),
+            const D2D1_ROUNDED_RECT rr = makeRoundedRect(
                 m.left, m.top + s, m.left + m.width, m.top + m.height - s, 3.5f * s);
+            dcTarget->FillRoundedRectangle(&rr, brush.get());
         }
     }
 
@@ -4580,8 +5723,35 @@ struct MarkdownPreview::Impl {
             if (FAILED(tb.layout->HitTestTextRange(rep.pos, 1, tb.x, tb.y, metrics.data(), count, &count))) continue;
             for (UINT32 k = 0; k < count; ++k) {
                 const auto& m = metrics[k];
-                fillContinuousRect(d2dFactory.get(), dcTarget.get(), brush.get(),
+                const D2D1_ROUNDED_RECT rr = makeRoundedRect(
                     m.left + rep.marginX, m.top, m.left + m.width - rep.marginX, m.top + m.height, rep.radius);
+                dcTarget->FillRoundedRectangle(&rr, brush.get());
+            }
+        }
+    }
+
+    void drawWrappedHighlightSpans(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const LaidOutTextBox& tb, float s) {
+        if (tb.wrappedHighlightSpans.empty() || !tb.layout || !rt || !br) return;
+        const D2D1_COLOR_F hlBg = palette.dark
+            ? toD2dColor(RGB(0x6B, 0x56, 0x16), 0.72f)
+            : toD2dColor(RGB(0xFF, 0xEB, 0x3B), 0.55f);
+        br->SetColor(hlBg);
+        for (const auto& sp : tb.wrappedHighlightSpans) {
+            UINT32 count = 0;
+            tb.layout->HitTestTextRange(sp.start, sp.length, tb.x, tb.y, nullptr, 0, &count);
+            if (count == 0) continue;
+            std::vector<DWRITE_HIT_TEST_METRICS> metrics(count);
+            if (FAILED(tb.layout->HitTestTextRange(sp.start, sp.length, tb.x, tb.y, metrics.data(), count, &count))) continue;
+            for (UINT32 k = 0; k < count; ++k) {
+                const auto& m = metrics[k];
+                const float left = std::round(m.left - 1.5f * s);
+                const float right = std::round(m.left + m.width + 1.5f * s);
+                const float top = std::round(m.top + 1.0f * s);
+                const float bot = std::round(m.top + m.height - 1.0f * s);
+                if (right > left && bot > top) {
+                    const D2D1_ROUNDED_RECT rr{makeRectF(left, top, right, bot), sp.radius, sp.radius};
+                    rt->FillRoundedRectangle(&rr, br);
+                }
             }
         }
     }
@@ -4608,13 +5778,13 @@ struct MarkdownPreview::Impl {
                 const float bot = std::round(midY + sp.pillHeight * 0.5f);
                 const float left = std::round(m.left - 2.5f * s);
                 const float right = std::round(m.left + m.width + 2.5f * s);
+                const D2D1_ROUNDED_RECT bgRr = makeRoundedRect(left, top, right, bot, sp.pillRadius);
                 br->SetColor(pillBg);
-                fillContinuousRect(d2dFactory.get(), rt, br,
-                    left, top, right, bot, sp.pillRadius);
+                rt->FillRoundedRectangle(&bgRr, br);
+                const D2D1_ROUNDED_RECT bdRr = makeRoundedRect(
+                    left + half, top + half, right - half, bot - half, std::max(0.5f, sp.pillRadius - half));
                 br->SetColor(pillBorder);
-                drawContinuousRect(d2dFactory.get(), rt, br,
-                    left + half, top + half, right - half, bot - half,
-                    std::max(0.5f, sp.pillRadius - half), borderW);
+                rt->DrawRoundedRectangle(&bdRr, br, borderW);
             }
         }
     }
@@ -4727,13 +5897,13 @@ struct MarkdownPreview::Impl {
 
         // 1. Card background fill
         br->SetColor(toD2dColor(canvasBg));
-        fillContinuousRect(d2dFactory.get(), rt, br,
+        fillContinuousRectCached(rt, br,
             item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
 
         // 2. Top header bar
         if (item.headerBottomY > item.rect.top) {
             br->SetColor(toD2dColor(headerBg));
-            fillContinuousRect(d2dFactory.get(), rt, br,
+            fillContinuousRectCached(rt, br,
                 item.rect.left, item.rect.top, item.rect.right, item.headerBottomY,
                 item.radius, true, true, false, false);
             const float divY = std::floor(item.headerBottomY) + 0.5f;
@@ -4770,18 +5940,16 @@ struct MarkdownPreview::Impl {
             auto drawHdrBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, int btnId, bool highlighted) {
                 if (r.right <= r.left) return;
                 const bool hov = (st.hoveredBtn == btnId);
+                const D2D1_ROUNDED_RECT rr = makeRoundedRect(r.left, r.top, r.right, r.bottom, st.btnRadius);
                 if (highlighted) {
                     br->SetColor(toD2dColor(palette.primaryContainer, hov ? 1.0f : 0.86f));
-                    fillContinuousRect(d2dFactory.get(), rt, br,
-                        r.left, r.top, r.right, r.bottom, st.btnRadius);
+                    rt->FillRoundedRectangle(&rr, br);
                 } else if (hov) {
                     br->SetColor(toD2dColor(palette.onSurface, palette.dark ? 0.13f : 0.09f));
-                    fillContinuousRect(d2dFactory.get(), rt, br,
-                        r.left, r.top, r.right, r.bottom, st.btnRadius);
+                    rt->FillRoundedRectangle(&rr, br);
                 } else {
                     br->SetColor(toD2dColor(palette.onSurface, palette.dark ? 0.05f : 0.04f));
-                    fillContinuousRect(d2dFactory.get(), rt, br,
-                        r.left, r.top, r.right, r.bottom, st.btnRadius);
+                    rt->FillRoundedRectangle(&rr, br);
                 }
                 br->SetColor(toD2dColor(highlighted ? palette.onPrimaryContainer : palette.onSurfaceVariant));
                 rt->DrawText(label, static_cast<UINT32>(wcslen(label)), copyBtnFmt.get(), &r, br);
@@ -4879,9 +6047,10 @@ struct MarkdownPreview::Impl {
                     const float ringR = (n.shape == MindmapNodeShape::Circle || n.shape == MindmapNodeShape::DoubleCircle)
                         ? ((n.height + ringOff * 2.0f) * 0.5f)
                         : std::min((n.height + ringOff * 2.0f) * 0.5f, 12.0f * s);
+                    const D2D1_ROUNDED_RECT ringRr = makeRoundedRect(
+                        l - ringOff, t - ringOff, r + ringOff, b + ringOff, ringR);
                     br->SetColor(toD2dColor(isRoot ? palette.primary : bCol, 0.65f));
-                    drawContinuousRect(d2dFactory.get(), rt, br,
-                        l - ringOff, t - ringOff, r + ringOff, b + ringOff, ringR, 1.8f * s);
+                    rt->DrawRoundedRectangle(&ringRr, br, 1.8f * s);
                 }
 
                 // Draw shape fill & border
@@ -4936,10 +6105,10 @@ struct MarkdownPreview::Impl {
                         const float rad = isRoot ? std::min(n.height * 0.5f, 12.0f * s)
                             : (isPrimary ? 9.0f * s : 7.0f * s);
                         br->SetColor(toD2dColor(fillCol));
-                        fillContinuousRect(d2dFactory.get(), rt, br, l, t, r, b, rad);
+                        fillContinuousRectCached(rt, br, l, t, r, b, rad);
                         if (!isRoot || isHovered) {
                             br->SetColor(toD2dColor(borderCol, borderAlpha));
-                            drawContinuousRect(d2dFactory.get(), rt, br, l, t, r, b, rad, borderW);
+                            drawContinuousRectCached(rt, br, l, t, r, b, rad, borderW);
                         }
                     }
                     // Subtle colored side accent strip on deeper leaf/sub-branch nodes
@@ -5045,9 +6214,9 @@ struct MarkdownPreview::Impl {
                     st.canvasRect.bottom - pillH - hPad,
                     st.canvasRect.left + hPad + pillW,
                     st.canvasRect.bottom - hPad);
+                const D2D1_ROUNDED_RECT hrRr = makeRoundedRect(hr.left, hr.top, hr.right, hr.bottom, 6.0f * s);
                 br->SetColor(toD2dColor(palette.cardBg, palette.dark ? 0.78f : 0.84f));
-                fillContinuousRect(d2dFactory.get(), rt, br,
-                    hr.left, hr.top, hr.right, hr.bottom, 6.0f * s);
+                rt->FillRoundedRectangle(&hrRr, br);
                 const D2D1_RECT_F htr = makeRectF(hr.left + 7.0f * s, hr.top, hr.right - 6.0f * s, hr.bottom);
                 br->SetColor(toD2dColor(palette.onSurfaceVariant, 0.82f));
                 rt->DrawText(hint, static_cast<UINT32>(wcslen(hint)), mindmapHintFmt.get(), &htr, br);
@@ -5062,7 +6231,7 @@ struct MarkdownPreview::Impl {
         br->SetColor(isActive
             ? toD2dColor(palette.primary, palette.dark ? 0.68f : 0.58f)
             : toD2dColor(palette.outlineVariant, 0.58f));
-        drawContinuousRect(d2dFactory.get(), rt, br,
+        drawContinuousRectCached(rt, br,
             item.rect.left + half, item.rect.top + half,
             item.rect.right - half, item.rect.bottom - half,
             std::max(0.5f, item.radius - half), strokeW);
@@ -5086,13 +6255,13 @@ struct MarkdownPreview::Impl {
 
         // 1. Card background fill
         br->SetColor(toD2dColor(canvasBg));
-        fillContinuousRect(d2dFactory.get(), rt, br,
+        fillContinuousRectCached(rt, br,
             item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
 
         // 2. Top header bar
         if (item.headerBottomY > item.rect.top) {
             br->SetColor(toD2dColor(headerBg));
-            fillContinuousRect(d2dFactory.get(), rt, br,
+            fillContinuousRectCached(rt, br,
                 item.rect.left, item.rect.top, item.rect.right, item.headerBottomY,
                 item.radius, true, true, false, false);
             const float divY = std::floor(item.headerBottomY) + 0.5f;
@@ -5130,9 +6299,9 @@ struct MarkdownPreview::Impl {
             auto drawHdrBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, int btnId) {
                 if (r.right <= r.left) return;
                 const bool hov = (st.hoveredBtn == btnId);
+                const D2D1_ROUNDED_RECT rr = makeRoundedRect(r.left, r.top, r.right, r.bottom, st.btnRadius);
                 br->SetColor(toD2dColor(palette.onSurface, hov ? (palette.dark ? 0.13f : 0.09f) : (palette.dark ? 0.05f : 0.04f)));
-                fillContinuousRect(d2dFactory.get(), rt, br,
-                    r.left, r.top, r.right, r.bottom, st.btnRadius);
+                rt->FillRoundedRectangle(&rr, br);
                 br->SetColor(toD2dColor(palette.onSurfaceVariant));
                 rt->DrawText(label, static_cast<UINT32>(wcslen(label)), copyBtnFmt.get(), &r, br);
             };
@@ -5258,9 +6427,10 @@ struct MarkdownPreview::Impl {
 
                 if (isSelectedNode) {
                     const float ro = 3.5f * s;
+                    const D2D1_ROUNDED_RECT ringRr = makeRoundedRect(
+                        l - ro, t - ro, r + ro, b + ro, 10.0f * s);
                     br->SetColor(toD2dColor(accent, 0.65f));
-                    drawContinuousRect(d2dFactory.get(), rt, br,
-                        l - ro, t - ro, r + ro, b + ro, 10.0f * s, 1.8f * s);
+                    rt->DrawRoundedRectangle(&ringRr, br, 1.8f * s);
                 }
 
                 switch (n.shape) {
@@ -5354,9 +6524,9 @@ struct MarkdownPreview::Impl {
                     st.canvasRect.bottom - pillH - hPad,
                     st.canvasRect.left + hPad + pillW,
                     st.canvasRect.bottom - hPad);
+                const D2D1_ROUNDED_RECT hrRr = makeRoundedRect(hr.left, hr.top, hr.right, hr.bottom, 6.0f * s);
                 br->SetColor(toD2dColor(palette.cardBg, palette.dark ? 0.78f : 0.84f));
-                fillContinuousRect(d2dFactory.get(), rt, br,
-                    hr.left, hr.top, hr.right, hr.bottom, 6.0f * s);
+                rt->FillRoundedRectangle(&hrRr, br);
                 const D2D1_RECT_F htr = makeRectF(hr.left + 7.0f * s, hr.top, hr.right - 6.0f * s, hr.bottom);
                 br->SetColor(toD2dColor(palette.onSurfaceVariant, 0.82f));
                 rt->DrawText(hint, static_cast<UINT32>(wcslen(hint)), mindmapHintFmt.get(), &htr, br);
@@ -5371,7 +6541,7 @@ struct MarkdownPreview::Impl {
         br->SetColor(isActive
             ? toD2dColor(palette.primary, palette.dark ? 0.68f : 0.58f)
             : toD2dColor(palette.outlineVariant, 0.58f));
-        drawContinuousRect(d2dFactory.get(), rt, br,
+        drawContinuousRectCached(rt, br,
             item.rect.left + half, item.rect.top + half,
             item.rect.right - half, item.rect.bottom - half,
             std::max(0.5f, item.radius - half), strokeW);
@@ -5417,8 +6587,9 @@ struct MarkdownPreview::Impl {
                     const D2D1_ELLIPSE el{makePointF(cx, cy), r, r};
                     rt->DrawEllipse(&el, br, 1.35f * s);
                 } else {
-                    fillContinuousRect(d2dFactory.get(), rt, br,
+                    const D2D1_ROUNDED_RECT rr = makeRoundedRect(
                         item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, 1.5f * s);
+                    rt->FillRoundedRectangle(&rr, br);
                 }
                 break;
             }
@@ -5432,9 +6603,10 @@ struct MarkdownPreview::Impl {
             }
             case VisualItem::Kind::TaskBox: {
                 if (item.checked) {
-                    br->SetColor(toD2dColor(palette.primary));
-                    fillContinuousRect(d2dFactory.get(), rt, br,
+                    const D2D1_ROUNDED_RECT rr = makeRoundedRect(
                         item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
+                    br->SetColor(toD2dColor(palette.primary));
+                    rt->FillRoundedRectangle(&rr, br);
                     br->SetColor(toD2dColor(palette.onPrimary));
                     const float w = item.rect.right - item.rect.left;
                     const float h = item.rect.bottom - item.rect.top;
@@ -5446,11 +6618,12 @@ struct MarkdownPreview::Impl {
                 } else {
                     const float sw = 1.35f * s;
                     const float half = sw * 0.5f;
-                    br->SetColor(toD2dColor(palette.outline));
-                    drawContinuousRect(d2dFactory.get(), rt, br,
+                    const D2D1_ROUNDED_RECT rr = makeRoundedRect(
                         item.rect.left + half, item.rect.top + half,
                         item.rect.right - half, item.rect.bottom - half,
-                        std::max(0.5f, item.radius - half), sw);
+                        std::max(0.5f, item.radius - half));
+                    br->SetColor(toD2dColor(palette.outline));
+                    rt->DrawRoundedRectangle(&rr, br, sw);
                 }
                 break;
             }
@@ -5487,13 +6660,13 @@ struct MarkdownPreview::Impl {
             }
             case VisualItem::Kind::CodeBlockCard: {
                 br->SetColor(toD2dColor(vsPal.bg));
-                fillContinuousRect(d2dFactory.get(), rt, br,
+                fillContinuousRectCached(rt, br,
                     item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
 
                 // VS Code-style code header strip (exact top-only Apple continuous corners, crisp flat bottom)
                 if (item.headerBottomY > item.rect.top) {
                     br->SetColor(toD2dColor(vsPal.headerBg));
-                    fillContinuousRect(d2dFactory.get(), rt, br,
+                    fillContinuousRectCached(rt, br,
                         item.rect.left, item.rect.top, item.rect.right, item.headerBottomY,
                         item.radius, true, true, false, false);
                     const float divY = std::floor(item.headerBottomY) + 0.5f;
@@ -5506,7 +6679,7 @@ struct MarkdownPreview::Impl {
                 const float strokeW = std::max(1.0f, std::round(1.0f * s));
                 const float half = strokeW * 0.5f;
                 br->SetColor(toD2dColor(vsPal.border));
-                drawContinuousRect(d2dFactory.get(), rt, br,
+                drawContinuousRectCached(rt, br,
                     item.rect.left + half, item.rect.top + half,
                     item.rect.right - half, item.rect.bottom - half,
                     std::max(0.5f, item.radius - half), strokeW);
@@ -5528,16 +6701,15 @@ struct MarkdownPreview::Impl {
                     const bool isCopied = (copiedBlock == static_cast<int>(item.blockIndex));
                     const bool isHov = (hoveredCopyBlock == static_cast<int>(item.blockIndex));
                     const float btnR = item.copyBtnRadius;
+                    const D2D1_ROUNDED_RECT btnRr = makeRoundedRect(
+                        item.copyBtnRect.left, item.copyBtnRect.top,
+                        item.copyBtnRect.right, item.copyBtnRect.bottom, btnR);
                     if (isCopied) {
                         br->SetColor(toD2dColor(palette.primaryContainer));
-                        fillContinuousRect(d2dFactory.get(), rt, br,
-                            item.copyBtnRect.left, item.copyBtnRect.top,
-                            item.copyBtnRect.right, item.copyBtnRect.bottom, btnR);
+                        rt->FillRoundedRectangle(&btnRr, br);
                     } else if (isHov) {
                         br->SetColor(toD2dColor(palette.onSurface, palette.dark ? 0.12f : 0.08f));
-                        fillContinuousRect(d2dFactory.get(), rt, br,
-                            item.copyBtnRect.left, item.copyBtnRect.top,
-                            item.copyBtnRect.right, item.copyBtnRect.bottom, btnR);
+                        rt->FillRoundedRectangle(&btnRr, br);
                     }
                     const wchar_t* lbl = isCopied
                         ? (englishUi ? L"Copied" : L"\u5DF2\u590D\u5236")
@@ -5558,27 +6730,31 @@ struct MarkdownPreview::Impl {
                         (bIdx == selE.box && selE.box > selS.box && selE.pos > 0);
                     if (isSelected) {
                         br->SetColor(toD2dColor(palette.selectionBg, 0.55f));
-                        fillContinuousRect(d2dFactory.get(), rt, br,
+                        fillContinuousRectCached(rt, br,
                             item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
                     }
                 }
 
                 if (item.mathBox) {
                     const D2D1_COLOR_F fg = toD2dColor(palette.onSurface);
+                    rt->PushAxisAlignedClip(item.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     if (std::abs(item.mathScale - 1.0f) > 0.01f) {
                         D2D1_MATRIX_3X2_F saved{};
                         rt->GetTransform(&saved);
                         D2D1_MATRIX_3X2_F m{};
                         m._11 = item.mathScale * saved._11;
+                        m._12 = item.mathScale * saved._12;
+                        m._21 = item.mathScale * saved._21;
                         m._22 = item.mathScale * saved._22;
-                        m._31 = item.mathOriginX * saved._11 + saved._31;
-                        m._32 = item.mathBaselineY * saved._22 + saved._32;
+                        m._31 = item.mathOriginX * saved._11 + item.mathBaselineY * saved._21 + saved._31;
+                        m._32 = item.mathOriginX * saved._12 + item.mathBaselineY * saved._22 + saved._32;
                         rt->SetTransform(m);
                         item.mathBox->draw(rt, br, 0.0f, 0.0f, fg);
                         rt->SetTransform(saved);
                     } else {
                         item.mathBox->draw(rt, br, item.mathOriginX, item.mathBaselineY, fg);
                     }
+                    rt->PopAxisAlignedClip();
                 }
                 break;
             }
@@ -5596,7 +6772,7 @@ struct MarkdownPreview::Impl {
                 if (item.headerBottomY > item.rect.top) {
                     const COLORREF hdrFill = blendColor(palette.cardBg, palette.codeSurface, palette.dark ? 0.78f : 0.75f);
                     br->SetColor(toD2dColor(hdrFill));
-                    fillContinuousRect(d2dFactory.get(), rt, br,
+                    fillContinuousRectCached(rt, br,
                         item.rect.left, item.rect.top, item.rect.right, item.headerBottomY,
                         item.radius, true, true, !hasBodyRows, !hasBodyRows);
                 }
@@ -5611,7 +6787,7 @@ struct MarkdownPreview::Impl {
                             const float y1 = item.rowYs[r + 1];
                             const bool isLastRow = (r + 2 == item.rowYs.size());
                             if (isLastRow) {
-                                fillContinuousRect(d2dFactory.get(), rt, br,
+                                fillContinuousRectCached(rt, br,
                                     item.rect.left, y0, item.rect.right, y1,
                                     item.radius, false, false, true, true);
                             } else {
@@ -5640,7 +6816,7 @@ struct MarkdownPreview::Impl {
                 // 4. Outer continuous-corner frame
                 const float half = lineW * 0.5f;
                 br->SetColor(toD2dColor(palette.outlineVariant, 0.68f));
-                drawContinuousRect(d2dFactory.get(), rt, br,
+                drawContinuousRectCached(rt, br,
                     item.rect.left + half, item.rect.top + half,
                     item.rect.right - half, item.rect.bottom - half,
                     std::max(0.5f, item.radius - half), lineW);
@@ -5648,11 +6824,15 @@ struct MarkdownPreview::Impl {
             }
             case VisualItem::Kind::TextBoxRef: {
                 if (item.textBoxIndex >= textBoxes.size()) break;
-                const auto& tb = textBoxes[item.textBoxIndex];
+                auto& tb = textBoxes[item.textBoxIndex];
+                if (!tb.layout && tb.canEvict) {
+                    ensureTextBoxLayout(tb);
+                }
                 if (!tb.layout) break;
                 if (tb.hasClipRect) {
                     rt->PushAxisAlignedClip(&tb.clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
                 }
+                drawWrappedHighlightSpans(rt, br, tb, s);
                 drawWrappedCodeSpans(rt, br, tb, s);
                 if (!forPrint) {
                     drawSelectionForBox(item.textBoxIndex, tb, s);
@@ -5855,6 +7035,7 @@ struct MarkdownPreview::Impl {
                     lastPaintedW = curW;
                     lastPaintedH = curH;
                     ++committedPaintSeq;
+                    scheduleLayoutEviction();
                 }
             } else {
                 commitThemeFallback(nullptr);
@@ -5951,6 +7132,9 @@ struct MarkdownPreview::Impl {
                 if (IsWindowVisible(wnd)) {
                     InvalidateRect(wnd, nullptr, FALSE);
                 }
+            } else if (wParam == kLayoutEvictTimerId) {
+                KillTimer(wnd, kLayoutEvictTimerId);
+                evictOffscreenLayouts();
             }
             return 0;
 
@@ -6073,7 +7257,12 @@ struct MarkdownPreview::Impl {
             // One-click Code Block Copy button
             for (const auto& btn : copyButtons) {
                 if (ptInRectF(btn.rect, xPx, yPx)) {
-                    copyTextToClipboard(wnd, btn.text);
+                    if (btn.blockIndex < preparedBlocks.size()) {
+                        const auto& pb = preparedBlocks[btn.blockIndex];
+                        if (pb.textBoxIndex < textBoxes.size()) {
+                            copyTextToClipboard(wnd, textBoxes[pb.textBoxIndex].displayText);
+                        }
+                    }
                     copiedBlock = static_cast<int>(btn.blockIndex);
                     SetTimer(wnd, kCopyFeedbackTimerId, 1500, nullptr);
                     backbufferValid = false;
@@ -6463,9 +7652,27 @@ struct MarkdownPreview::Impl {
                 const float yPx = static_cast<float>(GET_Y_LPARAM(lParam)) + scrollYPx;
                 std::wstring href;
                 hitTestDoc(xPx, yPx, &href);
-                if (href.rfind(L"http://", 0) == 0 || href.rfind(L"https://", 0) == 0 ||
-                    href.rfind(L"mailto:", 0) == 0) {
-                    ShellExecuteW(wnd, L"open", href.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                while (!href.empty() && (href.front() == L' ' || href.front() == L'\t')) href.erase(href.begin());
+                while (!href.empty() && (href.back() == L' ' || href.back() == L'\t')) href.pop_back();
+                if (!href.empty()) {
+                    const bool hasHttp = (_wcsnicmp(href.c_str(), L"http://", 7) == 0 ||
+                                          _wcsnicmp(href.c_str(), L"https://", 8) == 0 ||
+                                          _wcsnicmp(href.c_str(), L"mailto:", 7) == 0);
+                    if (!hasHttp) {
+                        if (_wcsnicmp(href.c_str(), L"www.", 4) == 0) {
+                            href = L"https://" + href;
+                        } else if (href.find(L'@') != std::wstring::npos &&
+                                   href.find(L"://") == std::wstring::npos &&
+                                   href.front() != L'/' && href.front() != L'.' &&
+                                   href.find(L' ') == std::wstring::npos) {
+                            href = L"mailto:" + href;
+                        } else {
+                            href.clear();
+                        }
+                    }
+                    if (!href.empty()) {
+                        ShellExecuteW(wnd, L"open", href.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    }
                 }
             }
             return 0;
@@ -6537,6 +7744,7 @@ struct MarkdownPreview::Impl {
             cancelSmoothScroll();
             KillTimer(wnd, kCopyFeedbackTimerId);
             KillTimer(wnd, kPaintRetryTimerId);
+            KillTimer(wnd, kLayoutEvictTimerId);
             discardDeviceResources();
             backbuffer.reset();
             return 0;
@@ -6554,7 +7762,9 @@ struct MarkdownPreview::Impl {
     void applyMarkdownContent(std::string_view utf8, ParsedDocument* preParsed) {
         const bool hadPlaceholder = loadingPlaceholder;
         loadingPlaceholder = false;
-        if (!preParsed && !hadPlaceholder && hasParsedSource && sourceUtf8 == utf8) {
+        const uint64_t newHash = hashUtf8Source(utf8);
+        const size_t newLen = utf8.size();
+        if (!preParsed && !hadPlaceholder && hasParsedSource && sourceLen == newLen && sourceHash == newHash) {
             if (hwnd && (blocksDirty || reflowDirty)) {
                 backbufferValid = false;
                 resetPaintRetry();
@@ -6564,8 +7774,11 @@ struct MarkdownPreview::Impl {
             return;
         }
         hasParsedSource = true;
+        savedScrollRatio = -1.0;
+        sourceHash = newHash;
+        sourceLen = newLen;
         if (utf8.empty()) {
-            std::string().swap(sourceUtf8);
+            std::string().swap(fallbackSourceUtf8);
             std::vector<BlockAst>().swap(parsed.blocks);
             parsed.quoteCallouts.clear();
             parsed.quoteOuterListDepth.clear();
@@ -6577,14 +7790,25 @@ struct MarkdownPreview::Impl {
             std::vector<MindmapRuntimeState>().swap(mindmapStates);
             std::vector<FlowchartRuntimeState>().swap(flowchartStates);
         } else {
-            sourceUtf8.assign(utf8.data(), utf8.size());
-            if (sourceUtf8.capacity() > 65536u && utf8.size() * 4u < sourceUtf8.capacity()) {
-                sourceUtf8.shrink_to_fit();
+            bool backedByProvider = false;
+            if (sourceProvider) {
+                const std::string_view live = sourceProvider();
+                if (live.size() == newLen && hashUtf8Source(live) == newHash) {
+                    backedByProvider = true;
+                }
+            }
+            if (backedByProvider) {
+                std::string().swap(fallbackSourceUtf8);
+            } else {
+                fallbackSourceUtf8.assign(utf8.data(), utf8.size());
+                if (fallbackSourceUtf8.capacity() > 65536u && utf8.size() * 4u < fallbackSourceUtf8.capacity()) {
+                    fallbackSourceUtf8.shrink_to_fit();
+                }
             }
             if (preParsed) {
                 parsed = std::move(*preParsed);
             } else {
-                parsed = parseMarkdownDoc(sourceUtf8, englishUi);
+                parsed = parseMarkdownDoc(utf8, englishUi);
             }
             astBlocksLoaded = true;
         }
@@ -6711,8 +7935,22 @@ void MarkdownPreview::configureInitial(
     impl_->englishUi = englishUi;
     impl_->limitLineWidth = limitLineWidth;
     impl_->hasParsedSource = true;
-    impl_->sourceUtf8.assign(utf8.data(), utf8.size());
-    impl_->parsed = parseMarkdownDoc(impl_->sourceUtf8, impl_->englishUi);
+    impl_->savedScrollRatio = -1.0;
+    impl_->sourceHash = hashUtf8Source(utf8);
+    impl_->sourceLen = utf8.size();
+    bool backedByProvider = false;
+    if (impl_->sourceProvider) {
+        const std::string_view live = impl_->sourceProvider();
+        if (live.size() == utf8.size() && hashUtf8Source(live) == impl_->sourceHash) {
+            backedByProvider = true;
+        }
+    }
+    if (backedByProvider) {
+        std::string().swap(impl_->fallbackSourceUtf8);
+    } else {
+        impl_->fallbackSourceUtf8.assign(utf8.data(), utf8.size());
+    }
+    impl_->parsed = parseMarkdownDoc(utf8, impl_->englishUi);
     impl_->astBlocksLoaded = !utf8.empty();
     impl_->selAnchor = {};
     impl_->selFocus = {};
@@ -6750,6 +7988,17 @@ void MarkdownPreview::setParsedMarkdown(std::string_view utf8, ParsedMarkdownDoc
     parsed.data.reset();
 }
 
+void MarkdownPreview::setSourceProvider(std::function<std::string_view()> provider) {
+    if (!impl_) return;
+    impl_->sourceProvider = std::move(provider);
+    if (impl_->sourceProvider && !impl_->fallbackSourceUtf8.empty()) {
+        const std::string_view live = impl_->sourceProvider();
+        if (live.size() == impl_->sourceLen && hashUtf8Source(live) == impl_->sourceHash) {
+            std::string().swap(impl_->fallbackSourceUtf8);
+        }
+    }
+}
+
 void MarkdownPreview::setLoadingPlaceholder(bool loading) {
     if (!impl_ || impl_->loadingPlaceholder == loading) return;
     impl_->loadingPlaceholder = loading;
@@ -6772,6 +8021,7 @@ void MarkdownPreview::setLoadingPlaceholder(bool loading) {
 void MarkdownPreview::setTheme(const MaterialPalette& palette) {
     if (!impl_) return;
     impl_->palette = palette;
+    impl_->clearSharedEffects();
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
@@ -6798,8 +8048,9 @@ void MarkdownPreview::setRequireOpaqueAlpha(bool require) {
 void MarkdownPreview::setEnglishUi(bool english) {
     if (!impl_ || impl_->englishUi == english) return;
     impl_->englishUi = english;
-    impl_->parsed = parseMarkdownDoc(impl_->sourceUtf8, impl_->englishUi);
-    impl_->astBlocksLoaded = !impl_->sourceUtf8.empty();
+    const std::string_view src = impl_->resolveSourceUtf8();
+    impl_->parsed = parseMarkdownDoc(src, impl_->englishUi);
+    impl_->astBlocksLoaded = !src.empty();
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
@@ -6827,6 +8078,8 @@ void MarkdownPreview::setFontSizePt(int pt) {
     const int clamped = std::clamp(pt, 9, 22);
     if (impl_->baseFontPt == clamped) return;
     impl_->baseFontPt = clamped;
+    impl_->textFormatPool.clear();
+    impl_->clearSharedEffects();
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
@@ -6840,6 +8093,7 @@ void MarkdownPreview::setFontSizePt(int pt) {
 void MarkdownPreview::setFonts(const ResolvedFonts& fonts) {
     if (!impl_ || impl_->fonts == fonts) return;
     impl_->fonts = fonts;
+    impl_->textFormatPool.clear();
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
@@ -6887,6 +8141,7 @@ float MarkdownPreview::viewportHeightPx() const {
 
 void MarkdownPreview::setScrollRatio(double ratio, bool animate) {
     if (!impl_) return;
+    impl_->savedScrollRatio = -1.0;
     impl_->syncLayoutAndScrollBar();
     const float maxS = impl_->maxScrollPx();
     const double target = std::clamp(ratio, 0.0, 1.0) * static_cast<double>(maxS);
@@ -6905,6 +8160,7 @@ void MarkdownPreview::setScrollRatio(double ratio, bool animate) {
 
 void MarkdownPreview::resetScroll() {
     if (!impl_) return;
+    impl_->savedScrollRatio = -1.0;
     impl_->cancelSmoothScroll();
     impl_->suppressScrollCb = true;
     impl_->setScrollYPx(0.0f, false);
@@ -6914,6 +8170,9 @@ void MarkdownPreview::resetScroll() {
 void MarkdownPreview::onDpiChanged() {
     if (!impl_ || !impl_->hwnd) return;
     impl_->cachedFrameIntervalMs = 0;
+    impl_->textFormatPool.clear();
+    impl_->roundRectGeomPool.clear();
+    impl_->clearSharedEffects();
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
     impl_->backbufferValid = false;
@@ -6923,7 +8182,7 @@ void MarkdownPreview::onDpiChanged() {
     InvalidateRect(impl_->hwnd, nullptr, FALSE);
 }
 
-void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget) {
+void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget, bool releaseDocCaches) {
     if (!impl_) return;
     impl_->backbuffer.reset();
     impl_->backbufferValid = false;
@@ -6936,6 +8195,53 @@ void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget) {
     impl_->lastPaintCommitted = false;
     if (releaseDeviceTarget) {
         impl_->discardDeviceResources();
+    }
+    if (releaseDocCaches) {
+        if (impl_->savedScrollRatio < 0.0 && !impl_->blocksDirty && !impl_->reflowDirty && impl_->maxScrollPx() > 0.5f) {
+            impl_->savedScrollRatio = std::clamp(
+                static_cast<double>(impl_->scrollYPx / impl_->maxScrollPx()), 0.0, 1.0);
+        }
+        impl_->cancelSmoothScroll();
+        if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+            KillTimer(impl_->hwnd, Impl::kLayoutEvictTimerId);
+        }
+        for (auto& st : impl_->mindmapStates) {
+            std::vector<ComPtr<ID2D1PathGeometry>>().swap(st.edgeGeoms);
+            std::vector<ComPtr<ID2D1PathGeometry>>().swap(st.nodeGeoms);
+            st.layout = {};
+            st.layoutDirty = true;
+            st.geomsDirty = true;
+        }
+        for (auto& st : impl_->flowchartStates) {
+            std::vector<ComPtr<ID2D1PathGeometry>>().swap(st.subgraphGeoms);
+            std::vector<ComPtr<ID2D1PathGeometry>>().swap(st.edgeGeoms);
+            std::vector<ComPtr<ID2D1PathGeometry>>().swap(st.arrowEndGeoms);
+            std::vector<ComPtr<ID2D1PathGeometry>>().swap(st.arrowStartGeoms);
+            std::vector<ComPtr<ID2D1PathGeometry>>().swap(st.edgeLabelGeoms);
+            std::vector<ComPtr<ID2D1PathGeometry>>().swap(st.nodeGeoms);
+            st.layout = {};
+            st.layoutDirty = true;
+            st.geomsDirty = true;
+        }
+        std::vector<LaidOutTextBox>().swap(impl_->textBoxes);
+        std::vector<PreparedBlock>().swap(impl_->preparedBlocks);
+        std::vector<VisualItem>().swap(impl_->visuals);
+        std::vector<CopyButtonHit>().swap(impl_->copyButtons);
+        std::vector<BlockAst>().swap(impl_->parsed.blocks);
+        impl_->parsed.quoteCallouts.clear();
+        impl_->parsed.quoteOuterListDepth.clear();
+        impl_->astBlocksLoaded = false;
+        impl_->textFormatPool.clear();
+        impl_->roundRectGeomPool.clear();
+        impl_->clearSharedEffects();
+        impl_->listNumFmt.reset();
+        impl_->codeLangFmt.reset();
+        impl_->copyBtnFmt.reset();
+        impl_->calloutTitleFmt.reset();
+        impl_->mindmapBadgeFmt.reset();
+        impl_->mindmapHintFmt.reset();
+        impl_->blocksDirty = true;
+        impl_->reflowDirty = true;
     }
 }
 
@@ -7105,38 +8411,31 @@ std::wstring formatWin32ErrorMsg(DWORD code, bool english) {
     return res;
 }
 
-bool writeBytesToFile(const std::wstring& path, const void* data, size_t size, bool english, std::wstring& errorOut) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        errorOut = formatWin32ErrorMsg(GetLastError(), english);
-        return false;
+struct ScopedModule {
+    HMODULE h = nullptr;
+    explicit ScopedModule(HMODULE mod = nullptr) : h(mod) {}
+    ~ScopedModule() {
+        if (h) FreeLibrary(h);
     }
+    ScopedModule(const ScopedModule&) = delete;
+    ScopedModule& operator=(const ScopedModule&) = delete;
+};
 
+using ShCreateMemStreamFn = IStream*(WINAPI*)(const BYTE*, UINT);
+
+bool writeAllToHandle(HANDLE file, const void* data, size_t size, DWORD& errOut) {
     const auto* ptr = static_cast<const uint8_t*>(data);
     size_t writtenTotal = 0;
     while (writtenTotal < size) {
         const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size - writtenTotal, 4u * 1024u * 1024u));
         DWORD written = 0;
         if (!WriteFile(file, ptr + writtenTotal, chunk, &written, nullptr) || written == 0) {
-            const DWORD err = GetLastError();
-            CloseHandle(file);
-            DeleteFileW(path.c_str());
-            errorOut = formatWin32ErrorMsg(err, english);
+            errOut = GetLastError();
             return false;
         }
         writtenTotal += written;
     }
-    FlushFileBuffers(file);
-    CloseHandle(file);
     return true;
-}
-
-bool validatePdfBuffer(const char* data, size_t size) {
-    if (!data || size < 128) return false;
-    if (std::memcmp(data, "%PDF-", 5) != 0) return false;
-    const size_t tailLen = std::min<size_t>(size, 128);
-    const std::string_view tail(data + (size - tailLen), tailLen);
-    return tail.find("%%EOF") != std::string_view::npos;
 }
 
 bool replaceFileAtomically(const std::wstring& tempPath, const std::wstring& targetPath, bool english, std::wstring& errorOut) {
@@ -7162,7 +8461,7 @@ bool replaceFileAtomically(const std::wstring& tempPath, const std::wstring& tar
 struct PdfExportHelper {
 // 智能分页算法：多轮迭代收敛每页截断位置，尽量避免腰斩图表/公式/代码块/表格行与单行文本，
 // 并将页尾无正文的孤立标题或 Callout 头部推至下一页顶部
-static std::vector<PdfPageSlice> computePdfPages(const MarkdownPreview::Impl& impl, float printableH, float scale) {
+static std::vector<PdfPageSlice> computePdfPages(MarkdownPreview::Impl& impl, float printableH, float scale) {
     std::vector<PdfPageSlice> pages;
     const float docH = std::max(1.0f, impl.contentHeightPx);
     const float minAdvance = 24.0f * scale;
@@ -7227,11 +8526,14 @@ static std::vector<PdfPageSlice> computePdfPages(const MarkdownPreview::Impl& im
 
                 case VisualItem::Kind::TextBoxRef: {
                     if (v.textBoxIndex >= impl.textBoxes.size()) break;
-                    const auto& tb = impl.textBoxes[v.textBoxIndex];
+                    auto& tb = impl.textBoxes[v.textBoxIndex];
                     if (tb.isTableCell) break;
                     if (v.isHeading && v.rect.top > curY + minAdvance && itemH <= printableH) {
                         splitY = std::min(splitY, v.rect.top);
                         break;
+                    }
+                    if (!tb.layout && tb.canEvict) {
+                        impl.ensureTextBoxLayout(tb);
                     }
                     if (!tb.layout) break;
                     UINT32 lineCount = 0;
@@ -7315,11 +8617,11 @@ static Fn loadSystemProc(HMODULE mod, const char* name) {
 }
 
 static bool hasMicrosoftPrintToPdfPrinter() {
-    static HMODULE winspool = LoadLibraryExW(L"winspool.drv", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    ScopedModule winspool{LoadLibraryExW(L"winspool.drv", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
     using OpenPrinterWFn = BOOL(WINAPI*)(LPWSTR, LPHANDLE, LPPRINTER_DEFAULTSW);
     using ClosePrinterFn = BOOL(WINAPI*)(HANDLE);
-    static const auto openPrinter = loadSystemProc<OpenPrinterWFn>(winspool, "OpenPrinterW");
-    static const auto closePrinter = loadSystemProc<ClosePrinterFn>(winspool, "ClosePrinter");
+    const auto openPrinter = loadSystemProc<OpenPrinterWFn>(winspool.h, "OpenPrinterW");
+    const auto closePrinter = loadSystemProc<ClosePrinterFn>(winspool.h, "ClosePrinter");
     if (!openPrinter || !closePrinter) return false;
 
     HANDLE printer = nullptr;
@@ -7330,7 +8632,7 @@ static bool hasMicrosoftPrintToPdfPrinter() {
     return true;
 }
 
-static ComPtr<IStream> createA4PrintTicketStream() {
+static ComPtr<IStream> createA4PrintTicketStream(ShCreateMemStreamFn createMemStream) {
     static constexpr char kTicket[] =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
         "<psf:PrintTicket xmlns:psf=\"http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework\" "
@@ -7348,7 +8650,9 @@ static ComPtr<IStream> createA4PrintTicketStream() {
         "</psf:Feature>"
         "</psf:PrintTicket>";
     ComPtr<IStream> st;
-    st.reset(SHCreateMemStream(reinterpret_cast<const BYTE*>(kTicket), static_cast<UINT>(sizeof(kTicket) - 1)));
+    if (createMemStream) {
+        st.reset(createMemStream(reinterpret_cast<const BYTE*>(kTicket), static_cast<UINT>(sizeof(kTicket) - 1)));
+    }
     return st;
 }
 
@@ -7370,7 +8674,7 @@ static void drawPdfPageFooter(
 }
 
 // PDF 导出主路径：基于 WARP D3D11 + Direct2D 1.1 ID2D1CommandList + ID2D1PrintControl，
-// 借由 Microsoft Print to PDF 输出到内存 IStream 生成可选中文本的矢量 PDF，再落盘至临时文件
+// 借由 Microsoft Print to PDF 输出到内存 IStream 后以 64 KB 栈缓冲流式落盘，全部 COM 对象在 DLL 卸载前释放
 static bool exportPdfViaD2DPrintControl(
     std::string_view utf8,
     const PdfExportOptions& options,
@@ -7388,213 +8692,289 @@ static bool exportPdfViaD2DPrintControl(
     constexpr float kPrintableW = kPageW - kMarginX * 2.0f;
     constexpr float kPrintableH = kPageH - kMarginTop - kMarginBottom;
 
-    static HMODULE d3d11Mod = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    static const auto createD3D11Device = loadSystemProc<PFN_D3D11_CREATE_DEVICE>(d3d11Mod, "D3D11CreateDevice");
+    // 先声明 ScopedModule，内层作用域结束时保证所有 D3D11/D2D1/WIC/IStream COM 接口全部 Release 后再 FreeLibrary
+    ScopedModule d3d11Mod{LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
+    ScopedModule shlwapiMod{LoadLibraryExW(L"shlwapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
+    const auto createD3D11Device = loadSystemProc<PFN_D3D11_CREATE_DEVICE>(d3d11Mod.h, "D3D11CreateDevice");
+    const auto createMemStream = loadSystemProc<ShCreateMemStreamFn>(shlwapiMod.h, "SHCreateMemStream");
     if (!createD3D11Device) return false;
 
-    ComPtr<ID3D11Device> d3dDevice;
-    const D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
-        D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_9_1,
-    };
-    HRESULT hr = createD3D11Device(
-        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-        d3dDevice.put(), nullptr, nullptr);
-    if (FAILED(hr) || !d3dDevice) return false;
-
-    ComPtr<IDXGIDevice> dxgiDevice;
-    hr = d3dDevice->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(dxgiDevice.put()));
-    if (FAILED(hr) || !dxgiDevice) return false;
-
-    ComPtr<ID2D1Factory1> d2dFactory1;
-    hr = createD2D1FactoryDynamic(
-        D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        __uuidof(ID2D1Factory1),
-        nullptr,
-        reinterpret_cast<void**>(d2dFactory1.put()));
-    if (FAILED(hr) || !d2dFactory1) return false;
-
-    ComPtr<ID2D1Device> d2dDevice;
-    hr = d2dFactory1->CreateDevice(dxgiDevice.get(), d2dDevice.put());
-    if (FAILED(hr) || !d2dDevice) return false;
-
-    ComPtr<ID2D1DeviceContext> d2dCtx;
-    hr = d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2dCtx.put());
-    if (FAILED(hr) || !d2dCtx) return false;
-
-    ComPtr<ID2D1SolidColorBrush> pdfBrush;
-    hr = d2dCtx->CreateSolidColorBrush(toD2dColor(printPalette.onSurface), pdfBrush.put());
-    if (FAILED(hr) || !pdfBrush) return false;
-
-    ComPtr<IWICImagingFactory> wicFactory;
-    hr = CoCreateInstance(
-        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-        __uuidof(IWICImagingFactory), reinterpret_cast<void**>(wicFactory.put()));
-    if (FAILED(hr) || !wicFactory) return false;
-
-    // Build headless preview layout sharing the exact same ID2D1Factory1 as the command list
-    MarkdownPreview::Impl layoutImpl;
-    layoutImpl.d2dFactory.reset(d2dFactory1.get());
-    d2dFactory1->AddRef();
-    layoutImpl.palette = printPalette;
-    layoutImpl.baseFontPt = std::clamp(options.baseFontPt, 9, 22);
-    layoutImpl.fonts = options.fonts;
-    layoutImpl.englishUi = options.englishUi;
-    layoutImpl.dpiOverride = 96;
-    layoutImpl.printMode = true;
-    layoutImpl.sourceUtf8.assign(utf8);
-    layoutImpl.parsed = parseMarkdownDoc(layoutImpl.sourceUtf8, layoutImpl.englishUi);
-    if (!layoutImpl.initFactories()) return false;
-    layoutImpl.reflowForWidth(static_cast<int>(std::lround(kPrintableW)), static_cast<int>(std::lround(kPrintableH)));
-
-    const auto pages = computePdfPages(layoutImpl, kPrintableH, 1.0f);
-    auto footerFmt = layoutImpl.createTextFormat(
-        layoutImpl.bodyEnFont(), 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    if (footerFmt) footerFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    // Use an in-memory IStream so the out-of-process Print Filter Pipeline never holds an exclusive file lock
-    ComPtr<IStream> outputStream;
-    hr = CreateStreamOnHGlobal(nullptr, TRUE, outputStream.put());
-    if (FAILED(hr) || !outputStream) return false;
-
-    ComPtr<IPrintDocumentPackageTargetFactory> targetFactory;
-    hr = CoCreateInstance(
-        kClsidPrintDocPkgFactory, nullptr, CLSCTX_INPROC_SERVER,
-        __uuidof(IPrintDocumentPackageTargetFactory), reinterpret_cast<void**>(targetFactory.put()));
-    if (FAILED(hr) || !targetFactory) return false;
-
-    auto jobTicket = createA4PrintTicketStream();
-    const std::wstring jobTitle = options.documentTitle.empty() ? L"Edit Markdown" : options.documentTitle;
-    ComPtr<IPrintDocumentPackageTarget> docTarget;
-    hr = targetFactory->CreateDocumentPackageTargetForPrintJob(
-        L"Microsoft Print to PDF",
-        jobTitle.c_str(),
-        outputStream.get(),
-        jobTicket.get(),
-        docTarget.put());
-    if (FAILED(hr) || !docTarget) return false;
-
-    // Hook package completion event so we wait deterministically until the print filter finishes writing
-    ComPtr<PrintPackageStatusSink> statusSink;
-    statusSink.reset(new PrintPackageStatusSink());
-    ComPtr<IConnectionPoint> connPoint;
-    DWORD connCookie = 0;
+    bool ok = false;
     {
-        ComPtr<IConnectionPointContainer> cpc;
-        if (SUCCEEDED(docTarget->QueryInterface(__uuidof(IConnectionPointContainer), reinterpret_cast<void**>(cpc.put()))) && cpc) {
-            if (SUCCEEDED(cpc->FindConnectionPoint(__uuidof(IPrintDocumentPackageStatusEvent), connPoint.put())) && connPoint) {
-                connPoint->Advise(static_cast<IPrintDocumentPackageStatusEvent*>(statusSink.get()), &connCookie);
+        ComPtr<ID3D11Device> d3dDevice;
+        const D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+            D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_9_1,
+        };
+        HRESULT hr = createD3D11Device(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+            d3dDevice.put(), nullptr, nullptr);
+        if (FAILED(hr) || !d3dDevice) return false;
+
+        ComPtr<IDXGIDevice> dxgiDevice;
+        hr = d3dDevice->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(dxgiDevice.put()));
+        if (FAILED(hr) || !dxgiDevice) return false;
+
+        ComPtr<ID2D1Factory1> d2dFactory1;
+        hr = createD2D1FactoryDynamic(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            __uuidof(ID2D1Factory1),
+            nullptr,
+            reinterpret_cast<void**>(d2dFactory1.put()));
+        if (FAILED(hr) || !d2dFactory1) return false;
+
+        ComPtr<ID2D1Device> d2dDevice;
+        hr = d2dFactory1->CreateDevice(dxgiDevice.get(), d2dDevice.put());
+        if (FAILED(hr) || !d2dDevice) return false;
+
+        ComPtr<ID2D1DeviceContext> d2dCtx;
+        hr = d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2dCtx.put());
+        if (FAILED(hr) || !d2dCtx) return false;
+
+        ComPtr<ID2D1SolidColorBrush> pdfBrush;
+        hr = d2dCtx->CreateSolidColorBrush(toD2dColor(printPalette.onSurface), pdfBrush.put());
+        if (FAILED(hr) || !pdfBrush) return false;
+
+        ComPtr<IWICImagingFactory> wicFactory;
+        hr = CoCreateInstance(
+            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            __uuidof(IWICImagingFactory), reinterpret_cast<void**>(wicFactory.put()));
+        if (FAILED(hr) || !wicFactory) return false;
+
+        // Build headless preview layout sharing the exact same ID2D1Factory1 as the command list
+        MarkdownPreview::Impl layoutImpl;
+        layoutImpl.d2dFactory.reset(d2dFactory1.get());
+        d2dFactory1->AddRef();
+        layoutImpl.palette = printPalette;
+        layoutImpl.baseFontPt = std::clamp(options.baseFontPt, 9, 22);
+        layoutImpl.fonts = options.fonts;
+        layoutImpl.englishUi = options.englishUi;
+        layoutImpl.dpiOverride = 96;
+        layoutImpl.printMode = true;
+        layoutImpl.sourceHash = hashUtf8Source(utf8);
+        layoutImpl.sourceLen = utf8.size();
+        layoutImpl.parsed = parseMarkdownDoc(utf8, layoutImpl.englishUi);
+        layoutImpl.astBlocksLoaded = !utf8.empty();
+        if (!layoutImpl.initFactories()) return false;
+        layoutImpl.reflowForWidth(static_cast<int>(std::lround(kPrintableW)), static_cast<int>(std::lround(kPrintableH)));
+
+        const auto pages = computePdfPages(layoutImpl, kPrintableH, 1.0f);
+        auto footerFmt = layoutImpl.createTextFormat(
+            layoutImpl.bodyEnFont(), 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER, true, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        // Use an in-memory IStream so the out-of-process Print Filter Pipeline never holds an exclusive file lock
+        ComPtr<IStream> outputStream;
+        hr = CreateStreamOnHGlobal(nullptr, TRUE, outputStream.put());
+        if (FAILED(hr) || !outputStream) return false;
+
+        ComPtr<IPrintDocumentPackageTargetFactory> targetFactory;
+        hr = CoCreateInstance(
+            kClsidPrintDocPkgFactory, nullptr, CLSCTX_INPROC_SERVER,
+            __uuidof(IPrintDocumentPackageTargetFactory), reinterpret_cast<void**>(targetFactory.put()));
+        if (FAILED(hr) || !targetFactory) return false;
+
+        auto jobTicket = createA4PrintTicketStream(createMemStream);
+        const std::wstring jobTitle = options.documentTitle.empty() ? L"Edit Markdown" : options.documentTitle;
+        ComPtr<IPrintDocumentPackageTarget> docTarget;
+        hr = targetFactory->CreateDocumentPackageTargetForPrintJob(
+            L"Microsoft Print to PDF",
+            jobTitle.c_str(),
+            outputStream.get(),
+            jobTicket.get(),
+            docTarget.put());
+        if (FAILED(hr) || !docTarget) return false;
+
+        // Hook package completion event so we wait deterministically until the print filter finishes writing
+        ComPtr<PrintPackageStatusSink> statusSink;
+        statusSink.reset(new PrintPackageStatusSink());
+        ComPtr<IConnectionPoint> connPoint;
+        DWORD connCookie = 0;
+        {
+            ComPtr<IConnectionPointContainer> cpc;
+            if (SUCCEEDED(docTarget->QueryInterface(__uuidof(IConnectionPointContainer), reinterpret_cast<void**>(cpc.put()))) && cpc) {
+                if (SUCCEEDED(cpc->FindConnectionPoint(__uuidof(IPrintDocumentPackageStatusEvent), connPoint.put())) && connPoint) {
+                    connPoint->Advise(static_cast<IPrintDocumentPackageStatusEvent*>(statusSink.get()), &connCookie);
+                }
             }
         }
-    }
 
-    D2D1_PRINT_CONTROL_PROPERTIES printProps{};
-    printProps.fontSubset = D2D1_PRINT_FONT_SUBSET_MODE_DEFAULT;
-    printProps.rasterDPI = 150.0f;
-    printProps.colorSpace = D2D1_COLOR_SPACE_SRGB;
+        D2D1_PRINT_CONTROL_PROPERTIES printProps{};
+        printProps.fontSubset = D2D1_PRINT_FONT_SUBSET_MODE_DEFAULT;
+        printProps.rasterDPI = 150.0f;
+        printProps.colorSpace = D2D1_COLOR_SPACE_SRGB;
 
-    ComPtr<ID2D1PrintControl> printControl;
-    hr = d2dDevice->CreatePrintControl(wicFactory.get(), docTarget.get(), &printProps, printControl.put());
-    if (FAILED(hr) || !printControl) {
+        ComPtr<ID2D1PrintControl> printControl;
+        hr = d2dDevice->CreatePrintControl(wicFactory.get(), docTarget.get(), &printProps, printControl.put());
+        if (FAILED(hr) || !printControl) {
+            if (connPoint && connCookie) connPoint->Unadvise(connCookie);
+            return false;
+        }
+
+        bool allPagesOk = true;
+        for (size_t pi = 0; pi < pages.size(); ++pi) {
+            const auto& pg = pages[pi];
+            ComPtr<ID2D1CommandList> cmdList;
+            hr = d2dCtx->CreateCommandList(cmdList.put());
+            if (FAILED(hr) || !cmdList) {
+                allPagesOk = false;
+                break;
+            }
+
+            d2dCtx->SetTarget(cmdList.get());
+            d2dCtx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            d2dCtx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            d2dCtx->BeginDraw();
+            d2dCtx->SetTransform(identityMatrix());
+
+            // Solid pure white page background
+            pdfBrush->SetColor(D2D1_COLOR_F{1.0f, 1.0f, 1.0f, 1.0f});
+            const D2D1_RECT_F fullPage = makeRectF(0.0f, 0.0f, kPageW, kPageH);
+            d2dCtx->FillRectangle(&fullPage, pdfBrush.get());
+
+            // Clipped printable slice
+            const float sliceH = std::max(1.0f, std::min(kPrintableH, pg.endY - pg.startY));
+            const D2D1_RECT_F clipRc = makeRectF(kMarginX, kMarginTop, kPageW - kMarginX, kMarginTop + sliceH);
+            d2dCtx->PushAxisAlignedClip(&clipRc, D2D1_ANTIALIAS_MODE_ALIASED);
+
+            D2D1_MATRIX_3X2_F pageMat = identityMatrix();
+            pageMat._31 = kMarginX;
+            pageMat._32 = kMarginTop - pg.startY;
+            d2dCtx->SetTransform(pageMat);
+
+            layoutImpl.drawVisualsToTarget(d2dCtx.get(), pdfBrush.get(), 1.0f,
+                pg.startY - 24.0f, pg.endY + 24.0f, true);
+
+            d2dCtx->SetTransform(identityMatrix());
+            d2dCtx->PopAxisAlignedClip();
+
+            drawPdfPageFooter(d2dCtx.get(), pdfBrush.get(), footerFmt.get(),
+                printPalette.onSurfaceVariant, kPageW, kPageH - kMarginBottom + 16.0f, kPageH - 18.0f,
+                pi, pages.size());
+
+            hr = d2dCtx->EndDraw();
+            d2dCtx->SetTarget(nullptr);
+            if (FAILED(hr) || FAILED(cmdList->Close())) {
+                allPagesOk = false;
+                break;
+            }
+
+            auto pageTicket = createA4PrintTicketStream(createMemStream);
+            hr = printControl->AddPage(cmdList.get(), D2D1_SIZE_F{kPageW, kPageH}, pageTicket.get());
+            if (FAILED(hr)) {
+                allPagesOk = false;
+                break;
+            }
+        }
+
+        const HRESULT closeHr = printControl->Close();
+        printControl.reset();
+
+        if (allPagesOk && SUCCEEDED(closeHr) && connPoint && connCookie && statusSink->eventHandle()) {
+            HANDLE h = statusSink->eventHandle();
+            DWORD waitIdx = 0;
+            const HRESULT waitHr = CoWaitForMultipleHandles(0, 20000, 1, &h, &waitIdx);
+            if (FAILED(waitHr) ||
+                statusSink->completion() != PrintDocumentPackageCompletion_Completed) {
+                allPagesOk = false;
+            }
+        }
+
         if (connPoint && connCookie) connPoint->Unadvise(connCookie);
-        return false;
-    }
+        docTarget.reset();
+        jobTicket.reset();
 
-    bool allPagesOk = true;
-    for (size_t pi = 0; pi < pages.size(); ++pi) {
-        const auto& pg = pages[pi];
-        ComPtr<ID2D1CommandList> cmdList;
-        hr = d2dCtx->CreateCommandList(cmdList.put());
-        if (FAILED(hr) || !cmdList) {
-            allPagesOk = false;
-            break;
+        if (allPagesOk && SUCCEEDED(closeHr)) {
+            STATSTG stat{};
+            if (SUCCEEDED(outputStream->Stat(&stat, STATFLAG_NONAME)) &&
+                stat.cbSize.QuadPart >= 128 && stat.cbSize.QuadPart <= 256ll * 1024 * 1024) {
+                const uint64_t totalBytes = static_cast<uint64_t>(stat.cbSize.QuadPart);
+                LARGE_INTEGER zero{};
+                outputStream->Seek(zero, STREAM_SEEK_SET, nullptr);
+
+                HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file != INVALID_HANDLE_VALUE) {
+                    char buf[65536];
+                    char head[5]{};
+                    size_t headFilled = 0;
+                    char tail[128]{};
+                    size_t tailLen = 0;
+                    uint64_t totalRead = 0;
+                    bool streamOk = true;
+                    DWORD writeErr = ERROR_SUCCESS;
+
+                    while (totalRead < totalBytes) {
+                        const ULONG toRead = static_cast<ULONG>(std::min<uint64_t>(sizeof(buf), totalBytes - totalRead));
+                        ULONG bytesRead = 0;
+                        const HRESULT rhr = outputStream->Read(buf, toRead, &bytesRead);
+                        if (FAILED(rhr) || bytesRead == 0) {
+                            streamOk = false;
+                            break;
+                        }
+                        if (headFilled < sizeof(head)) {
+                            const size_t take = std::min<size_t>(sizeof(head) - headFilled, bytesRead);
+                            std::memcpy(head + headFilled, buf, take);
+                            headFilled += take;
+                        }
+                        if (bytesRead >= sizeof(tail)) {
+                            std::memcpy(tail, buf + (bytesRead - sizeof(tail)), sizeof(tail));
+                            tailLen = sizeof(tail);
+                        } else {
+                            const size_t keep = std::min(tailLen, sizeof(tail) - bytesRead);
+                            if (keep > 0) {
+                                std::memmove(tail, tail + (tailLen - keep), keep);
+                            }
+                            std::memcpy(tail + keep, buf, bytesRead);
+                            tailLen = keep + bytesRead;
+                        }
+                        if (!writeAllToHandle(file, buf, bytesRead, writeErr)) {
+                            streamOk = false;
+                            errorOut = formatWin32ErrorMsg(writeErr, options.englishUi);
+                            break;
+                        }
+                        totalRead += bytesRead;
+                    }
+                    if (streamOk) {
+                        FlushFileBuffers(file);
+                    }
+                    CloseHandle(file);
+                    const bool validPdf = streamOk &&
+                        totalRead == totalBytes &&
+                        headFilled == 5 && std::memcmp(head, "%PDF-", 5) == 0 &&
+                        std::string_view(tail, tailLen).find("%%EOF") != std::string_view::npos;
+                    if (!validPdf) {
+                        DeleteFileW(tempPath.c_str());
+                    } else {
+                        ok = true;
+                    }
+                } else {
+                    errorOut = formatWin32ErrorMsg(GetLastError(), options.englishUi);
+                }
+            }
         }
-
-        d2dCtx->SetTarget(cmdList.get());
-        d2dCtx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        d2dCtx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        d2dCtx->BeginDraw();
-        d2dCtx->SetTransform(identityMatrix());
-
-        // Solid pure white page background
-        pdfBrush->SetColor(D2D1_COLOR_F{1.0f, 1.0f, 1.0f, 1.0f});
-        const D2D1_RECT_F fullPage = makeRectF(0.0f, 0.0f, kPageW, kPageH);
-        d2dCtx->FillRectangle(&fullPage, pdfBrush.get());
-
-        // Clipped printable slice
-        const float sliceH = std::max(1.0f, std::min(kPrintableH, pg.endY - pg.startY));
-        const D2D1_RECT_F clipRc = makeRectF(kMarginX, kMarginTop, kPageW - kMarginX, kMarginTop + sliceH);
-        d2dCtx->PushAxisAlignedClip(&clipRc, D2D1_ANTIALIAS_MODE_ALIASED);
-
-        D2D1_MATRIX_3X2_F pageMat = identityMatrix();
-        pageMat._31 = kMarginX;
-        pageMat._32 = kMarginTop - pg.startY;
-        d2dCtx->SetTransform(pageMat);
-
-        layoutImpl.drawVisualsToTarget(d2dCtx.get(), pdfBrush.get(), 1.0f,
-            pg.startY - 24.0f, pg.endY + 24.0f, true);
-
-        d2dCtx->SetTransform(identityMatrix());
-        d2dCtx->PopAxisAlignedClip();
-
-        drawPdfPageFooter(d2dCtx.get(), pdfBrush.get(), footerFmt.get(),
-            printPalette.onSurfaceVariant, kPageW, kPageH - kMarginBottom + 16.0f, kPageH - 18.0f,
-            pi, pages.size());
-
-        hr = d2dCtx->EndDraw();
-        d2dCtx->SetTarget(nullptr);
-        if (FAILED(hr) || FAILED(cmdList->Close())) {
-            allPagesOk = false;
-            break;
-        }
-
-        auto pageTicket = createA4PrintTicketStream();
-        hr = printControl->AddPage(cmdList.get(), D2D1_SIZE_F{kPageW, kPageH}, pageTicket.get());
-        if (FAILED(hr)) {
-            allPagesOk = false;
-            break;
-        }
+        // 显式按逆序释放 D2D/D3D/WIC COM 对象，确保在 d3d11Mod / shlwapiMod 析构 FreeLibrary 前引用归零
+        printControl.reset();
+        docTarget.reset();
+        connPoint.reset();
+        statusSink.reset();
+        targetFactory.reset();
+        outputStream.reset();
+        footerFmt.reset();
+        layoutImpl.discardDeviceResources();
+        layoutImpl.d2dFactory.reset();
+        wicFactory.reset();
+        pdfBrush.reset();
+        d2dCtx.reset();
+        d2dDevice.reset();
+        d2dFactory1.reset();
+        dxgiDevice.reset();
+        d3dDevice.reset();
     }
-
-    const HRESULT closeHr = printControl->Close();
-    printControl.reset();
-
-    if (allPagesOk && SUCCEEDED(closeHr) && connPoint && connCookie && statusSink->eventHandle()) {
-        HANDLE h = statusSink->eventHandle();
-        DWORD waitIdx = 0;
-        const HRESULT waitHr = CoWaitForMultipleHandles(0, 20000, 1, &h, &waitIdx);
-        if (FAILED(waitHr) ||
-            statusSink->completion() != PrintDocumentPackageCompletion_Completed) {
-            allPagesOk = false;
-        }
-    }
-
-    if (connPoint && connCookie) connPoint->Unadvise(connCookie);
-    docTarget.reset();
-
-    if (!allPagesOk || FAILED(closeHr)) {
-        return false;
-    }
-
-    STATSTG stat{};
-    if (FAILED(outputStream->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.QuadPart < 128 ||
-        stat.cbSize.QuadPart > 256ll * 1024 * 1024) {
-        return false;
-    }
-    const size_t totalBytes = static_cast<size_t>(stat.cbSize.QuadPart);
-    std::vector<char> pdfBytes(totalBytes);
-    LARGE_INTEGER zero{};
-    outputStream->Seek(zero, STREAM_SEEK_SET, nullptr);
-    ULONG bytesRead = 0;
-    if (FAILED(outputStream->Read(pdfBytes.data(), static_cast<ULONG>(totalBytes), &bytesRead)) ||
-        bytesRead != totalBytes || !validatePdfBuffer(pdfBytes.data(), totalBytes)) {
-        return false;
-    }
-
-    return writeBytesToFile(tempPath, pdfBytes.data(), pdfBytes.size(), options.englishUi, errorOut);
+    return ok;
 }
 
 static bool encodeBgraToJpeg(
@@ -7608,8 +8988,7 @@ static bool encodeBgraToJpeg(
     if (!wic || !bgraBits || width <= 0 || height <= 0 || strideBytes < width * 4) return false;
 
     ComPtr<IStream> memStream;
-    memStream.reset(SHCreateMemStream(nullptr, 0));
-    if (!memStream) return false;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, memStream.put())) || !memStream) return false;
 
     ComPtr<IWICBitmapEncoder> encoder;
     if (FAILED(wic->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, encoder.put())) || !encoder) return false;
@@ -7668,106 +9047,8 @@ static bool encodeBgraToJpeg(
     return true;
 }
 
-// 将多页 JPEG 图像流手动封装为标准 A4 尺寸的多页 PDF 1.4 文件（构建对象表与 xref 索引）
-static bool writeJpegPagesPdf(
-    const std::wstring& path,
-    const std::vector<std::vector<uint8_t>>& pageJpegs,
-    int imgW,
-    int imgH,
-    bool english,
-    std::wstring& errorOut) {
-    if (pageJpegs.empty()) return false;
-
-    std::string pdf;
-    size_t estSize = 4096;
-    for (const auto& j : pageJpegs) estSize += j.size() + 512;
-    pdf.reserve(estSize);
-
-    // Header + binary marker comment
-    pdf += "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
-
-    const size_t n = pageJpegs.size();
-    // Object IDs: 1 = Catalog, 2 = Pages, then per page i:
-    //   imgObj = 3 + i * 3, contentObj = 4 + i * 3, pageObj = 5 + i * 3
-    const size_t totalObjs = 2 + n * 3;
-    std::vector<size_t> offsets(totalObjs + 1, 0);
-
-    auto beginObj = [&](size_t id) {
-        offsets[id] = pdf.size();
-        pdf += std::to_string(id) + " 0 obj\n";
-    };
-
-    beginObj(1);
-    pdf += "<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
-
-    beginObj(2);
-    pdf += "<< /Type /Pages /Count " + std::to_string(n) + " /Kids [";
-    for (size_t i = 0; i < n; ++i) {
-        if (i > 0) pdf += ' ';
-        pdf += std::to_string(5 + i * 3) + " 0 R";
-    }
-    pdf += "] >>\nendobj\n";
-
-    for (size_t i = 0; i < n; ++i) {
-        const size_t imgId = 3 + i * 3;
-        const size_t contentId = 4 + i * 3;
-        const size_t pageId = 5 + i * 3;
-        const auto& jpg = pageJpegs[i];
-
-        beginObj(imgId);
-        pdf += "<< /Type /XObject /Subtype /Image /Width " + std::to_string(imgW) +
-               " /Height " + std::to_string(imgH) +
-               " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " +
-               std::to_string(jpg.size()) + " >>\nstream\n";
-        pdf.append(reinterpret_cast<const char*>(jpg.data()), jpg.size());
-        pdf += "\nendstream\nendobj\n";
-
-        const std::string content = "q\n595.28 0 0 841.89 0 0 cm\n/Im0 Do\nQ\n";
-        beginObj(contentId);
-        pdf += "<< /Length " + std::to_string(content.size()) + " >>\nstream\n" + content + "endstream\nendobj\n";
-
-        beginObj(pageId);
-        pdf += "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] "
-               "/Resources << /XObject << /Im0 " + std::to_string(imgId) + " 0 R >> >> "
-               "/Contents " + std::to_string(contentId) + " 0 R >>\nendobj\n";
-    }
-
-    const size_t xrefPos = pdf.size();
-    pdf += "xref\n0 " + std::to_string(totalObjs + 1) + "\n";
-    pdf += "0000000000 65535 f \n";
-    for (size_t id = 1; id <= totalObjs; ++id) {
-        char entry[32]{};
-        std::snprintf(entry, sizeof(entry), "%010zu 00000 n \n", offsets[id]);
-        pdf += entry;
-    }
-    pdf += "trailer\n<< /Size " + std::to_string(totalObjs + 1) + " /Root 1 0 R >>\nstartxref\n" +
-           std::to_string(xrefPos) + "\n%%EOF\n";
-
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        errorOut = formatWin32ErrorMsg(GetLastError(), english);
-        return false;
-    }
-
-    size_t writtenTotal = 0;
-    while (writtenTotal < pdf.size()) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(pdf.size() - writtenTotal, 4u * 1024u * 1024u));
-        DWORD written = 0;
-        if (!WriteFile(file, pdf.data() + writtenTotal, chunk, &written, nullptr) || written == 0) {
-            const DWORD err = GetLastError();
-            CloseHandle(file);
-            DeleteFileW(path.c_str());
-            errorOut = formatWin32ErrorMsg(err, english);
-            return false;
-        }
-        writtenTotal += written;
-    }
-    FlushFileBuffers(file);
-    CloseHandle(file);
-    return true;
-}
-
-// PDF 导出降级路径：不依赖系统虚拟打印机，以 192 DPI 离屏渲染各页并经 WIC 编码为 JPEG 写入多页 PDF
+// PDF 导出降级路径：不依赖系统虚拟打印机，逐页 192 DPI 离屏渲染并流式直写 PDF 1.4 文件，
+// 仅保留各 PDF 对象偏移表，内存峰值稳定在 O(单页)
 static bool exportPdfViaWicJpegFallback(
     std::string_view utf8,
     const PdfExportOptions& options,
@@ -7800,8 +9081,10 @@ static bool exportPdfViaWicJpegFallback(
     impl.englishUi = options.englishUi;
     impl.dpiOverride = kDpi;
     impl.printMode = true;
-    impl.sourceUtf8.assign(utf8);
-    impl.parsed = parseMarkdownDoc(impl.sourceUtf8, impl.englishUi);
+    impl.sourceHash = hashUtf8Source(utf8);
+    impl.sourceLen = utf8.size();
+    impl.parsed = parseMarkdownDoc(utf8, impl.englishUi);
+    impl.astBlocksLoaded = !utf8.empty();
     if (!impl.ensureDeviceResources()) {
         errorOut = options.englishUi ? L"Failed to initialize Direct2D renderer."
                                      : L"\u65E0\u6CD5\u521D\u59CB\u5316 Direct2D \u6E32\u67D3\u5F15\u64CE\u3002";
@@ -7810,10 +9093,11 @@ static bool exportPdfViaWicJpegFallback(
     impl.reflowForWidth(static_cast<int>(std::lround(kPrintableW)), static_cast<int>(std::lround(kPrintableH)));
 
     const auto pages = computePdfPages(impl, kPrintableH, kScale);
+    if (pages.empty()) return false;
     auto footerFmt = impl.createTextFormat(
         impl.bodyEnFont(), 10.5f * kScale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_TEXT_ALIGNMENT_CENTER, true);
-    if (footerFmt) footerFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        DWRITE_TEXT_ALIGNMENT_CENTER, true, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     HDC screenDc = GetDC(nullptr);
     HDC memDc = impl.backbuffer.ensure(screenDc, kPageW, kPageH);
@@ -7824,16 +9108,63 @@ static bool exportPdfViaWicJpegFallback(
         return false;
     }
 
-    std::vector<std::vector<uint8_t>> pageJpegs;
-    pageJpegs.reserve(pages.size());
+    HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        errorOut = formatWin32ErrorMsg(GetLastError(), options.englishUi);
+        return false;
+    }
 
+    uint64_t fileOffset = 0;
+    auto writeRaw = [&](const void* data, size_t len) -> bool {
+        DWORD err = ERROR_SUCCESS;
+        if (!writeAllToHandle(file, data, len, err)) {
+            errorOut = formatWin32ErrorMsg(err, options.englishUi);
+            return false;
+        }
+        fileOffset += len;
+        return true;
+    };
+    auto writeStr = [&](std::string_view sv) -> bool {
+        return sv.empty() || writeRaw(sv.data(), sv.size());
+    };
+    auto failAndClose = [&]() -> bool {
+        CloseHandle(file);
+        DeleteFileW(tempPath.c_str());
+        return false;
+    };
+
+    const size_t n = pages.size();
+    const size_t totalObjs = 2 + n * 3;
+    std::vector<uint64_t> objOffsets(totalObjs + 1, 0);
+
+    auto beginObj = [&](size_t id) -> bool {
+        objOffsets[id] = fileOffset;
+        const std::string hdr = std::to_string(id) + " 0 obj\n";
+        return writeStr(hdr);
+    };
+
+    if (!writeStr("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")) return failAndClose();
+    if (!beginObj(1) || !writeStr("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")) return failAndClose();
+
+    std::string pagesObj = "<< /Type /Pages /Count " + std::to_string(n) + " /Kids [";
+    for (size_t i = 0; i < n; ++i) {
+        if (i > 0) pagesObj += ' ';
+        pagesObj += std::to_string(5 + i * 3) + " 0 R";
+    }
+    pagesObj += "] >>\nendobj\n";
+    if (!beginObj(2) || !writeStr(pagesObj)) return failAndClose();
+
+    std::vector<uint8_t> jpg;
+    const std::string content = "q\n595.28 0 0 841.89 0 0 cm\n/Im0 Do\nQ\n";
     const RECT bindRect{0, 0, kPageW, kPageH};
-    for (size_t pi = 0; pi < pages.size(); ++pi) {
+
+    for (size_t pi = 0; pi < n; ++pi) {
         const auto& pg = pages[pi];
         if (FAILED(impl.dcTarget->BindDC(memDc, &bindRect))) {
             errorOut = options.englishUi ? L"Failed to bind Direct2D render target."
                                          : L"\u65E0\u6CD5\u7ED1\u5B9A Direct2D \u6E32\u67D3\u76EE\u6807\u3002";
-            return false;
+            return failAndClose();
         }
 
         impl.dcTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -7860,30 +9191,69 @@ static bool exportPdfViaWicJpegFallback(
             printPalette.onSurfaceVariant, static_cast<float>(kPageW),
             static_cast<float>(kPageH) - kMarginBottom + 16.0f * kScale,
             static_cast<float>(kPageH) - 18.0f * kScale,
-            pi, pages.size());
+            pi, n);
 
         if (FAILED(impl.dcTarget->EndDraw())) {
             errorOut = options.englishUi ? L"Direct2D failed while rendering PDF page."
                                          : L"\u6E32\u67D3 PDF \u9875\u9762\u65F6\u53D1\u751F Direct2D \u9519\u8BEF\u3002";
-            return false;
+            return failAndClose();
         }
         GdiFlush();
 
-        std::vector<uint8_t> jpg;
         if (!encodeBgraToJpeg(wicFactory.get(), impl.backbuffer.bits(), kPageW, kPageH, impl.backbuffer.strideBytes(), jpg)) {
             errorOut = options.englishUi ? L"Failed to encode PDF page image."
                                          : L"\u7F16\u7801 PDF \u9875\u9762\u56FE\u50CF\u5931\u8D25\u3002";
-            return false;
+            return failAndClose();
         }
-        pageJpegs.push_back(std::move(jpg));
+
+        const size_t imgId = 3 + pi * 3;
+        const size_t contentId = 4 + pi * 3;
+        const size_t pageId = 5 + pi * 3;
+
+        const std::string imgDict =
+            "<< /Type /XObject /Subtype /Image /Width " + std::to_string(kPageW) +
+            " /Height " + std::to_string(kPageH) +
+            " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " +
+            std::to_string(jpg.size()) + " >>\nstream\n";
+        if (!beginObj(imgId) || !writeStr(imgDict) ||
+            !writeRaw(jpg.data(), jpg.size()) || !writeStr("\nendstream\nendobj\n")) {
+            return failAndClose();
+        }
+        jpg.clear();
+
+        const std::string contentObj =
+            "<< /Length " + std::to_string(content.size()) + " >>\nstream\n" + content + "endstream\nendobj\n";
+        if (!beginObj(contentId) || !writeStr(contentObj)) return failAndClose();
+
+        const std::string pageObj =
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] "
+            "/Resources << /XObject << /Im0 " + std::to_string(imgId) + " 0 R >> >> "
+            "/Contents " + std::to_string(contentId) + " 0 R >>\nendobj\n";
+        if (!beginObj(pageId) || !writeStr(pageObj)) return failAndClose();
     }
 
-    return writeJpegPagesPdf(tempPath, pageJpegs, kPageW, kPageH, options.englishUi, errorOut);
+    const uint64_t xrefPos = fileOffset;
+    std::string trailer;
+    trailer.reserve(64 + totalObjs * 22);
+    trailer += "xref\n0 " + std::to_string(totalObjs + 1) + "\n";
+    trailer += "0000000000 65535 f \n";
+    for (size_t id = 1; id <= totalObjs; ++id) {
+        char entry[32]{};
+        std::snprintf(entry, sizeof(entry), "%010llu 00000 n \n", static_cast<unsigned long long>(objOffsets[id]));
+        trailer += entry;
+    }
+    trailer += "trailer\n<< /Size " + std::to_string(totalObjs + 1) + " /Root 1 0 R >>\nstartxref\n" +
+               std::to_string(xrefPos) + "\n%%EOF\n";
+    if (!writeStr(trailer)) return failAndClose();
+
+    FlushFileBuffers(file);
+    CloseHandle(file);
+    return true;
 }
 }; // struct PdfExportHelper
 
 // 将 Markdown 文档导出为 A4 浅色白纸版 PDF：优先走原生 Direct2D 矢量打印路径，
-// 失败时自动回退至 192 DPI JPEG PDF 写入器，最终通过原子替换写入目标路径避免半成品文件
+// 失败时自动回退至 192 DPI JPEG PDF 写入器，最终通过原子替换写入目标路径并回收瞬态内存
 bool exportMarkdownToPdf(std::string_view utf8, const PdfExportOptions& options, std::wstring& errorOut) {
     errorOut.clear();
     if (options.outputPath.empty()) {
@@ -7899,23 +9269,27 @@ bool exportMarkdownToPdf(std::string_view utf8, const PdfExportOptions& options,
     const std::wstring tempPath = options.outputPath + L".pdf.tmp";
     DeleteFileW(tempPath.c_str());
 
+    bool exported = false;
     // 1. Primary path: Native Direct2D 1.1 vector printing via Microsoft Print to PDF (selectable text & crisp vectors)
     std::wstring primaryErr;
     if (PdfExportHelper::exportPdfViaD2DPrintControl(utf8, options, printPalette, tempPath, primaryErr)) {
-        return replaceFileAtomically(tempPath, options.outputPath, options.englishUi, errorOut);
+        exported = replaceFileAtomically(tempPath, options.outputPath, options.englishUi, errorOut);
+    } else {
+        // 2. Automatic fallback: Zero-dependency high-DPI (192 DPI) multi-page PDF 1.4 writer
+        DeleteFileW(tempPath.c_str());
+        if (PdfExportHelper::exportPdfViaWicJpegFallback(utf8, options, printPalette, tempPath, errorOut)) {
+            exported = replaceFileAtomically(tempPath, options.outputPath, options.englishUi, errorOut);
+        } else {
+            DeleteFileW(tempPath.c_str());
+            if (errorOut.empty()) {
+                errorOut = options.englishUi ? L"Failed to export PDF document." : L"\u5BFC\u51FA PDF \u6587\u6863\u5931\u8D25\u3002";
+            }
+        }
     }
 
-    // 2. Automatic fallback: Zero-dependency high-DPI (192 DPI) multi-page PDF 1.4 writer
-    DeleteFileW(tempPath.c_str());
-    if (PdfExportHelper::exportPdfViaWicJpegFallback(utf8, options, printPalette, tempPath, errorOut)) {
-        return replaceFileAtomically(tempPath, options.outputPath, options.englishUi, errorOut);
-    }
-
-    DeleteFileW(tempPath.c_str());
-    if (errorOut.empty()) {
-        errorOut = options.englishUi ? L"Failed to export PDF document." : L"\u5BFC\u51FA PDF \u6587\u6863\u5931\u8D25\u3002";
-    }
-    return false;
+    HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    return exported;
 }
 
 } // namespace moying

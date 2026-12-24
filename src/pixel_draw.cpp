@@ -553,6 +553,37 @@ CachedBuffer::~CachedBuffer() {
     reset();
 }
 
+CachedBuffer::CachedBuffer(CachedBuffer&& other) noexcept {
+    swap(other);
+}
+
+CachedBuffer& CachedBuffer::operator=(CachedBuffer&& other) noexcept {
+    if (this != &other) {
+        reset();
+        swap(other);
+    }
+    return *this;
+}
+
+void CachedBuffer::swap(CachedBuffer& other) noexcept {
+    if (this == &other) return;
+    deactivateContext();
+    other.deactivateContext();
+    std::swap(memDc_, other.memDc_);
+    std::swap(bitmap_, other.bitmap_);
+    std::swap(oldBitmap_, other.oldBitmap_);
+    std::swap(bits_, other.bits_);
+    std::swap(gdipBitmap_, other.gdipBitmap_);
+    std::swap(gdipGraphics_, other.gdipGraphics_);
+    std::swap(capW_, other.capW_);
+    std::swap(capH_, other.capH_);
+    std::swap(originX_, other.originX_);
+    std::swap(originY_, other.originY_);
+    std::swap(alphaAware_, other.alphaAware_);
+    std::swap(fastPixelDirect_, other.fastPixelDirect_);
+    std::swap(activeDirtyRect_, other.activeDirtyRect_);
+}
+
 void CachedBuffer::deactivateContext() {
     if (memDc_ && t_activeDc == memDc_) {
         if (savedPrevActive_) {
@@ -571,6 +602,12 @@ void CachedBuffer::deactivateContext() {
             t_activeAlphaAware = false;
             t_activeBuffer = nullptr;
         }
+    }
+    if (memDc_) {
+        SetViewportOrgEx(memDc_, 0, 0, nullptr);
+    }
+    if (gdipGraphics_) {
+        static_cast<Gdiplus::Graphics*>(gdipGraphics_)->ResetTransform();
     }
     fastPixelDirect_ = false;
 }
@@ -600,12 +637,15 @@ void CachedBuffer::reset() {
     bits_ = nullptr;
     capW_ = 0;
     capH_ = 0;
+    originX_ = 0;
+    originY_ = 0;
     alphaAware_ = false;
     activeDirtyRect_ = RECT{0, 0, 0, 0};
 }
 
-// 开始一帧离屏绘制：按 64px 步进按需扩容/缩容 DIB，并同步设置 GDI 与 GDI+ 的脏区裁剪
-HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware, HRGN updateRgn) {
+// 开始一帧离屏绘制：按 64px 步进按需扩容/缩容 DIB，并同步设置 GDI 与 GDI+ 的原点平移与脏区裁剪
+HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware,
+    HRGN updateRgn, int originX, int originY) {
     const int reqW = std::max(1, width);
     const int reqH = std::max(1, height);
     const bool needAlloc = !memDc_ || !bitmap_ || alphaAware != alphaAware_ || reqW > capW_ || reqH > capH_ ||
@@ -644,16 +684,36 @@ HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRe
         }
     }
     if (!memDc_) return targetDc;
-    SelectClipRgn(memDc_, updateRgn);
+    originX_ = originX;
+    originY_ = originY;
+    SetViewportOrgEx(memDc_, 0, 0, nullptr);
+    if (updateRgn && (originX_ != 0 || originY_ != 0)) {
+        HRGN shiftedRgn = CreateRectRgn(0, 0, 0, 0);
+        if (shiftedRgn) {
+            CombineRgn(shiftedRgn, updateRgn, nullptr, RGN_COPY);
+            OffsetRgn(shiftedRgn, -originX_, -originY_);
+            SelectClipRgn(memDc_, shiftedRgn);
+            DeleteObject(shiftedRgn);
+        } else {
+            SelectClipRgn(memDc_, nullptr);
+        }
+    } else {
+        SelectClipRgn(memDc_, updateRgn);
+    }
+    SetViewportOrgEx(memDc_, -originX_, -originY_, nullptr);
     IntersectClipRect(memDc_, dirtyRect.left, dirtyRect.top, dirtyRect.right, dirtyRect.bottom);
     activeDirtyRect_ = RECT{
-        std::clamp(static_cast<int>(dirtyRect.left), 0, capW_),
-        std::clamp(static_cast<int>(dirtyRect.top), 0, capH_),
-        std::clamp(static_cast<int>(dirtyRect.right), 0, capW_),
-        std::clamp(static_cast<int>(dirtyRect.bottom), 0, capH_)
+        std::clamp(static_cast<int>(dirtyRect.left) - originX_, 0, capW_),
+        std::clamp(static_cast<int>(dirtyRect.top) - originY_, 0, capH_),
+        std::clamp(static_cast<int>(dirtyRect.right) - originX_, 0, capW_),
+        std::clamp(static_cast<int>(dirtyRect.bottom) - originY_, 0, capH_)
     };
     fastPixelDirect_ = (bits_ != nullptr && updateRgn == nullptr);
     if (auto* grp = static_cast<Gdiplus::Graphics*>(gdipGraphics_)) {
+        grp->ResetTransform();
+        if (originX_ != 0 || originY_ != 0) {
+            grp->TranslateTransform(static_cast<Gdiplus::REAL>(-originX_), static_cast<Gdiplus::REAL>(-originY_));
+        }
         const Gdiplus::Rect dirtyGdip(dirtyRect.left, dirtyRect.top,
             std::max(0, static_cast<int>(dirtyRect.right - dirtyRect.left)),
             std::max(0, static_cast<int>(dirtyRect.bottom - dirtyRect.top)));
@@ -694,10 +754,10 @@ void CachedBuffer::excludeRect(const RECT& r) {
 
 void CachedBuffer::clearTransparentFast(const RECT& r) {
     if (!bits_ || capW_ <= 0 || capH_ <= 0) return;
-    const int x0 = std::max(static_cast<int>(activeDirtyRect_.left), std::clamp(static_cast<int>(r.left), 0, capW_));
-    const int y0 = std::max(static_cast<int>(activeDirtyRect_.top), std::clamp(static_cast<int>(r.top), 0, capH_));
-    const int x1 = std::min(static_cast<int>(activeDirtyRect_.right), std::clamp(static_cast<int>(r.right), 0, capW_));
-    const int y1 = std::min(static_cast<int>(activeDirtyRect_.bottom), std::clamp(static_cast<int>(r.bottom), 0, capH_));
+    const int x0 = std::max(static_cast<int>(activeDirtyRect_.left), std::clamp(static_cast<int>(r.left) - originX_, 0, capW_));
+    const int y0 = std::max(static_cast<int>(activeDirtyRect_.top), std::clamp(static_cast<int>(r.top) - originY_, 0, capH_));
+    const int x1 = std::min(static_cast<int>(activeDirtyRect_.right), std::clamp(static_cast<int>(r.right) - originX_, 0, capW_));
+    const int y1 = std::min(static_cast<int>(activeDirtyRect_.bottom), std::clamp(static_cast<int>(r.bottom) - originY_, 0, capH_));
     if (x1 <= x0 || y1 <= y0) return;
     GdiFlush();
     auto* pixels = static_cast<uint32_t*>(bits_);
@@ -710,10 +770,10 @@ void CachedBuffer::clearTransparentFast(const RECT& r) {
 // 强制将指定矩形内像素的 Alpha 通道置为 255（修正被 GDI 绘制清零透明度的区域）
 void CachedBuffer::makeRectOpaque(const RECT& r) {
     if (!bits_ || capW_ <= 0 || capH_ <= 0) return;
-    const int x0 = std::clamp(static_cast<int>(r.left), 0, capW_);
-    const int y0 = std::clamp(static_cast<int>(r.top), 0, capH_);
-    const int x1 = std::clamp(static_cast<int>(r.right), 0, capW_);
-    const int y1 = std::clamp(static_cast<int>(r.bottom), 0, capH_);
+    const int x0 = std::clamp(static_cast<int>(r.left) - originX_, 0, capW_);
+    const int y0 = std::clamp(static_cast<int>(r.top) - originY_, 0, capH_);
+    const int x1 = std::clamp(static_cast<int>(r.right) - originX_, 0, capW_);
+    const int y1 = std::clamp(static_cast<int>(r.bottom) - originY_, 0, capH_);
     if (x1 <= x0 || y1 <= y0) return;
     GdiFlush();
     auto* pixels = static_cast<uint32_t*>(bits_);
@@ -772,16 +832,20 @@ void CachedBuffer::compositeSubRectOnto(HDC destDc, const RECT& clipDest, int de
 
     if (destDc == t_activeDc && t_activeBuffer && t_activeClipDepth == 0 &&
         t_activeBuffer->canDirectPixelWrite() && bits_ && t_activeBuffer != this) {
-        dstX0 = std::max(dstX0, static_cast<int>(t_activeBuffer->activeDirtyRect_.left));
-        dstY0 = std::max(dstY0, static_cast<int>(t_activeBuffer->activeDirtyRect_.top));
-        dstX1 = std::min(dstX1, static_cast<int>(t_activeBuffer->activeDirtyRect_.right));
-        dstY1 = std::min(dstY1, static_cast<int>(t_activeBuffer->activeDirtyRect_.bottom));
-        const int copyW = dstX1 - dstX0;
-        const int copyH = dstY1 - dstY0;
+        const int offX = t_activeBuffer->originX_;
+        const int offY = t_activeBuffer->originY_;
+        const int bufX0 = std::max(dstX0 - offX, static_cast<int>(t_activeBuffer->activeDirtyRect_.left));
+        const int bufY0 = std::max(dstY0 - offY, static_cast<int>(t_activeBuffer->activeDirtyRect_.top));
+        const int bufX1 = std::min(dstX1 - offX, static_cast<int>(t_activeBuffer->activeDirtyRect_.right));
+        const int bufY1 = std::min(dstY1 - offY, static_cast<int>(t_activeBuffer->activeDirtyRect_.bottom));
+        const int copyW = bufX1 - bufX0;
+        const int copyH = bufY1 - bufY0;
         if (copyW <= 0 || copyH <= 0) return;
-        const int adjSrcX = srcX + (dstX0 - destX);
-        const int adjSrcY = srcY + (dstY0 - destY);
+        const int adjSrcX = srcX + ((bufX0 + offX) - destX);
+        const int adjSrcY = srcY + ((bufY0 + offY) - destY);
         if (adjSrcX < 0 || adjSrcY < 0 || adjSrcX + copyW > capW_ || adjSrcY + copyH > capH_) return;
+        dstX0 = bufX0;
+        dstY0 = bufY0;
 
         // Flush any queued GDI draw calls (e.g. non-Acrylic fillSolid) before direct DIB writes;
         // no-op in user-mode gdi32 when the GDI batch queue is empty.
@@ -1005,12 +1069,14 @@ bool CachedBuffer::blitSubRectTo(HDC destDc, int destX, int destY, int srcX, int
 void CachedBuffer::blendTextScratch(const RECT& dstRect, int srcW, int srcH, const uint32_t* srcPixels,
     int srcStride, COLORREF color, BYTE alpha, bool darkText, uint32_t bgFill) {
     if (!bits_ || !srcPixels || capW_ <= 0 || capH_ <= 0 || srcW <= 0 || srcH <= 0 || alpha == 0) return;
-    const int x0 = std::max<int>({static_cast<int>(dstRect.left), static_cast<int>(activeDirtyRect_.left), 0});
-    const int y0 = std::max<int>({static_cast<int>(dstRect.top), static_cast<int>(activeDirtyRect_.top), 0});
-    const int x1 = std::min<int>({static_cast<int>(dstRect.right), static_cast<int>(activeDirtyRect_.right),
-        static_cast<int>(dstRect.left) + srcW, capW_});
-    const int y1 = std::min<int>({static_cast<int>(dstRect.bottom), static_cast<int>(activeDirtyRect_.bottom),
-        static_cast<int>(dstRect.top) + srcH, capH_});
+    const int dl = static_cast<int>(dstRect.left) - originX_;
+    const int dt = static_cast<int>(dstRect.top) - originY_;
+    const int dr = static_cast<int>(dstRect.right) - originX_;
+    const int db = static_cast<int>(dstRect.bottom) - originY_;
+    const int x0 = std::max<int>({dl, static_cast<int>(activeDirtyRect_.left), 0});
+    const int y0 = std::max<int>({dt, static_cast<int>(activeDirtyRect_.top), 0});
+    const int x1 = std::min<int>({dr, static_cast<int>(activeDirtyRect_.right), dl + srcW, capW_});
+    const int y1 = std::min<int>({db, static_cast<int>(activeDirtyRect_.bottom), dt + srcH, capH_});
     if (x1 <= x0 || y1 <= y0) return;
 
     const uint32_t cr = GetRValue(color);
@@ -1018,12 +1084,12 @@ void CachedBuffer::blendTextScratch(const RECT& dstRect, int srcW, int srcH, con
     const uint32_t cb = GetBValue(color);
     const uint32_t opaquePx = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
     auto* dstPixels = static_cast<uint32_t*>(bits_);
-    const int srcOffX = x0 - static_cast<int>(dstRect.left);
+    const int srcOffX = x0 - dl;
     const int countX = x1 - x0;
 
     for (int y = y0; y < y1; ++y) {
         const uint32_t* sRow = srcPixels +
-            static_cast<size_t>(y - static_cast<int>(dstRect.top)) * static_cast<size_t>(srcStride) + srcOffX;
+            static_cast<size_t>(y - dt) * static_cast<size_t>(srcStride) + srcOffX;
         uint32_t* dRow = dstPixels + static_cast<size_t>(y) * static_cast<size_t>(capW_) + x0;
         for (int col = 0; col < countX; ++col) {
             const uint32_t v = sRow[col] & 0x00FFFFFFu;
@@ -1067,24 +1133,38 @@ bool CachedBuffer::presentLayered(HWND hwnd, POINT screenPos, SIZE size, BYTE op
 void CachedBuffer::present(HDC targetDc, const RECT& dirtyRect, bool forceOpaqueTopRow) {
     deactivateContext();
     if (!memDc_ || !bitmap_) return;
-    const int x = std::max(0, static_cast<int>(dirtyRect.left));
-    const int y = std::max(0, static_cast<int>(dirtyRect.top));
-    const int w = std::max(0, static_cast<int>(dirtyRect.right) - x);
-    const int h = std::max(0, static_cast<int>(dirtyRect.bottom) - y);
+    int dstX = std::max(0, static_cast<int>(dirtyRect.left));
+    int dstY = std::max(0, static_cast<int>(dirtyRect.top));
+    int w = std::max(0, static_cast<int>(dirtyRect.right) - dstX);
+    int h = std::max(0, static_cast<int>(dirtyRect.bottom) - dstY);
+    int srcX = dstX - originX_;
+    int srcY = dstY - originY_;
+    if (srcX < 0) {
+        dstX -= srcX;
+        w += srcX;
+        srcX = 0;
+    }
+    if (srcY < 0) {
+        dstY -= srcY;
+        h += srcY;
+        srcY = 0;
+    }
+    w = std::min(w, capW_ - srcX);
+    h = std::min(h, capH_ - srcY);
     if (w <= 0 || h <= 0) return;
 
     if (alphaAware_) {
         GdiFlush();
     }
-    if (forceOpaqueTopRow && bits_ && y == 0 && capW_ > 0) {
+    if (forceOpaqueTopRow && bits_ && dstY == 0 && srcY == 0 && capW_ > 0) {
         auto* row = static_cast<DWORD*>(bits_);
-        const int endX = std::min(capW_, x + w);
-        for (int px = x; px < endX; ++px) {
+        const int endX = std::min(capW_, srcX + w);
+        for (int px = srcX; px < endX; ++px) {
             row[px] |= 0xFF000000u;
         }
     }
     SelectClipRgn(memDc_, nullptr);
-    BitBlt(targetDc, x, y, w, h, memDc_, x, y, SRCCOPY);
+    BitBlt(targetDc, dstX, dstY, w, h, memDc_, srcX, srcY, SRCCOPY);
 }
 
 // RAII 作用域裁剪：同时对 GDI DC 与当前活跃 GDI+ Graphics 叠加矩形裁剪，析构时恢复
@@ -1653,6 +1733,7 @@ void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COL
 
 void trimScratchBuffers() {
     t_textScratch.reset();
+    clearCompanionCjkFonts();
 }
 
 // ----------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 // 快捷键管理、字体枚举与混排切分、思维导图及流程图解析布局等无界面逻辑。
 #include "apple_corners.h"
 #include "document.h"
+#include "file_assoc.h"
 #include "flowchart.h"
 #include "fonts.h"
 #include "hotkeys.h"
@@ -13,8 +14,12 @@
 #include "syntax.h"
 #include "tab_bar.h"
 #include "theme.h"
+#include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
@@ -1456,5 +1461,541 @@ int main() {
         assert(seamDraggableGutter.trackRight - seamDraggableGutter.trackLeft == 11);
         assert(seamDraggableGutter.contentRightPad == 16);
     }
+
+    // [测试组 15] Windows Markdown 文件图标与打开方式（HKCU）隔离注册测试
+    {
+        assert(extractExecutableFileName(L"C:\\Program Files\\Edit Markdown\\EditMarkdown.exe") == L"EditMarkdown.exe");
+        assert(extractExecutableFileName(L"D:/Tools/EditMarkdown-portable.exe") == L"EditMarkdown-portable.exe");
+        assert(extractExecutableFileName(L"EditMarkdown.exe") == L"EditMarkdown.exe");
+        assert(extractExecutableFileName(L"").empty());
+
+        assert(formatShellIconLocation(L"C:\\App\\EditMarkdown.exe", 0) == L"C:\\App\\EditMarkdown.exe,0");
+        assert(formatShellIconLocation(L"C:\\App\\EditMarkdown.exe", -kMarkdownFileIconResourceId) ==
+               L"C:\\App\\EditMarkdown.exe,-102");
+        assert(formatShellIconLocation(L"C:\\My,App\\EditMarkdown.exe", -kMarkdownFileIconResourceId) ==
+               L"\"C:\\My,App\\EditMarkdown.exe\",-102");
+        assert(formatShellOpenCommand(L"C:\\App\\EditMarkdown.exe") == L"\"C:\\App\\EditMarkdown.exe\" \"%1\"");
+
+        const std::wstring testPrefix = L"Software\\EditMarkdownUnitTest_" + std::to_wstring(GetCurrentProcessId());
+        struct RegTreeGuard {
+            std::wstring prefix;
+            ~RegTreeGuard() {
+                if (!prefix.empty()) {
+                    RegDeleteTreeW(HKEY_CURRENT_USER, prefix.c_str());
+                }
+            }
+        } regGuard{testPrefix};
+        RegDeleteTreeW(HKEY_CURRENT_USER, testPrefix.c_str());
+
+        auto readTestStr = [&](const std::wstring& relKey, const wchar_t* valName, std::wstring& out) -> bool {
+            out.clear();
+            HKEY k = nullptr;
+            const std::wstring fullKey = testPrefix + L"\\" + relKey;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, fullKey.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) {
+                return false;
+            }
+            DWORD type = 0;
+            DWORD bytes = 0;
+            LONG rc = RegQueryValueExW(k, valName, nullptr, &type, nullptr, &bytes);
+            if (rc != ERROR_SUCCESS || type != REG_SZ) {
+                RegCloseKey(k);
+                return false;
+            }
+            if (bytes >= sizeof(wchar_t)) {
+                out.resize(bytes / sizeof(wchar_t), L'\0');
+                rc = RegQueryValueExW(k, valName, nullptr, &type, reinterpret_cast<BYTE*>(out.data()), &bytes);
+                while (!out.empty() && out.back() == L'\0') out.pop_back();
+            }
+            RegCloseKey(k);
+            return rc == ERROR_SUCCESS;
+        };
+
+        auto readTestType = [&](const std::wstring& relKey, const wchar_t* valName, DWORD& outType) -> bool {
+            HKEY k = nullptr;
+            const std::wstring fullKey = testPrefix + L"\\" + relKey;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, fullKey.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) {
+                return false;
+            }
+            const LONG rc = RegQueryValueExW(k, valName, nullptr, &outType, nullptr, nullptr);
+            RegCloseKey(k);
+            return rc == ERROR_SUCCESS;
+        };
+
+        FileAssociationOptions opts{};
+        opts.targetRoot = HKEY_CURRENT_USER;
+        opts.rootPrefix = testPrefix;
+        opts.skipIfMachineUpToDate = false;
+        opts.notifyShell = false;
+        opts.englishUi = false;
+
+        const std::wstring exe1 = L"D:\\Portable\\EditMarkdown-portable.exe";
+        const auto r1 = ensureMarkdownFileAssociations(exe1, opts);
+        assert(r1.ok && r1.changed && !r1.usedMachineRegistration);
+
+        std::wstring val;
+        assert(readTestStr(L"Software\\Classes\\EditMarkdown.Document\\DefaultIcon", nullptr, val));
+        assert(val == L"D:\\Portable\\EditMarkdown-portable.exe,-102");
+        assert(readTestStr(L"Software\\Classes\\EditMarkdown.Document\\Application", L"ApplicationIcon", val));
+        assert(val == L"D:\\Portable\\EditMarkdown-portable.exe,0");
+        assert(readTestStr(L"Software\\Classes\\EditMarkdown.Document\\shell\\open\\command", nullptr, val));
+        assert(val == L"\"D:\\Portable\\EditMarkdown-portable.exe\" \"%1\"");
+
+        assert(readTestStr(L"Software\\Classes\\Applications\\EditMarkdown-portable.exe\\DefaultIcon", nullptr, val));
+        assert(val == L"D:\\Portable\\EditMarkdown-portable.exe,-102");
+        assert(readTestStr(L"Software\\Classes\\Applications\\EditMarkdown-portable.exe\\shell\\open\\command", nullptr, val));
+        assert(val == L"\"D:\\Portable\\EditMarkdown-portable.exe\" \"%1\"");
+
+        assert(readTestStr(L"Software\\Edit Markdown\\Capabilities", L"ApplicationIcon", val));
+        assert(val == L"D:\\Portable\\EditMarkdown-portable.exe,0");
+        assert(readTestStr(L"Software\\RegisteredApplications", L"Edit Markdown", val));
+        assert(val == L"Software\\Edit Markdown\\Capabilities");
+
+        for (const wchar_t* ext : kMarkdownFileExtensions) {
+            assert(readTestStr(L"Software\\Classes\\Applications\\EditMarkdown-portable.exe\\SupportedTypes", ext, val));
+            assert(val.empty());
+            assert(readTestStr(L"Software\\Edit Markdown\\Capabilities\\FileAssociations", ext, val));
+            assert(val == L"EditMarkdown.Document");
+            DWORD openWithType = 0;
+            assert(readTestType(std::wstring(L"Software\\Classes\\") + ext + L"\\OpenWithProgids", L"EditMarkdown.Document", openWithType));
+            assert(openWithType == REG_NONE);
+            // 绝不覆写扩展名默认 ProgID
+            assert(!readTestStr(std::wstring(L"Software\\Classes\\") + ext, nullptr, val));
+        }
+
+        // 幂等性校验：相同参数再次执行不产生变更
+        const auto r2 = ensureMarkdownFileAssociations(exe1, opts);
+        assert(r2.ok && !r2.changed);
+
+        // 路径变更校验：可执行文件移动后同步更新 DefaultIcon 与 command
+        const std::wstring exe2 = L"E:\\NewDir\\EditMarkdown.exe";
+        const auto r3 = ensureMarkdownFileAssociations(exe2, opts);
+        assert(r3.ok && r3.changed);
+        assert(readTestStr(L"Software\\Classes\\EditMarkdown.Document\\DefaultIcon", nullptr, val));
+        assert(val == L"E:\\NewDir\\EditMarkdown.exe,-102");
+        assert(readTestStr(L"Software\\Classes\\Applications\\EditMarkdown.exe\\DefaultIcon", nullptr, val));
+        assert(val == L"E:\\NewDir\\EditMarkdown.exe,-102");
+    }
+
+    auto requireCheck = [](bool cond, const char* expr, int line) {
+        if (!cond) {
+            std::fprintf(stderr, "Regression test failed at tests/core.cpp:%d: %s\n", line, expr);
+            std::abort();
+        }
+    };
+#define REQUIRE(expr) requireCheck(static_cast<bool>(expr), #expr, __LINE__)
+
+    // Helper: collect all text leaves in a MathNode subtree
+    auto collectMathText = [](const MathNode& root) -> std::wstring {
+        std::wstring out;
+        auto walk = [&](auto&& self, const MathNode& n) -> void {
+            out += n.text;
+            for (const auto& c : n.children) self(self, c);
+            for (const auto& r : n.rows) {
+                for (const auto& cell : r) self(self, cell);
+            }
+        };
+        walk(walk, root);
+        return out;
+    };
+    auto findNodeKind = [](const MathNode& root, MathNodeKind target) -> const MathNode* {
+        const MathNode* found = nullptr;
+        auto walk = [&](auto&& self, const MathNode& n) -> void {
+            if (found) return;
+            if (n.kind == target) {
+                found = &n;
+                return;
+            }
+            for (const auto& c : n.children) self(self, c);
+            for (const auto& r : n.rows) {
+                for (const auto& cell : r) self(self, cell);
+            }
+        };
+        walk(walk, root);
+        return found;
+    };
+
+    // [测试组 16] 数学解析与防死循环回归（深度压力、行距校验、撇号上标合并、前导脚本、算子/颜色/中缀分式/箭头/星号矩阵）
+    {
+        // 深度压力与防死循环（必须在毫秒级返回）
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto deepBrace = parseLatexMath(L"\\frac{{{{{{{{{{{{{{{{{{{{a}}}}}}}}}}}}}}}}}}}}{b}");
+        std::wstring manyDisp;
+        for (int i = 0; i < 40; ++i) manyDisp += L"\\displaystyle ";
+        manyDisp += L"x";
+        const auto deepDisp = parseLatexMath(manyDisp);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        REQUIRE(elapsedMs < 500);
+        REQUIRE(deepBrace.kind == MathNodeKind::Frac || findNodeKind(deepBrace, MathNodeKind::Frac) != nullptr);
+        REQUIRE(collectMathText(deepDisp).find(L'x') != std::wstring::npos);
+
+        // skipOptionalRowSpacing 绝不误删下一行 [a, b]
+        const auto alignedBracket = parseLatexMath(
+            L"\\begin{aligned} x &= 1 \\\\\n[a, b] &= [0, 1] \\end{aligned}");
+        REQUIRE(alignedBracket.kind == MathNodeKind::Matrix && alignedBracket.rows.size() == 2);
+        REQUIRE(!alignedBracket.rows[1].empty());
+        const std::wstring row1Col0 = collectMathText(alignedBracket.rows[1][0]);
+        REQUIRE(row1Col0.find(L'[') != std::wstring::npos &&
+                row1Col0.find(L'a') != std::wstring::npos &&
+                row1Col0.find(L'b') != std::wstring::npos &&
+                row1Col0.find(L']') != std::wstring::npos);
+
+        // f'^2(x) 同时保留撇号 \u2032 与上标 2
+        const auto primeSup = parseLatexMath(L"f'^2(x)");
+        const MathNode* scPrime = findNodeKind(primeSup, MathNodeKind::Scripts);
+        REQUIRE(scPrime != nullptr && scPrime->children.size() >= 3);
+        const std::wstring supTxt = collectMathText(scPrime->children[2]);
+        REQUIRE(supTxt.find(L'\u2032') != std::wstring::npos && supTxt.find(L'2') != std::wstring::npos);
+
+        // 前导无基底上下标 ^{14}_6 C
+        const auto leadSc = parseLatexMath(L"^{14}_6 C");
+        const MathNode* scLead = findNodeKind(leadSc, MathNodeKind::Scripts);
+        REQUIRE(scLead != nullptr && scLead->children.size() >= 3);
+        REQUIRE(collectMathText(scLead->children[1]).find(L'6') != std::wstring::npos);
+        REQUIRE(collectMathText(scLead->children[2]).find(L"14") != std::wstring::npos);
+
+        // \bmod 输出 mod（不含 bmod）
+        const auto bmodAst = parseLatexMath(L"a \\bmod n");
+        const std::wstring bmodTxt = collectMathText(bmodAst);
+        REQUIRE(bmodTxt.find(L"mod") != std::wstring::npos && bmodTxt.find(L"bmod") == std::wstring::npos);
+
+        // \operatorname*{argmax}_x 底座为 BigOp
+        const auto opStar = parseLatexMath(L"\\operatorname*{argmax}_x");
+        const MathNode* scOp = findNodeKind(opStar, MathNodeKind::Scripts);
+        REQUIRE(scOp != nullptr && !scOp->children.empty());
+        REQUIRE(scOp->children[0].style == MathStyle::BigOp && scOp->children[0].isNamedOp);
+
+        // \mathtt{x_1} 生成 Scripts（非裸字符串）
+        const auto ttAst = parseLatexMath(L"\\mathtt{x_1}");
+        const MathNode* scTt = findNodeKind(ttAst, MathNodeKind::Scripts);
+        REQUIRE(scTt != nullptr && !scTt->children.empty() && scTt->children[0].style == MathStyle::Mono);
+
+        // {\color{red} x+y} 生成 Color
+        const auto colAst = parseLatexMath(L"{\\color{red} x+y}");
+        const MathNode* colNode = findNodeKind(colAst, MathNodeKind::Color);
+        REQUIRE(colNode != nullptr && colNode->colorName == L"red");
+
+        // ~ 生成 Space
+        const auto tildeAst = parseLatexMath(L"a~b");
+        REQUIRE(findNodeKind(tildeAst, MathNodeKind::Space) != nullptr);
+
+        // {a \over b} 与 {n \choose k} 生成 Frac
+        const auto overAst = parseLatexMath(L"{a \\over b}");
+        const MathNode* overFrac = findNodeKind(overAst, MathNodeKind::Frac);
+        REQUIRE(overFrac != nullptr && overFrac->hasBar);
+        const auto chooseAst = parseLatexMath(L"{n \\choose k}");
+        const MathNode* chooseFrac = findNodeKind(chooseAst, MathNodeKind::Frac);
+        REQUIRE(chooseFrac != nullptr && !chooseFrac->hasBar);
+
+        // \xrightarrow[g]{f} 生成 ExtArrow
+        const auto xarrAst = parseLatexMath(L"\\xrightarrow[g]{f}");
+        const MathNode* xarr = findNodeKind(xarrAst, MathNodeKind::ExtArrow);
+        REQUIRE(xarr != nullptr && xarr->children.size() >= 2);
+        REQUIRE(collectMathText(xarr->children[0]).find(L'f') != std::wstring::npos);
+        REQUIRE(collectMathText(xarr->children[1]).find(L'g') != std::wstring::npos);
+
+        // \begin{bmatrix*}[r] -1 & 2 \end{bmatrix*} 与 \begin{dcases}
+        const auto bmatStar = parseLatexMath(L"\\begin{bmatrix*}[r] -1 & 2 \\end{bmatrix*}");
+        REQUIRE(bmatStar.kind == MathNodeKind::Matrix && bmatStar.leftDelim == L"[" && bmatStar.rightDelim == L"]");
+        REQUIRE(bmatStar.rows.size() == 1 && bmatStar.rows[0].size() == 2);
+        const auto dcasesAst = parseLatexMath(L"\\begin{dcases} x & x > 0 \\\\ 0 & x \\le 0 \\end{dcases}");
+        REQUIRE(dcasesAst.kind == MathNodeKind::Matrix && dcasesAst.isCases && dcasesAst.displayOverride == 1);
+
+        // 顶层 a &= 1 \\ b &= 2 第 0 行正确按 & 拆列
+        const auto topAligned = parseLatexMath(L"a &= 1 \\\\ b &= 2");
+        REQUIRE(topAligned.kind == MathNodeKind::Matrix && topAligned.rows.size() == 2);
+        REQUIRE(topAligned.rows[0].size() == 2 && topAligned.rows[1].size() == 2);
+
+        // \not\leq -> ≰，\imath / \jmath
+        REQUIRE(collectMathText(parseLatexMath(L"\\not\\leq")).find(L'\u2270') != std::wstring::npos);
+        REQUIRE(collectMathText(parseLatexMath(L"\\imath + \\jmath")).find(L'\u0131') != std::wstring::npos);
+        REQUIRE(collectMathText(parseLatexMath(L"\\imath + \\jmath")).find(L'\u0237') != std::wstring::npos);
+
+        // 未闭合 {\left( x+y} + z 不吞掉外层 } 与 + z
+        const auto unclosedLeft = parseLatexMath(L"{\\left( x+y} + z");
+        const std::wstring unclosedTxt = collectMathText(unclosedLeft);
+        REQUIRE(unclosedTxt.find(L'z') != std::wstring::npos);
+        REQUIRE(unclosedLeft.kind == MathNodeKind::Row && unclosedLeft.children.size() >= 3);
+    }
+
+    // [测试组 17] Markdown 数学提取器回归（跨行代码、URL、表格、CJK 货币、围栏、嵌套列表、$$$、标准 LaTeX 定界符）
+    {
+        // 多行行内代码零提取且无哨兵泄漏
+        const auto mlCode = extractMarkdownMath("`code $x$\n$y$`");
+        REQUIRE(mlCode.items.empty());
+        REQUIRE(mlCode.markdown.find("\xEE\x80\x80") == std::string::npos);
+
+        // 链接 URL 中的 $ 保持原样
+        const auto linkUrl = extractMarkdownMath("[a](https://ex.com/$a/$b)");
+        REQUIRE(linkUrl.items.empty());
+        REQUIRE(linkUrl.markdown.find("https://ex.com/$a/$b") != std::string::npos);
+
+        // 表格单元格内绝对值与货币
+        const auto tblAbs = extractMarkdownMath("| $|a| = |b|$ |");
+        REQUIRE(tblAbs.items.size() == 1 && tblAbs.items[0].latex == "|a| = |b|");
+        const auto tblCurr = extractMarkdownMath("| $5|$10 |");
+        REQUIRE(tblCurr.items.empty() && tblCurr.markdown.find("| $5|$10 |") != std::string::npos);
+
+        // CJK + 货币 $5 不吞噬后续公式
+        const auto cjkCurr = extractMarkdownMath("\xE4\xBB\xB7\xE6\xA0\xBC$5\xEF\xBC\x8C\xE5\x85\xAC\xE5\xBC\x8F$x+1$");
+        REQUIRE(cjkCurr.items.size() == 1 && cjkCurr.items[0].latex == "x+1");
+        REQUIRE(cjkCurr.markdown.find("$5") != std::string::npos);
+
+        // 引用块未闭合围栏退出引用后紧跟 $E=mc^2$ 正常提取
+        const auto qUnclosed = extractMarkdownMath("> ```cpp\n> int a = 1;\n$E=mc^2$\n");
+        REQUIRE(qUnclosed.items.size() == 1 && qUnclosed.items[0].latex == "E=mc^2");
+
+        // 顶层围栏内 `> ``` ` 不提前关闭围栏
+        const auto topFence = extractMarkdownMath("```text\n> ```\n$not_math$\n```\n");
+        REQUIRE(topFence.items.empty());
+
+        // 4 空格嵌套列表内 $x^2$ 与 $$ 正常提取
+        const auto nestedList = extractMarkdownMath("- outer\n  - inner\n    $x^2$\n\n    $$\n    y^2\n    $$\n");
+        REQUIRE(nestedList.items.size() == 2);
+        REQUIRE(nestedList.items[0].latex == "x^2" && nestedList.items[1].latex == "y^2");
+
+        // $$$ 不误判为块级公式
+        const auto tripleDollar = extractMarkdownMath("$$$\nnot math\n$$$\n");
+        REQUIRE(tripleDollar.items.empty());
+
+        // 多行 $$ 闭合行尾部跟随文本与行内公式
+        const auto trailingClose = extractMarkdownMath("$$\na + b\n$$ where $x>0$.\n");
+        REQUIRE(trailingClose.items.size() == 2);
+        REQUIRE(trailingClose.items[0].display && trailingClose.items[0].latex == "a + b");
+        REQUIRE(!trailingClose.items[1].display && trailingClose.items[1].latex == "x>0");
+
+        // 标准 LaTeX \(...\)、\[...\] 与裸 \begin{align}...\end{align}
+        const auto stdLatex = extractMarkdownMath(
+            "Inline \\(a+b\\)\n\n\\[c^2 = a^2 + b^2\\]\n\n\\begin{align}\nx &= 1 \\\\\ny &= 2\n\\end{align}\n");
+        REQUIRE(stdLatex.items.size() == 3);
+        REQUIRE(!stdLatex.items[0].display && stdLatex.items[0].latex == "a+b");
+        REQUIRE(stdLatex.items[1].display && stdLatex.items[1].latex == "c^2 = a^2 + b^2");
+        REQUIRE(stdLatex.items[2].display && stdLatex.items[2].latex.find("\\begin{align}") != std::string::npos);
+    }
+
+    // [测试组 18] 代码词法与 Markdown 高亮回归
+    {
+        // PowerShell / Batch / Bash 反斜杠不吞后续代码
+        const std::string ps = "$p = \"C:\\a\\\"; if ($true) { Write-Output 1 }";
+        const auto psSp = tokenizeCode(ps, "powershell");
+        REQUIRE(tokenAt(psSp, ps.find("if")) == CodeToken::Control);
+
+        const std::string bat = "set P=\"C:\\a\\\"\nif exist a echo ok";
+        const auto batSp = tokenizeCode(bat, "bat");
+        REQUIRE(tokenAt(batSp, bat.find("if")) == CodeToken::Control);
+
+        const std::string sh = "x='\\'; if true; then echo 1; fi";
+        const auto shSp = tokenizeCode(sh, "bash");
+        REQUIRE(tokenAt(shSp, sh.find("if")) == CodeToken::Control);
+
+        // Rust 多字节字符字面量 '中' 与原始字符串 r#"..."#
+        const std::string rs = "let c = '\xE4\xB8\xAD'; let s = r#\"{\"k\":\"v\"}\"#; fn f() {}";
+        const auto rsSp = tokenizeCode(rs, "rust");
+        REQUIRE(tokenAt(rsSp, rs.find("'\xE4\xB8\xAD'")) == CodeToken::String);
+        REQUIRE(tokenAt(rsSp, rs.find("r#\"")) == CodeToken::String);
+        REQUIRE(tokenAt(rsSp, rs.find("fn")) == CodeToken::Keyword);
+
+        // C++ LR"(a\nb)" 与非法分隔符 R"abc"; foo(1);
+        const std::string cppRaw = "const wchar_t* w = LR\"(a\\nb)\"; auto s = R\"abc\"; foo(1);";
+        const auto cppRawSp = tokenizeCode(cppRaw, "cpp");
+        REQUIRE(tokenAt(cppRawSp, cppRaw.find("LR\"(")) == CodeToken::String);
+        REQUIRE(tokenAt(cppRawSp, cppRaw.find("foo")) == CodeToken::Function);
+
+        // JS 多行除法不误判正则 & 嵌套模板字符串
+        const std::string jsDiv = "const r = a\n / b / c;";
+        const auto jsDivSp = tokenizeCode(jsDiv, "js");
+        REQUIRE(tokenAt(jsDivSp, jsDiv.find("/ b")) != CodeToken::Regex);
+
+        const std::string jsTpl = "const s = `a ${`b`} ${x || \"}\"}`; return 1;";
+        const auto jsTplSp = tokenizeCode(jsTpl, "js");
+        REQUIRE(tokenAt(jsTplSp, jsTpl.find("return")) == CodeToken::Control);
+
+        // CSS url(https://...) 与 @media 嵌套选择器
+        const std::string css = "a { background: url(https://a.com); } @media screen { .card { color: red; } }";
+        const auto cssSp = tokenizeCode(css, "css");
+        REQUIRE(tokenAt(cssSp, css.find("//a.com")) != CodeToken::Comment);
+        const CodeToken cardTok = tokenAt(cssSp, css.find(".card"));
+        REQUIRE(cardTok == CodeToken::Tag || cardTok == CodeToken::Function);
+        REQUIRE(tokenAt(cssSp, css.find("color")) == CodeToken::Attribute);
+
+        // HTML <script> 内 `<len` 不吞 `</script>`
+        const std::string html = "<script>for(i=0;i<len;i++){}</script><div class=\"ok\"></div>";
+        const auto htmlSp = tokenizeCode(html, "html");
+        REQUIRE(tokenAt(htmlSp, html.find("script>")) == CodeToken::Tag);
+        REQUIRE(tokenAt(htmlSp, html.find("div")) == CodeToken::Tag);
+        REQUIRE(tokenAt(htmlSp, html.find("class")) == CodeToken::Attribute);
+
+        // math 语言分发命中 LaTeX 词法 + 新语言归一化与分词
+        const auto mathSp = tokenizeCode("\\frac{1}{2}", "math");
+        REQUIRE(tokenAt(mathSp, 0) == CodeToken::Keyword || tokenAt(mathSp, 0) == CodeToken::Function);
+        REQUIRE(normalizeCodeLang("php") == "php");
+        REQUIRE(normalizeCodeLang("rb") == "ruby");
+        REQUIRE(normalizeCodeLang("lua") == "lua");
+        REQUIRE(normalizeCodeLang("md") == "markdown");
+        REQUIRE(normalizeCodeLang("zig") == "zig");
+        REQUIRE(!tokenizeCode("-- lua comment\nlocal x = 1", "lua").empty());
+        REQUIRE(!tokenizeCode("const x: i32 = 42;", "zig").empty());
+
+        // tokenizeCodeForUtf16 含中文与 4 字节 Emoji 偏移精确对齐
+        // "const s = \"中😀\"; int n = 42;"
+        // UTF-16: "const s = \"" (11) + '中'(1) + '😀'(2) + "\"; int n = " (11) => '42' starts at 25, len 2
+        const std::string u16Src = "const s = \"\xE4\xB8\xAD\xF0\x9F\x98\x80\"; int n = 42;";
+        const auto u16Sp = tokenizeCodeForUtf16(u16Src, "cpp");
+        bool found42At25 = false;
+        for (const auto& sp : u16Sp) {
+            if (sp.token == CodeToken::Number && sp.start == 25 && sp.length == 2) {
+                found42At25 = true;
+                break;
+            }
+        }
+        REQUIRE(found42At25);
+
+        // Markdown highlight() 回归
+        const std::string fPy = "```python\n>>> print(1)\n```\n";
+        const auto fPySt = highlight(fPy);
+        REQUIRE(fPySt[fPy.find(">>>")] != Quote);
+
+        const std::string unclosedTick = "a `unclosed **bold** $x^2$\n";
+        const auto unclosedTickSt = highlight(unclosedTick);
+        REQUIRE(unclosedTickSt[unclosedTick.find("bold")] == Strong);
+        REQUIRE(isMathSyntax(unclosedTickSt[unclosedTick.find("x^2")]));
+
+        const std::string nestedBold = "**bold `code` $x^2$**\n";
+        const auto nestedBoldSt = highlight(nestedBold);
+        REQUIRE(nestedBoldSt[nestedBold.find("bold")] == Strong);
+        REQUIRE(nestedBoldSt[nestedBold.find("code")] == Code);
+        REQUIRE(isMathSyntax(nestedBoldSt[nestedBold.find("x^2")]));
+
+        const std::string richInline = "***bi*** ==hi== %%note%% \xE4\xB8\xAD\xE6\x96\x87_\xE6\xB5\x8B\xE8\xAF\x95_\xE6\x96\x87\xE5\xAD\x97\n";
+        const auto richSt = highlight(richInline);
+        REQUIRE(richSt[richInline.find("bi")] == StrongItalic);
+        REQUIRE(richSt[richInline.find("hi")] == Highlight);
+        REQUIRE(richSt[richInline.find("note")] == Comment);
+        REQUIRE(richSt[richInline.find("\xE6\xB5\x8B\xE8\xAF\x95")] == Normal);
+
+        const std::string tblBody = "| A | B |\n|---|---|\na | b\n";
+        const auto tblBodySt = highlight(tblBody);
+        REQUIRE(tblBodySt[tblBody.find("a | b") + 2] == TablePipe);
+
+        const std::string headingCallout = "# Title $x$\n> [!NOTE] $y$\n";
+        const auto hcSt = highlight(headingCallout);
+        REQUIRE(isMathSyntax(hcSt[headingCallout.find("x")]));
+        REQUIRE(isMathSyntax(hcSt[headingCallout.find("y")]));
+
+        const std::string listFence = "- a\n  - b\n    ```cpp\n    int x = 1;\n    ```\n";
+        const auto lfSt = highlight(listFence);
+        REQUIRE(lfSt[listFence.find("int")] == CodeKeyword || lfSt[listFence.find("int")] == CodeType);
+        REQUIRE(lfSt[listFence.find("1")] == CodeNumber);
+    }
+
+    // [测试组 19] Flowchart 与 Mindmap 解析回归
+    {
+        const std::string flowShapes =
+            "flowchart LR\n"
+            "  A[/Trap\\] --> B[\\ParaAlt\\] --> C[/Para/]; D --> E\n";
+        const FlowGraph g1 = parseFlowchart(flowShapes, "mermaid", 0);
+        REQUIRE(g1.valid && g1.nodes.size() == 5 && g1.edges.size() == 3);
+        REQUIRE(g1.nodes[0].id == "A" && g1.nodes[0].shape == FlowNodeShape::Trapezoid && g1.nodes[0].label == L"Trap");
+        REQUIRE(g1.nodes[1].id == "B" && g1.nodes[1].shape == FlowNodeShape::ParallelogramAlt && g1.nodes[1].label == L"ParaAlt");
+        REQUIRE(g1.nodes[2].id == "C" && g1.nodes[2].shape == FlowNodeShape::Parallelogram && g1.nodes[2].label == L"Para");
+
+        const std::string flowArrows =
+            "flowchart TD\n"
+            "  A-.->B\n"
+            "  C-.-D\n"
+            "  E-. yes .->F\n"
+            "  A -.- B -.-> C\n"
+            "  G(Step (1)) --> H[arr[0]]\n";
+        const FlowGraph g2 = parseFlowchart(flowArrows, "mermaid", 0);
+        REQUIRE(g2.valid && g2.nodes.size() == 8 && g2.edges.size() == 6);
+        REQUIRE(g2.edges[0].style == FlowEdgeStyle::Dashed && g2.edges[0].arrowEnd);
+        REQUIRE(g2.edges[1].style == FlowEdgeStyle::Dashed && !g2.edges[1].arrowEnd);
+        REQUIRE(g2.edges[2].style == FlowEdgeStyle::Dashed && g2.edges[2].label == L"yes");
+        REQUIRE(g2.edges[3].style == FlowEdgeStyle::Dashed && !g2.edges[3].arrowEnd);
+        REQUIRE(g2.edges[4].style == FlowEdgeStyle::Dashed && g2.edges[4].arrowEnd);
+        REQUIRE(g2.nodes[6].label == L"Step (1)" && g2.nodes[7].label == L"arr[0]");
+
+        // Mindmap 回归：括号平衡、行尾注释、路径反斜杠、__init__ 与 4 空格缩进围栏隔离
+        const std::string mmSrc =
+            "mindmap\n"
+            "  root((Main))\n"
+            "    (a + b) * (c + d)\n"
+            "    node[Title] %% note\n"
+            "    C:\\\\new\\\\node\n"
+            "    __init__\n";
+        const MindmapDoc mm = parseMindmap(mmSrc, "mermaid", 0);
+        REQUIRE(mm.valid && mm.root.children.size() == 4);
+        REQUIRE(mm.root.children[0].text == L"(a + b) * (c + d)");
+        REQUIRE(mm.root.children[1].shape == MindmapNodeShape::Rect && mm.root.children[1].text == L"Title");
+        REQUIRE(mm.root.children[2].text == L"C:\\new\\node");
+        REQUIRE(mm.root.children[3].text == L"__init__");
+
+        const std::string indentedFenceDoc =
+            "Example:\n\n"
+            "    ```mermaid\n"
+            "    mindmap\n"
+            "      ignored\n"
+            "    ```\n\n"
+            "```mermaid\n"
+            "mindmap\n"
+            "  real\n"
+            "```\n";
+        const auto fences = scanFencedCodeBlocks(indentedFenceDoc);
+        REQUIRE(fences.size() == 1 && fences[0].normLang == "mermaid" && fences[0].openFenceLine == 7);
+    }
+
+    // [测试组 20] 零拷贝写盘重载与栈数组快捷键匹配回归
+    {
+        const auto tmpPath = std::filesystem::current_path() /
+            (L"moying_sv_write_" + std::to_wstring(GetCurrentProcessId()) + L".md");
+        struct TempFileGuard {
+            std::filesystem::path p;
+            ~TempFileGuard() {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+            }
+        } tmpGuard{tmpPath};
+        const std::string payload = "# Zero-Copy Write\n\n\xE4\xB8\xAD\xE6\x96\x87\xE5\x86\x85\xE5\xAE\xB9 $x^2$\n";
+        std::wstring err;
+        REQUIRE(writeDocument(tmpPath.wstring(), std::string_view(payload), true, err));
+        Document loaded{};
+        REQUIRE(readDocument(tmpPath.wstring(), loaded, err));
+        REQUIRE(loaded.bom && loaded.utf8 == payload);
+
+        REQUIRE(writeDocument(tmpPath.wstring(), std::string_view(payload), false, err));
+        Document loadedNoBom{};
+        REQUIRE(readDocument(tmpPath.wstring(), loadedNoBom, err));
+        REQUIRE(!loadedNoBom.bom && loadedNoBom.utf8 == payload);
+
+        // HotkeyManager::matchChordInto 与 matchChord 完全一致
+        HotkeyManager hk;
+        const std::vector<KeyChord> probeChords = {
+            hk.chordFor(HotkeyAction::Save),
+            hk.chordFor(HotkeyAction::ToggleBold),
+            KeyChord{kModCtrl, VK_ADD},
+            KeyChord{kModCtrl, VK_SUBTRACT},
+            KeyChord{kModCtrl, VK_NUMPAD0},
+            KeyChord{kModCtrl | kModAlt | kModShift, 'Q'},
+        };
+        for (const KeyChord& ch : probeChords) {
+            const auto vecMatches = hk.matchChord(ch);
+            std::array<HotkeyAction, 4> arrMatches{};
+            const size_t n = hk.matchChordInto(ch, arrMatches);
+            REQUIRE(n == std::min(vecMatches.size(), arrMatches.size()));
+            for (size_t i = 0; i < n; ++i) {
+                REQUIRE(arrMatches[i] == vecMatches[i]);
+            }
+        }
+        // 多重冲突匹配校验
+        const KeyChord sharedChord{kModCtrl | kModAlt, 'J'};
+        hk.setChord(HotkeyAction::ToggleBold, sharedChord);
+        hk.setChord(HotkeyAction::ToggleItalic, sharedChord);
+        const auto conflictVec = hk.matchChord(sharedChord);
+        std::array<HotkeyAction, 4> conflictArr{};
+        const size_t cn = hk.matchChordInto(sharedChord, conflictArr);
+        REQUIRE(cn == 2 && conflictVec.size() == 2);
+        REQUIRE(conflictArr[0] == conflictVec[0] && conflictArr[1] == conflictVec[1]);
+    }
+#undef REQUIRE
     return 0;
 }

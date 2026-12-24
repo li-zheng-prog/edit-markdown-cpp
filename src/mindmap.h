@@ -30,7 +30,6 @@ enum class MindmapLayoutMode : unsigned char {
 struct MindmapNode {
     uint32_t id = 0;            // 1-based stable pre-order node ID
     std::wstring text;          // Clean display label (UTF-16, may contain '\n')
-    std::string rawUtf8;        // Original trimmed UTF-8 label
     MindmapNodeShape shape = MindmapNodeShape::Auto;
     int depth = 0;              // 0 = root, 1 = primary branch, ...
     int branchIndex = -1;       // 0..K-1 inherited from depth-1 branch; -1 for root

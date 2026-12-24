@@ -1,6 +1,7 @@
 #pragma once
 // 快捷键管理模块：定义 Obsidian 风格默认按键映射、冲突检测/消解与安装目录 hotkeys.json 持久化。
 #include <windows.h>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -147,6 +148,7 @@ public:
 
     // Lookup for live dispatch (matches exact chord, plus numpad +,-,0 fallback if unassigned)
     std::vector<HotkeyAction> matchChord(const KeyChord& chord) const;
+    size_t matchChordInto(const KeyChord& chord, std::array<HotkeyAction, 4>& out) const;
 
     // Formatting, serialization, parsing & validation
     static std::wstring formatChord(const KeyChord& chord);

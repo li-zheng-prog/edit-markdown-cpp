@@ -126,6 +126,7 @@ constexpr UINT SC_WIN_IDLE = 5001;
 constexpr UINT SC_WORK_IDLE = 5002;
 constexpr unsigned int SCI_WIN_SET_OPAQUE_ALPHA = WM_APP + 0x201;
 constexpr unsigned int SCI_WIN_INIT_DRAGDROP = WM_APP + 0x202;
+constexpr unsigned int SCI_WIN_TRIM_GRAPHICS = WM_APP + 0x203;
 
 constexpr int IndicatorInput = static_cast<int>(Scintilla::IndicatorNumbers::Ime);
 constexpr int IndicatorTarget = IndicatorInput + 1;
@@ -1346,7 +1347,9 @@ bool ScintillaWin::EnsureOpaqueDib(HDC refDc, int w, int h) noexcept {
 	if (!refDc || w <= 0 || h <= 0) {
 		return false;
 	}
-	if (opaqueMemDc && opaqueDib && opaqueBits && w <= opaqueW && h <= opaqueH) {
+	const bool oversized = (opaqueW > 512 && w * 3 < opaqueW * 2) ||
+		(opaqueH > 512 && h * 3 < opaqueH * 2);
+	if (opaqueMemDc && opaqueDib && opaqueBits && w <= opaqueW && h <= opaqueH && !oversized) {
 		return true;
 	}
 	ReleaseOpaqueDib();
@@ -2516,6 +2519,20 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		case SCI_WIN_INIT_DRAGDROP:
 			EnsureOleDragDrop();
 			return 0;
+
+		case SCI_WIN_TRIM_GRAPHICS:
+			ReleaseOpaqueDib();
+			if (wParam != 0) {
+				DropRenderTarget();
+				DropGraphics();
+			}
+			return 0;
+
+		case WM_SHOWWINDOW:
+			if (wParam == FALSE) {
+				ReleaseOpaqueDib();
+			}
+			return ::DefWindowProc(MainHWND(), msg, wParam, lParam);
 
 		case WM_CREATE:
 			ctrlID = ::GetDlgCtrlID(HwndFromWindow(wMain));

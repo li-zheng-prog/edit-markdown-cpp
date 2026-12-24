@@ -46,6 +46,7 @@ public:
 
     void setMarkdown(std::string_view utf8);
     void setParsedMarkdown(std::string_view utf8, ParsedMarkdownDoc&& parsed);
+    void setSourceProvider(std::function<std::string_view()> provider);
     void setLoadingPlaceholder(bool loading);
     void setTheme(const MaterialPalette& palette);
     void setRequireOpaqueAlpha(bool require);
@@ -68,8 +69,8 @@ public:
 
     // Notify after Per-Monitor DPI changes so Direct2D target & layout rescale cleanly.
     void onDpiChanged();
-    // 释放离屏后备 DIB 及可选设备相关 Direct2D 渲染目标（用于切入纯源码模式、设置页或最小化时降内存）
-    void releaseTransientBuffers(bool releaseDeviceTarget = false);
+    // 释放离屏后备 DIB 及可选设备相关 Direct2D 渲染目标与文档布局缓存（用于切入纯源码模式、设置页或最小化时降内存）
+    void releaseTransientBuffers(bool releaseDeviceTarget = false, bool releaseDocCaches = false);
 
     // Fast copy from the already-rendered preview backbuffer (returns false if uninitialized/dirty).
     bool blitBackbuffer(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const;

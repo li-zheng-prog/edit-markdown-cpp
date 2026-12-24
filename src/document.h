@@ -18,5 +18,6 @@ std::wstring toWide(std::string_view utf8);
 // 从磁盘读取并校验 UTF-8 文档（自动识别并剥离 BOM）
 bool readDocument(const std::wstring& path, Document& out, std::wstring& error);
 // 通过同目录临时文件 + Flush + Replace 原子写入文档，避免写入中断导致原文件损坏
+bool writeDocument(const std::wstring& path, std::string_view utf8, bool bom, std::wstring& error);
 bool writeDocument(const std::wstring& path, const Document& data, std::wstring& error);
 }

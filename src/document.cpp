@@ -89,9 +89,9 @@ bool readDocument(const std::wstring& path, Document& out, std::wstring& error) 
 
 // 原子写入文档：先在目标文件同目录创建 GUID 临时文件并循环写完落盘（FlushFileBuffers），
 // 再通过 MoveFileExW 原子替换目标文件（遇到杀软/云同步短暂占用时自动退避重试），避免损坏原文件。
-bool writeDocument(const std::wstring& path, const Document& data, std::wstring& error) {
-    if (data.utf8.size() > maxDocumentBytes) return fail(error, ERROR_FILE_TOO_LARGE);
-    if (!valid(data.utf8)) return fail(error, ERROR_NO_UNICODE_TRANSLATION);
+bool writeDocument(const std::wstring& path, std::string_view utf8, bool bom, std::wstring& error) {
+    if (utf8.size() > maxDocumentBytes) return fail(error, ERROR_FILE_TOO_LARGE);
+    if (!valid(utf8)) return fail(error, ERROR_NO_UNICODE_TRANSLATION);
     GUID id{};
     if (FAILED(CoCreateGuid(&id))) return fail(error, ERROR_GEN_FAILURE);
     wchar_t name[40]{};
@@ -115,7 +115,7 @@ bool writeDocument(const std::wstring& path, const Document& data, std::wstring&
         }
         return true;
     };
-    if ((data.bom && !write(utf8Bom)) || !write(data.utf8) || !FlushFileBuffers(file.handle)) {
+    if ((bom && !write(utf8Bom)) || !write(utf8) || !FlushFileBuffers(file.handle)) {
         // 先保存原始错误码再关闭并删除临时文件，防止清理操作覆盖 GetLastError。
         const auto code = GetLastError();
         file.close();
@@ -141,5 +141,9 @@ bool writeDocument(const std::wstring& path, const Document& data, std::wstring&
         return fail(error, moveErr);
     }
     return true;
+}
+
+bool writeDocument(const std::wstring& path, const Document& data, std::wstring& error) {
+    return writeDocument(path, std::string_view(data.utf8), data.bom, error);
 }
 }

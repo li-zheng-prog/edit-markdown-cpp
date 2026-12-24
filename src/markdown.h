@@ -39,6 +39,11 @@ enum Syntax : unsigned char {
     CodeTag = 24,
     CodeAttribute = 25,
     CodeRegex = 26,
+    StrongItalic = 27,  // ***bold italic*** / **_bold italic_**
+    Strikethrough = 28, // ~~del~~ / ~del~
+    Highlight = 29,     // ==highlight==
+    Comment = 30,       // <!-- ... --> / %%comment%%
+    HtmlTag = 31,       // <tag ...>
     MathDelim = 40,     // $, $$
     MathCommand = 41,   // \int, \frac, \sin, \cos, \alpha, ...
     MathKeyword = 42,   // \begin, \end, \displaystyle, \left, \right, \text, \mathbb, ...
@@ -50,7 +55,7 @@ enum Syntax : unsigned char {
     MathComment = 48,   // % line comments inside display math
 };
 
-inline constexpr int kSyntaxStyleCount = 27;
+inline constexpr int kSyntaxStyleCount = 32;
 inline constexpr int kFirstMathTokenStyle = MathDelim;
 inline constexpr int kLastMathTokenStyle = MathComment;
 

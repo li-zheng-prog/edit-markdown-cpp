@@ -97,16 +97,22 @@ std::vector<RawLine> splitLines(std::string_view utf8) {
     return lines;
 }
 
-// 将节点文本中的字面量 "\n" 和 HTML "<br>" / "<br/>" 规范为真实换行符
+// 将节点文本中的转义反斜杠 "\\"、字面量 "\n" 和 HTML "<br>" / "<br/>" 规范化
 std::string replaceLineBreaksInLabel(std::string_view s) {
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size();) {
-        // Literal \n inside Mermaid labels
-        if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == 'n') {
-            out.push_back('\n');
-            i += 2;
-            continue;
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            if (s[i + 1] == '\\') {
+                out.push_back('\\');
+                i += 2;
+                continue;
+            }
+            if (s[i + 1] == 'n') {
+                out.push_back('\n');
+                i += 2;
+                continue;
+            }
         }
         // HTML <br>, <br/>, <br />
         if (s[i] == '<') {
@@ -137,9 +143,15 @@ std::string cleanInlineMarkdownLabel(std::string_view input) {
     std::string out;
     out.reserve(s.size());
 
+    auto isAsciiPunct = [](char c) -> bool {
+        const unsigned char u = static_cast<unsigned char>(c);
+        return (u >= 0x21u && u <= 0x2Fu) || (u >= 0x3Au && u <= 0x40u) ||
+               (u >= 0x5Bu && u <= 0x60u) || (u >= 0x7Bu && u <= 0x7Eu);
+    };
+
     for (size_t i = 0; i < s.size();) {
-        // Escaped punctuation
-        if (s[i] == '\\' && i + 1 < s.size() && static_cast<unsigned char>(s[i + 1]) < 128) {
+        // Escaped ASCII punctuation (CommonMark): never strip backslash before letters/digits (e.g. C:\new\node)
+        if (s[i] == '\\' && i + 1 < s.size() && isAsciiPunct(s[i + 1])) {
             out.push_back(s[i + 1]);
             i += 2;
             continue;
@@ -181,15 +193,35 @@ std::string cleanInlineMarkdownLabel(std::string_view input) {
                 continue;
             }
         }
-        // Double delimiters: **, __, ~~
+        // Double delimiters: **, __, ~~ (with intraword '_' guard)
         if ((s[i] == '*' || s[i] == '_' || s[i] == '~') && i + 1 < s.size() && s[i + 1] == s[i]) {
             const char ch = s[i];
-            const std::string delim(2, ch);
-            const size_t close = s.find(delim, i + 2);
-            if (close != std::string_view::npos && close > i + 2) {
-                out.append(cleanInlineMarkdownLabel(s.substr(i + 2, close - i - 2)));
-                i = close + 2;
-                continue;
+            auto isWordCh = [](char c) {
+                const auto u = static_cast<unsigned char>(c);
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || u >= 0x80;
+            };
+            const bool intraBefore = (ch == '_' && i > 0 && isWordCh(s[i - 1]));
+            if (!intraBefore) {
+                const std::string delim(2, ch);
+                const size_t close = s.find(delim, i + 2);
+                if (close != std::string_view::npos && close > i + 2) {
+                    const bool intraAfter = (ch == '_' && close + 2 < s.size() && isWordCh(s[close + 2]));
+                    bool isDunderIdent = false;
+                    if (ch == '_' && !intraAfter) {
+                        const std::string_view inner = s.substr(i + 2, close - i - 2);
+                        isDunderIdent = !inner.empty();
+                        for (char ic : inner) {
+                            const bool idCh = (ic >= 'a' && ic <= 'z') || (ic >= 'A' && ic <= 'Z') ||
+                                              (ic >= '0' && ic <= '9') || ic == '_';
+                            if (!idCh) { isDunderIdent = false; break; }
+                        }
+                    }
+                    if (!intraAfter && !isDunderIdent) {
+                        out.append(cleanInlineMarkdownLabel(s.substr(i + 2, close - i - 2)));
+                        i = close + 2;
+                        continue;
+                    }
+                }
             }
         }
         // Single *italic* (avoid touching bare math/bullet asterisks with spaces)
@@ -239,7 +271,70 @@ struct ParsedMermaidLabel {
     MindmapNodeShape shape = MindmapNodeShape::Auto;
 };
 
-// 解析 Mermaid 思维导图单行节点：剥离末尾 :::class，并按定界符长度降序匹配形状包裹
+bool hasBalancedOuterWrapper(std::string_view text, std::string_view open, std::string_view close) {
+    if (text.size() < open.size() + close.size()) return false;
+    if (text.compare(0, open.size(), open) != 0 ||
+        text.compare(text.size() - close.size(), close.size(), close) != 0) {
+        return false;
+    }
+    if (open == close) return true;
+    // Check symmetric/distinct bracket pairs: depth must stay >= 1 until the final closer
+    const char openCh = open.back();
+    const char closeCh = close.front();
+    int depth = 1;
+    bool inQ = false;
+    const size_t endBody = text.size() - close.size();
+    for (size_t i = open.size(); i <= endBody;) {
+        if (inQ) {
+            if (text[i] == '\\' && i + 1 < endBody) { i += 2; continue; }
+            if (text[i] == '"') inQ = false;
+            ++i;
+            continue;
+        }
+        if (text[i] == '"') { inQ = true; ++i; continue; }
+        if (i + open.size() <= endBody && text.compare(i, open.size(), open) == 0) {
+            ++depth;
+            i += open.size();
+            continue;
+        }
+        if (i == endBody) {
+            return depth == 1;
+        }
+        if (i + close.size() <= text.size() && text.compare(i, close.size(), close) == 0) {
+            --depth;
+            if (depth == 0) return false;
+            i += close.size();
+            continue;
+        }
+        if (openCh != closeCh) {
+            if (text[i] == openCh) ++depth;
+            else if (text[i] == closeCh) {
+                --depth;
+                if (depth == 0) return false;
+            }
+        }
+        ++i;
+    }
+    return depth == 1;
+}
+
+std::string_view stripUnquotedMermaidComment(std::string_view s) {
+    bool inQ = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (inQ) {
+            if (s[i] == '\\' && i + 1 < s.size()) { ++i; continue; }
+            if (s[i] == '"') inQ = false;
+            continue;
+        }
+        if (s[i] == '"') { inQ = true; continue; }
+        if (s[i] == '%' && i + 1 < s.size() && s[i + 1] == '%') {
+            return trimSpaces(s.substr(0, i));
+        }
+    }
+    return s;
+}
+
+// 解析 Mermaid 思维导图单行节点：剥离末尾 :::class，并按定界符长度降序匹配平衡的形状包裹
 // 支持 `((文本))` 直接包裹与 `nodeId((文本))` 带标识符前缀两种写法
 ParsedMermaidLabel parseMermaidNodeText(std::string_view raw) {
     raw = trimSpaces(raw);
@@ -265,25 +360,26 @@ ParsedMermaidLabel parseMermaidNodeText(std::string_view raw) {
         {")", "(", MindmapNodeShape::Cloud},
     };
 
-    // Match either direct shape wrapper or `id<open>label<close>` where id has no spaces
+    // Match either direct balanced shape wrapper or `id<open>label<close>` where id has no spaces
     for (const auto& sp : kShapes) {
         if (raw.size() > sp.open.size() + sp.close.size() &&
             raw.compare(raw.size() - sp.close.size(), sp.close.size(), sp.close) == 0) {
             // Case 1: starts directly with open delimiter
-            if (raw.compare(0, sp.open.size(), sp.open) == 0) {
+            if (hasBalancedOuterWrapper(raw, sp.open, sp.close)) {
                 const std::string_view inner = raw.substr(
                     sp.open.size(), raw.size() - sp.open.size() - sp.close.size());
                 return {unwrapMermaidQuotes(inner), sp.shape};
             }
-            // Case 2: ASCII identifier immediately followed by open delimiter (no spaces)
+            // Case 2: ASCII identifier immediately followed by balanced open delimiter (no spaces)
             const size_t openPos = raw.find(sp.open);
             if (openPos != std::string_view::npos && openPos > 0 &&
                 openPos + sp.open.size() < raw.size() - sp.close.size()) {
                 const std::string_view idPart = raw.substr(0, openPos);
-                if (isValidMermaidId(idPart)) {
-                    const std::string_view inner = raw.substr(
-                        openPos + sp.open.size(),
-                        raw.size() - openPos - sp.open.size() - sp.close.size());
+                const std::string_view wrapped = raw.substr(openPos);
+                if (isValidMermaidId(idPart) && hasBalancedOuterWrapper(wrapped, sp.open, sp.close)) {
+                    const std::string_view inner = wrapped.substr(
+                        sp.open.size(),
+                        wrapped.size() - sp.open.size() - sp.close.size());
                     return {unwrapMermaidQuotes(inner), sp.shape};
                 }
             }
@@ -322,27 +418,26 @@ MindmapDoc parseMermaidMindmap(const std::vector<RawLine>& lines, int baseSource
 
     bool passedHeader = false;
     for (const auto& rl : lines) {
-        if (rl.trimmed.empty()) continue;
-        if (rl.trimmed.size() >= 2 && rl.trimmed[0] == '%' && rl.trimmed[1] == '%') continue;
+        const std::string_view cleanLine = stripUnquotedMermaidComment(rl.trimmed);
+        if (cleanLine.empty()) continue;
 
-        if (!passedHeader && isMermaidMindmapHeader(rl.trimmed)) {
+        if (!passedHeader && isMermaidMindmapHeader(cleanLine)) {
             passedHeader = true;
             continue;
         }
         passedHeader = true;
 
         // Ignore Mermaid node annotation lines like `::icon(fa fa-book)` or `:::urgent`
-        if (startsWithCaseInsensitive(rl.trimmed, "::icon(") ||
-            (rl.trimmed.size() >= 3 && rl.trimmed.compare(0, 3, ":::") == 0)) {
+        if (startsWithCaseInsensitive(cleanLine, "::icon(") ||
+            (cleanLine.size() >= 3 && cleanLine.compare(0, 3, ":::") == 0)) {
             continue;
         }
 
-        const auto parsed = parseMermaidNodeText(rl.trimmed);
+        const auto parsed = parseMermaidNodeText(cleanLine);
         if (parsed.text.empty()) continue;
 
         BuilderNode bn{};
         bn.indent = rl.indent;
-        bn.node.rawUtf8 = parsed.text;
         bn.node.text = toWide(parsed.text);
         bn.node.shape = parsed.shape;
         bn.node.sourceLine = baseSourceLine + rl.lineIndex;
@@ -380,7 +475,6 @@ MindmapDoc parseMermaidMindmap(const std::vector<RawLine>& lines, int baseSource
         doc.root = materialize(materialize, rootIndices[0], 0);
     } else {
         doc.syntheticRoot = true;
-        doc.root.rawUtf8 = "Mind Map";
         doc.root.text = L"Mind Map";
         doc.root.sourceLine = baseSourceLine;
         doc.root.children.reserve(rootIndices.size());
@@ -433,14 +527,28 @@ MindmapDoc parseMarkdownMindmap(const std::vector<RawLine>& lines, int baseSourc
         }
     }
 
+    bool inHtmlComment = false;
     for (size_t li = startLine; li < lines.size(); ++li) {
         const auto& rl = lines[li];
-        if (rl.trimmed.empty()) continue;
-        // Skip HTML comment single-lines `<!-- ... -->` and pure horizontal rules `---`
-        if (rl.trimmed.size() >= 4 && rl.trimmed.compare(0, 4, "<!--") == 0) continue;
-        if (rl.trimmed == "---" || rl.trimmed == "***" || rl.trimmed == "___") continue;
-
-        const std::string_view t = rl.trimmed;
+        std::string_view t = rl.trimmed;
+        if (inHtmlComment) {
+            const size_t closeC = t.find("-->");
+            if (closeC == std::string_view::npos) continue;
+            inHtmlComment = false;
+            t = trimSpaces(t.substr(closeC + 3));
+        }
+        while (t.size() >= 4 && t.compare(0, 4, "<!--") == 0) {
+            const size_t closeC = t.find("-->", 4);
+            if (closeC == std::string_view::npos) {
+                inHtmlComment = true;
+                t = {};
+                break;
+            }
+            t = trimSpaces(t.substr(closeC + 3));
+        }
+        if (t.empty()) continue;
+        // Skip pure horizontal rules `---`
+        if (t == "---" || t == "***" || t == "___") continue;
 
         // 1. ATX Heading (# .. ######)
         if (t[0] == '#') {
@@ -463,7 +571,6 @@ MindmapDoc parseMarkdownMindmap(const std::vector<RawLine>& lines, int baseSourc
                 const std::string cleaned = cleanInlineMarkdownLabel(title);
                 if (!cleaned.empty()) {
                     BuilderNode bn{};
-                    bn.node.rawUtf8 = cleaned;
                     bn.node.text = toWide(cleaned);
                     bn.node.sourceLine = baseSourceLine + rl.lineIndex;
                     const size_t myIdx = pool.size();
@@ -509,7 +616,6 @@ MindmapDoc parseMarkdownMindmap(const std::vector<RawLine>& lines, int baseSourc
         if (cleaned.empty()) continue;
 
         BuilderNode bn{};
-        bn.node.rawUtf8 = cleaned;
         bn.node.text = toWide(cleaned);
         bn.node.sourceLine = baseSourceLine + rl.lineIndex;
         const size_t myIdx = pool.size();
@@ -546,7 +652,6 @@ MindmapDoc parseMarkdownMindmap(const std::vector<RawLine>& lines, int baseSourc
         doc.root = materialize(materialize, topLevel[0], 0);
     } else {
         doc.syntheticRoot = true;
-        doc.root.rawUtf8 = "Mind Map";
         doc.root.text = L"Mind Map";
         doc.root.sourceLine = baseSourceLine;
         doc.root.children.reserve(topLevel.size());
@@ -748,7 +853,7 @@ bool isMindmapFenceBlock(std::string_view lang, std::string_view codeUtf8) {
     return false;
 }
 
-// 扫描 Markdown 源码中的全部围栏代码块并记录语言及起止行号（兼容引用块与列表缩进），
+// 扫描 Markdown 源码中的全部围栏代码块并记录语言及起止行号（兼容引用块与嵌套列表缩进），
 // 供渲染器关联导图/流程图节点对应的编辑器源码行以实现点击跳转。
 std::vector<ScannedFenceBlock> scanFencedCodeBlocks(std::string_view markdownUtf8) {
     std::vector<ScannedFenceBlock> out;
@@ -758,10 +863,20 @@ std::vector<ScannedFenceBlock> scanFencedCodeBlocks(std::string_view markdownUtf
     size_t fenceLen = 0;
     int fenceQuoteDepth = 0;
 
-    auto stripQuotes = [](std::string_view line, int& outDepth, size_t& outFirstNonSpace, int& outIndent) {
+    struct OpenList {
+        int quoteDepth = 0;
+        int indent = 0;
+        int contentIndent = 0;
+        char kind = 0;
+    };
+    std::vector<OpenList> listStack;
+    bool prevWasBlank = true;
+
+    auto stripQuotes = [](std::string_view line, int& outDepth, size_t& outAfterQuotes,
+                          size_t& outFirstNonSpace, int& outIndent, int maxDepth = -1) {
         outDepth = 0;
         size_t pos = 0;
-        while (pos < line.size()) {
+        while (pos < line.size() && (maxDepth < 0 || outDepth < maxDepth)) {
             size_t sp = pos;
             while (sp < line.size() && line[sp] == ' ' && sp - pos < 3) ++sp;
             if (sp < line.size() && line[sp] == '>') {
@@ -772,6 +887,7 @@ std::vector<ScannedFenceBlock> scanFencedCodeBlocks(std::string_view markdownUtf
                 break;
             }
         }
+        outAfterQuotes = pos;
         int ind = 0;
         while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
             ind += (line[pos] == '\t') ? 4 : 1;
@@ -781,14 +897,61 @@ std::vector<ScannedFenceBlock> scanFencedCodeBlocks(std::string_view markdownUtf
         outIndent = ind;
     };
 
+    auto detectListMarker = [](std::string_view body, int& markerW, size_t& markerB, char& kind) {
+        size_t p = 0;
+        int ind = 0;
+        while (p < body.size() && body[p] == ' ' && ind < 3) { ++ind; ++p; }
+        if (p >= body.size()) return false;
+        const char ch = body[p];
+        if (ch == '-' || ch == '*' || ch == '+') {
+            if (p + 1 < body.size() && (body[p + 1] == ' ' || body[p + 1] == '\t')) {
+                size_t ws = p + 1;
+                int wsCols = 0;
+                while (ws < body.size() && (body[ws] == ' ' || body[ws] == '\t')) {
+                    wsCols += (body[ws] == '\t') ? 4 : 1;
+                    ++ws;
+                }
+                if (ws >= body.size()) wsCols = 1;
+                else if (wsCols >= 5) wsCols = 1;
+                markerW = ind + 1 + wsCols;
+                markerB = ws;
+                kind = ch;
+                return true;
+            }
+            return false;
+        }
+        if (ch >= '0' && ch <= '9') {
+            size_t d = p;
+            while (d < body.size() && body[d] >= '0' && body[d] <= '9' && d - p < 9) ++d;
+            if (d < body.size() && (body[d] == '.' || body[d] == ')')) {
+                if (d + 1 < body.size() && (body[d + 1] == ' ' || body[d + 1] == '\t')) {
+                    size_t ws = d + 1;
+                    int wsCols = 0;
+                    while (ws < body.size() && (body[ws] == ' ' || body[ws] == '\t')) {
+                        wsCols += (body[ws] == '\t') ? 4 : 1;
+                        ++ws;
+                    }
+                    if (ws >= body.size()) wsCols = 1;
+                    else if (wsCols >= 5) wsCols = 1;
+                    markerW = ind + static_cast<int>(d - p + 1) + wsCols;
+                    markerB = ws;
+                    kind = body[d];
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
     for (const auto& rl : lines) {
         int qDepth = 0;
+        size_t afterQuotes = 0;
         size_t first = 0;
         int indent = 0;
-        stripQuotes(rl.text, qDepth, first, indent);
-        const std::string_view body = (first < rl.text.size()) ? rl.text.substr(first) : std::string_view{};
 
         if (fenceLen > 0) {
+            stripQuotes(rl.text, qDepth, afterQuotes, first, indent, fenceQuoteDepth);
+            const std::string_view body = (first < rl.text.size()) ? rl.text.substr(first) : std::string_view{};
             if (qDepth < fenceQuoteDepth) {
                 fenceLen = 0;
             } else if (!body.empty() && body[0] == fenceChar) {
@@ -796,26 +959,107 @@ std::vector<ScannedFenceBlock> scanFencedCodeBlocks(std::string_view markdownUtf
                 while (run < body.size() && body[run] == fenceChar) ++run;
                 if (run >= fenceLen && trimSpaces(body.substr(run)).empty()) {
                     fenceLen = 0;
+                    prevWasBlank = false;
                     continue;
                 }
             }
-            if (fenceLen > 0) continue;
+            if (fenceLen > 0) {
+                prevWasBlank = false;
+                continue;
+            }
         }
 
-        if (!body.empty() && (body[0] == '`' || body[0] == '~')) {
-            size_t run = 0;
-            while (run < body.size() && body[run] == body[0]) ++run;
-            if (run >= 3 && (body[0] == '~' || body.find('`', run) == std::string_view::npos)) {
-                const std::string_view info = trimSpaces(body.substr(run));
-                // Allow fences indented inside list items (indent > 3) only if info string is present or standard indent <= 3
-                if (indent <= 3 || !info.empty()) {
-                    fenceChar = body[0];
+        stripQuotes(rl.text, qDepth, afterQuotes, first, indent);
+        while (!listStack.empty() && listStack.back().quoteDepth > qDepth) listStack.pop_back();
+        if (first >= rl.text.size()) {
+            prevWasBlank = true;
+            continue;
+        }
+
+        int containerCols = 0;
+        for (size_t idx = listStack.size(); idx > 0; --idx) {
+            if (listStack[idx - 1].quoteDepth == qDepth && listStack[idx - 1].contentIndent <= indent) {
+                containerCols = listStack[idx - 1].contentIndent;
+                break;
+            }
+        }
+        auto stripContainer = [&](int cols, int& outRel, size_t& outRelFirst) {
+            size_t p = afterQuotes;
+            int c = 0;
+            while (p < rl.text.size() && c < cols) {
+                if (rl.text[p] == ' ') { ++c; ++p; }
+                else if (rl.text[p] == '\t') { c += 4; ++p; }
+                else break;
+            }
+            const size_t baseOff = p;
+            int rel = (c > cols) ? (c - cols) : 0;
+            while (p < rl.text.size() && (rl.text[p] == ' ' || rl.text[p] == '\t')) {
+                rel += (rl.text[p] == '\t') ? 4 : 1;
+                ++p;
+            }
+            outRel = rel;
+            outRelFirst = p;
+            return baseOff;
+        };
+
+        int relIndent = indent;
+        size_t relFirst = first;
+        size_t bodyOff = stripContainer(containerCols, relIndent, relFirst);
+
+        int mW = 0;
+        size_t mB = 0;
+        char mKind = 0;
+        if (relIndent <= 3 && detectListMarker(rl.text.substr(bodyOff), mW, mB, mKind)) {
+            while (!listStack.empty() && listStack.back().quoteDepth == qDepth &&
+                   (listStack.back().indent > indent ||
+                    (listStack.back().indent == indent && listStack.back().kind != mKind))) {
+                listStack.pop_back();
+            }
+            if (listStack.empty() || listStack.back().quoteDepth != qDepth || listStack.back().indent != indent) {
+                listStack.push_back({qDepth, indent, indent + mW, mKind});
+            } else {
+                listStack.back().contentIndent = indent + mW;
+            }
+            const std::string_view rem = trimSpaces(rl.text.substr(bodyOff + mB));
+            if (!rem.empty() && (rem[0] == '`' || rem[0] == '~')) {
+                size_t run = 0;
+                while (run < rem.size() && rem[run] == rem[0]) ++run;
+                if (run >= 3 && (rem[0] == '~' || rem.find('`', run) == std::string_view::npos)) {
+                    const std::string_view info = trimSpaces(rem.substr(run));
+                    fenceChar = rem[0];
                     fenceLen = run;
                     fenceQuoteDepth = qDepth;
                     out.push_back({normalizeCodeLang(info), rl.lineIndex, rl.lineIndex + 1});
                 }
             }
+            prevWasBlank = false;
+            continue;
         }
+
+        if (prevWasBlank) {
+            while (!listStack.empty() && listStack.back().quoteDepth == qDepth &&
+                   listStack.back().contentIndent > indent) {
+                listStack.pop_back();
+            }
+            containerCols = (!listStack.empty() && listStack.back().quoteDepth == qDepth)
+                                ? listStack.back().contentIndent
+                                : 0;
+            stripContainer(containerCols, relIndent, relFirst);
+        }
+
+        const std::string_view body = (first < rl.text.size()) ? rl.text.substr(first) : std::string_view{};
+        if (relIndent <= 3 && !body.empty() && (body[0] == '`' || body[0] == '~')) {
+            size_t run = 0;
+            while (run < body.size() && body[run] == body[0]) ++run;
+            if (run >= 3 && (body[0] == '~' || body.find('`', run) == std::string_view::npos)) {
+                const std::string_view info = trimSpaces(body.substr(run));
+                fenceChar = body[0];
+                fenceLen = run;
+                fenceQuoteDepth = qDepth;
+                out.push_back({normalizeCodeLang(info), rl.lineIndex, rl.lineIndex + 1});
+            }
+        }
+        prevWasBlank = false;
     }
 
     return out;

@@ -24,6 +24,7 @@ namespace {
 
 bool isSpaceChar(char c) { return c == ' ' || c == '\t'; }
 bool isAsciiDigit(char c) { return c >= '0' && c <= '9'; }
+bool isAsciiByte(char c) { return static_cast<unsigned char>(c) < 128; }
 
 size_t countCharRun(std::string_view s, size_t pos, char ch) {
     size_t i = pos;
@@ -38,6 +39,64 @@ bool isEscapedByBackslash(std::string_view s, size_t pos) {
         --pos;
     }
     return (slashes & 1u) != 0u;
+}
+
+bool asciiIEqualsPrefix(std::string_view s, std::string_view lowerPrefix) {
+    if (s.size() < lowerPrefix.size()) return false;
+    for (size_t i = 0; i < lowerPrefix.size(); ++i) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != lowerPrefix[i]) return false;
+    }
+    return true;
+}
+
+uint32_t decodePrevUtf8Codepoint(std::string_view s, size_t pos) {
+    if (pos == 0) return 0;
+    size_t p = pos - 1;
+    size_t steps = 0;
+    while (p > 0 && steps < 3 && (static_cast<unsigned char>(s[p]) & 0xC0u) == 0x80u) {
+        --p;
+        ++steps;
+    }
+    const unsigned char b0 = static_cast<unsigned char>(s[p]);
+    if (b0 < 0x80u) return b0;
+    if ((b0 & 0xE0u) == 0xC0u && p + 1 < pos) {
+        return ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[p + 1]) & 0x3Fu);
+    }
+    if ((b0 & 0xF0u) == 0xE0u && p + 2 < pos) {
+        return ((b0 & 0x0Fu) << 12) |
+               ((static_cast<unsigned char>(s[p + 1]) & 0x3Fu) << 6) |
+               (static_cast<unsigned char>(s[p + 2]) & 0x3Fu);
+    }
+    if ((b0 & 0xF8u) == 0xF0u && p + 3 < pos) {
+        return ((b0 & 0x07u) << 18) |
+               ((static_cast<unsigned char>(s[p + 1]) & 0x3Fu) << 12) |
+               ((static_cast<unsigned char>(s[p + 2]) & 0x3Fu) << 6) |
+               (static_cast<unsigned char>(s[p + 3]) & 0x3Fu);
+    }
+    return b0;
+}
+
+bool isCjkOrOpenDelimiterBefore(std::string_view s, size_t pos) {
+    if (pos == 0) return false;
+    const uint32_t cp = decodePrevUtf8Codepoint(s, pos);
+    if (cp == '(' || cp == '[' || cp == '{') return true;
+    if (cp >= 0x2000u && cp <= 0x206Fu) return true;
+    if (cp >= 0x2E80u && cp <= 0x9FFFu) return true;
+    if (cp >= 0xF900u && cp <= 0xFAFFu) return true;
+    if (cp >= 0xFF00u && cp <= 0xFFEFu) return true;
+    if (cp >= 0x20000u && cp <= 0x2FA1Fu) return true;
+    return false;
+}
+
+bool isCurrencyPrefixText(std::string_view seg) {
+    while (!seg.empty() && isSpaceChar(seg.back())) seg.remove_suffix(1);
+    if (seg.empty() || !isAsciiDigit(seg.front())) return false;
+    for (char c : seg) {
+        if (!isAsciiDigit(c) && c != '.' && c != ',') return false;
+    }
+    return true;
 }
 
 bool looksLikeCalloutHeader(std::string_view s) {
@@ -62,6 +121,12 @@ bool looksLikeCalloutHeader(std::string_view s) {
     return false;
 }
 
+bool isAtxHeadingBody(std::string_view body) {
+    if (body.empty() || body[0] != '#') return false;
+    const size_t hashes = countCharRun(body, 0, '#');
+    return hashes >= 1 && hashes <= 6 && (hashes == body.size() || isSpaceChar(body[hashes]));
+}
+
 bool isStandaloneHrBody(std::string_view body) {
     if (body.empty()) return false;
     const char ch = body[0];
@@ -80,40 +145,314 @@ bool isFenceOpenerBody(std::string_view body, size_t indent) {
     return runLen >= 3 && (body[0] == '~' || body.find('`', runLen) == std::string_view::npos);
 }
 
+bool detectMathListMarker(std::string_view body, size_t& markerWidth, size_t& markerBytes, char& markerKind) {
+    if (body.empty() || isStandaloneHrBody(body)) return false;
+    const char c = body[0];
+    if (c == '-' || c == '*' || c == '+') {
+        if (body.size() == 1) {
+            markerKind = c;
+            markerWidth = 2;
+            markerBytes = 1;
+            return true;
+        }
+        if (isSpaceChar(body[1])) {
+            size_t spCols = 0;
+            size_t p = 1;
+            while (p < body.size() && isSpaceChar(body[p])) {
+                spCols += (body[p] == '\t') ? 4 : 1;
+                ++p;
+            }
+            if (p == body.size() || spCols >= 5) spCols = 1;
+            markerKind = c;
+            markerWidth = 1 + spCols;
+            markerBytes = p;
+            return true;
+        }
+        return false;
+    }
+    if (isAsciiDigit(c)) {
+        size_t d = 0;
+        while (d < body.size() && d < 9 && isAsciiDigit(body[d])) ++d;
+        if (d > 0 && d < body.size() && (body[d] == '.' || body[d] == ')')) {
+            if (d + 1 == body.size()) {
+                markerKind = body[d];
+                markerWidth = d + 2;
+                markerBytes = d + 1;
+                return true;
+            }
+            if (isSpaceChar(body[d + 1])) {
+                size_t spCols = 0;
+                size_t p = d + 1;
+                while (p < body.size() && isSpaceChar(body[p])) {
+                    spCols += (body[p] == '\t') ? 4 : 1;
+                    ++p;
+                }
+                if (p == body.size() || spCols >= 5) spCols = 1;
+                markerKind = body[d];
+                markerWidth = d + 1 + spCols;
+                markerBytes = p;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::string makeMathQuotePrefix(int depth, size_t indentCols) {
+    std::string out;
+    if (depth > 0) {
+        out.reserve(static_cast<size_t>(depth) * 2 + indentCols);
+        for (int i = 0; i < depth; ++i) {
+            if (i > 0) out.push_back(' ');
+            out.push_back('>');
+        }
+        out.push_back(' ');
+    }
+    if (indentCols > 0) out.append(indentCols, ' ');
+    return out;
+}
+
+bool isBareMathEnvironmentName(std::string_view env) {
+    static constexpr std::string_view kEnvs[] = {
+        "equation", "equation*",
+        "align", "align*", "aligned",
+        "gather", "gather*", "gathered",
+        "multline", "multline*",
+        "flalign", "flalign*",
+        "alignat", "alignat*",
+        "eqnarray", "eqnarray*",
+    };
+    for (auto name : kEnvs) {
+        if (env == name) return true;
+    }
+    return false;
+}
+
 // Checks whether a line looks like a Markdown pipe table row.
 bool looksLikeTableRow(std::string_view line, size_t from) {
     bool hasPipe = false;
     bool inCode = false;
     for (size_t i = from; i < line.size(); ++i) {
-        if (line[i] == '\\' && i + 1 < line.size()) { ++i; continue; }
+        if (line[i] == '\\' && i + 1 < line.size()) {
+            i += isAsciiByte(line[i + 1]) ? 1 : 0;
+            continue;
+        }
         if (line[i] == '`') { inCode = !inCode; continue; }
         if (!inCode && line[i] == '|') { hasPipe = true; break; }
     }
     return hasPipe;
 }
 
-// 扫描单行正文中的行内数学公式（$...$ / $$...$$）并替换为内部占位标记：
-// 保护反斜杠转义与行内代码跨度，同时对单 '$' 施加起止空白、后续数字及表格跨列防误判约束。
+bool hasValidClosingSingleDollarAfter(std::string_view line, size_t bodyStart, bool tableRow) {
+    const size_t n = line.size();
+    if (bodyStart >= n || isSpaceChar(line[bodyStart])) return false;
+    for (size_t j = bodyStart; j < n;) {
+        if (line[j] == '\\' && j + 1 < n) {
+            j += isAsciiByte(line[j + 1]) ? 2 : 1;
+            continue;
+        }
+        if (line[j] == '`') return false;
+        if (tableRow && line[j] == '|' && j + 1 < n && line[j + 1] == '$' &&
+            isCurrencyPrefixText(line.substr(bodyStart, j - bodyStart))) {
+            return false;
+        }
+        if (line[j] == '$') {
+            const size_t closeRun = countCharRun(line, j, '$');
+            if (closeRun == 1 && j > bodyStart && !isSpaceChar(line[j - 1]) &&
+                !(j + 1 < n && isAsciiDigit(line[j + 1]))) {
+                return true;
+            }
+            return false;
+        }
+        ++j;
+    }
+    return false;
+}
+
+struct InlineScanState {
+    size_t openCodeTicks = 0;
+    bool inHtmlComment = false;
+    bool allowCrossLineCode = true;
+    bool emitPrefix = true;
+    bool allowCrossLineMath = false;
+    bool unclosedMathStarted = false;
+    size_t unclosedMathBodyStart = 0;
+    size_t unclosedMathOutPos = 0;
+    size_t resumedAfterCodeCloseOffset = 0;
+    size_t resumedAfterCodeCloseOutLen = 0;
+};
+
+// 扫描单行正文中的行内数学公式（$...$ / $$...$$ / \(...\)）并替换为内部占位标记：
+// 保护反斜杠转义、跨行行内代码、链接 URL、自动链接、HTML 注释，同时对单 '$' 施加
+// 起止空白、CJK+货币（$5）、后续数字及表格跨列防误判约束。
 std::string preprocessInlineMathOnLine(
     std::string_view line,
     size_t startOffset,
-    std::vector<ExtractedMath>& items) {
+    std::vector<ExtractedMath>& items,
+    InlineScanState& state) {
     std::string out;
     out.reserve(line.size() + 16);
-    out.append(line.substr(0, startOffset));
+    if (state.emitPrefix) {
+        out.append(line.substr(0, startOffset));
+    }
+
+    state.unclosedMathStarted = false;
+    state.unclosedMathBodyStart = 0;
+    state.unclosedMathOutPos = 0;
+    state.resumedAfterCodeCloseOffset = startOffset;
+    state.resumedAfterCodeCloseOutLen = out.size();
 
     const bool tableRow = looksLikeTableRow(line, startOffset);
     const size_t n = line.size();
+    size_t i = startOffset;
 
-    for (size_t i = startOffset; i < n;) {
-        // Backslash escape: keep intact so \$ isn't treated as math
+    if (state.inHtmlComment) {
+        const size_t endPos = line.find("-->", i);
+        if (endPos == std::string_view::npos) {
+            out.append(line.substr(i));
+            return out;
+        }
+        out.append(line.substr(i, endPos + 3 - i));
+        i = endPos + 3;
+        state.inHtmlComment = false;
+    }
+
+    if (state.openCodeTicks > 0) {
+        size_t j = i;
+        size_t closePos = std::string_view::npos;
+        while (j < n) {
+            if (line[j] == '`') {
+                const size_t r = countCharRun(line, j, '`');
+                if (r == state.openCodeTicks) {
+                    closePos = j + r;
+                    break;
+                }
+                j += r;
+                continue;
+            }
+            ++j;
+        }
+        if (closePos == std::string_view::npos) {
+            out.append(line.substr(i));
+            return out;
+        }
+        out.append(line.substr(i, closePos - i));
+        i = closePos;
+        state.openCodeTicks = 0;
+        state.resumedAfterCodeCloseOffset = i;
+        state.resumedAfterCodeCloseOutLen = out.size();
+    }
+
+    while (i < n) {
+        // Inline LaTeX math `\(...\)` (checked before generic backslash escape)
+        if (line[i] == '\\' && i + 1 < n && line[i + 1] == '(') {
+            size_t j = i + 2;
+            size_t closeAt = std::string_view::npos;
+            while (j < n) {
+                if (line[j] == '\\' && j + 1 < n) {
+                    if (line[j + 1] == ')') {
+                        closeAt = j;
+                        break;
+                    }
+                    j += isAsciiByte(line[j + 1]) ? 2 : 1;
+                    continue;
+                }
+                ++j;
+            }
+            if (closeAt != std::string_view::npos) {
+                std::string_view body = line.substr(i + 2, closeAt - (i + 2));
+                while (!body.empty() && isSpaceChar(body.front())) body.remove_prefix(1);
+                while (!body.empty() && isSpaceChar(body.back())) body.remove_suffix(1);
+                if (!body.empty()) {
+                    const size_t idx = items.size();
+                    items.push_back({std::string(body), false});
+                    out.append(kMathInlineStartUtf8);
+                    out.append(std::to_string(idx));
+                    out.append(kMathInlineEndUtf8);
+                    i = closeAt + 2;
+                    continue;
+                }
+            }
+        }
+
+        // Backslash escape: keep intact so \$ isn't treated as math (never split multibyte UTF-8)
         if (line[i] == '\\' && i + 1 < n) {
-            out.append(line.substr(i, 2));
-            i += 2;
+            if (isAsciiByte(line[i + 1])) {
+                out.append(line.substr(i, 2));
+                i += 2;
+            } else {
+                out.push_back(line[i]);
+                ++i;
+            }
             continue;
         }
 
-        // Inline code span: skip untouched
+        // HTML comment `<!-- ... -->`
+        if (line.compare(i, 4, "<!--") == 0) {
+            const size_t endPos = line.find("-->", i + 4);
+            if (endPos != std::string_view::npos) {
+                out.append(line.substr(i, endPos + 3 - i));
+                i = endPos + 3;
+                continue;
+            }
+            state.inHtmlComment = true;
+            out.append(line.substr(i));
+            break;
+        }
+
+        // Markdown link / image destination `](...)` (protect URLs containing '$')
+        if (line[i] == ']' && i + 1 < n && line[i + 1] == '(') {
+            size_t j = i + 2;
+            int parenDepth = 1;
+            while (j < n && parenDepth > 0) {
+                if (line[j] == '\\' && j + 1 < n) {
+                    j += isAsciiByte(line[j + 1]) ? 2 : 1;
+                    continue;
+                }
+                if (line[j] == '(') ++parenDepth;
+                else if (line[j] == ')') {
+                    --parenDepth;
+                    if (parenDepth == 0) { ++j; break; }
+                    ++j;
+                    continue;
+                }
+                ++j;
+            }
+            if (parenDepth == 0) {
+                out.append(line.substr(i, j - i));
+                i = j;
+                continue;
+            }
+            out.push_back(']');
+            ++i;
+            continue;
+        }
+
+        // Autolink `<https://...>` / `<mailto:...>` / `<user@domain>`
+        if (line[i] == '<') {
+            const std::string_view rest = line.substr(i + 1);
+            const bool schemeLike = asciiIEqualsPrefix(rest, "http://") ||
+                                    asciiIEqualsPrefix(rest, "https://") ||
+                                    asciiIEqualsPrefix(rest, "ftp://") ||
+                                    asciiIEqualsPrefix(rest, "mailto:");
+            size_t j = i + 1;
+            bool sawAt = false;
+            bool closed = false;
+            while (j < n) {
+                const char ch = line[j];
+                if (ch == '>') { closed = true; break; }
+                if (ch == '<' || isSpaceChar(ch)) break;
+                if (ch == '@') sawAt = true;
+                ++j;
+            }
+            if (closed && (schemeLike || sawAt) && j > i + 1) {
+                out.append(line.substr(i, j + 1 - i));
+                i = j + 1;
+                continue;
+            }
+        }
+
+        // Inline code span: skip untouched (supports multi-line code spans within paragraph)
         if (line[i] == '`') {
             const size_t ticks = countCharRun(line, i, '`');
             size_t j = i + ticks;
@@ -135,6 +474,11 @@ std::string preprocessInlineMathOnLine(
                 i = closePos;
                 continue;
             }
+            if (state.allowCrossLineCode) {
+                state.openCodeTicks = ticks;
+                out.append(line.substr(i));
+                break;
+            }
             out.append(line.substr(i, ticks));
             i += ticks;
             continue;
@@ -149,30 +493,41 @@ std::string preprocessInlineMathOnLine(
 
                 // Single-$ opener rule: cannot immediately be followed by space/tab or end of line
                 if (bodyStart < n && (isDisplay || !isSpaceChar(line[bodyStart]))) {
+                    const bool startsDigit = (!isDisplay && isAsciiDigit(line[bodyStart]));
                     size_t j = bodyStart;
                     size_t closeAt = std::string_view::npos;
+                    bool hitBoundary = false;
                     while (j < n) {
                         if (line[j] == '\\' && j + 1 < n) {
-                            j += 2;
+                            j += isAsciiByte(line[j + 1]) ? 2 : 1;
                             continue;
                         }
                         if (!isDisplay && line[j] == '`') {
-                            // Never let an unclosed currency '$' swallow an inline code span
+                            hitBoundary = true;
                             break;
                         }
                         if (tableRow && line[j] == '|') {
-                            if ((j > bodyStart && isSpaceChar(line[j - 1])) ||
-                                (j + 1 < n && isSpaceChar(line[j + 1]))) {
+                            if (j + 1 < n && line[j + 1] == '$' &&
+                                isCurrencyPrefixText(line.substr(bodyStart, j - bodyStart))) {
+                                hitBoundary = true;
                                 break;
                             }
                         }
                         if (line[j] == '$') {
+                            hitBoundary = true;
                             const size_t closeRun = countCharRun(line, j, '$');
                             if (closeRun == dollars) {
                                 const bool hasBody = (j > bodyStart);
                                 const bool spaceBeforeClose = (!isDisplay && j > bodyStart && isSpaceChar(line[j - 1]));
                                 const bool digitAfterClose = (!isDisplay && j + dollars < n && isAsciiDigit(line[j + dollars]));
-                                if (hasBody && !spaceBeforeClose && !digitAfterClose) {
+                                bool currencyProseConflict = false;
+                                if (startsDigit && hasBody && !spaceBeforeClose && !digitAfterClose) {
+                                    if (isCjkOrOpenDelimiterBefore(line, j) &&
+                                        hasValidClosingSingleDollarAfter(line, j + 1, tableRow)) {
+                                        currencyProseConflict = true;
+                                    }
+                                }
+                                if (hasBody && !spaceBeforeClose && !digitAfterClose && !currencyProseConflict) {
                                     closeAt = j;
                                 }
                             }
@@ -196,6 +551,12 @@ std::string preprocessInlineMathOnLine(
                             i = closeAt + dollars;
                             continue;
                         }
+                    } else if (!isDisplay && !hitBoundary && !tableRow && state.allowCrossLineMath) {
+                        state.unclosedMathStarted = true;
+                        state.unclosedMathBodyStart = bodyStart;
+                        state.unclosedMathOutPos = out.size();
+                        out.append(line.substr(i));
+                        break;
                     }
                 }
             }
@@ -241,11 +602,14 @@ MathLinePrefix scanMathLinePrefix(std::string_view line, int maxQuoteDepth) {
 size_t findUnescapedDoubleDollar(std::string_view s, size_t from) {
     for (size_t i = from; i + 1 < s.size();) {
         if (s[i] == '\\' && i + 1 < s.size()) {
-            i += 2;
+            i += isAsciiByte(s[i + 1]) ? 2 : 1;
             continue;
         }
-        if (s[i] == '$' && s[i + 1] == '$') {
-            return i;
+        if (s[i] == '$') {
+            const size_t runLen = countCharRun(s, i, '$');
+            if (runLen == 2) return i;
+            i += runLen;
+            continue;
         }
         ++i;
     }
@@ -257,20 +621,25 @@ size_t findTrailingClosingDoubleDollar(std::string_view s) {
     while (end > 0 && isSpaceChar(s[end - 1])) --end;
     if (end < 2 || s[end - 2] != '$' || s[end - 1] != '$') return std::string_view::npos;
     const size_t pos = end - 2;
+    if (pos > 0 && s[pos - 1] == '$') return std::string_view::npos;
     if (isEscapedByBackslash(s, pos)) return std::string_view::npos;
     return pos;
 }
 
-bool breaksBlockquoteMathContinuation(std::string_view line, int openQuoteDepth) {
+bool breaksBlockquoteMathContinuation(std::string_view line, int openQuoteDepth, bool prevLineWasBlank) {
     // A fenced code block opener at any quote depth breaks an unclosed $$ lookahead
     const auto fullPfx = scanMathLinePrefix(line, -1);
     const std::string_view fullBody = line.substr(fullPfx.firstNonSpace);
     if (isFenceOpenerBody(fullBody, fullPfx.indentAfterQuotes)) return true;
 
-    if (openQuoteDepth <= 0) return false;
-
-    const auto kp = scanMathLinePrefix(line, openQuoteDepth);
+    const auto kp = (openQuoteDepth > 0) ? scanMathLinePrefix(line, openQuoteDepth) : fullPfx;
     const std::string_view kb = line.substr(kp.firstNonSpace);
+
+    if (prevLineWasBlank && (openQuoteDepth == 0 || kp.quoteDepth == openQuoteDepth) && kp.indentAfterQuotes <= 3) {
+        if (isAtxHeadingBody(kb) || isStandaloneHrBody(kb)) return true;
+    }
+
+    if (openQuoteDepth <= 0) return false;
 
     // Another Callout header inside quote breaks an unclosed $$ lookahead
     if (kp.quoteDepth > 0 && looksLikeCalloutHeader(kb)) return true;
@@ -280,13 +649,7 @@ bool breaksBlockquoteMathContinuation(std::string_view line, int openQuoteDepth)
         if (kb.empty()) return true;
         // Block-level Markdown breakers outside the quote cannot be lazy LaTeX math lines
         if (kp.indentAfterQuotes <= 3) {
-            if (kb[0] == '#') {
-                const size_t hashes = countCharRun(kb, 0, '#');
-                if (hashes >= 1 && hashes <= 6 && (hashes == kb.size() || isSpaceChar(kb[hashes]))) {
-                    return true;
-                }
-            }
-            if (isStandaloneHrBody(kb)) return true;
+            if (isAtxHeadingBody(kb) || isStandaloneHrBody(kb)) return true;
         }
     }
     return false;
@@ -317,165 +680,556 @@ MathPreprocessResult extractMarkdownMath(std::string_view utf8) {
         pos = nl + 1;
     }
 
+    struct OpenList {
+        int quoteDepth = 0;
+        size_t markerIndent = 0;
+        size_t contentCol = 0;
+        char markerKind = 0;
+    };
+    std::vector<OpenList> listStack;
+
     size_t fenceWidth = 0;
     char fenceChar = 0;
     int fenceQuoteDepth = 0;
+    size_t fenceBaseIndent = 0;
     bool prevLineBlankOrIndentedCode = true;
 
-    for (size_t idx = 0; idx < lines.size(); ++idx) {
+    InlineScanState inlineState{};
+    int paraQuoteDepth = 0;
+    size_t rbLineIdx = 0;
+    size_t rbResumeCol = 0;
+    size_t rbOutLen = 0;
+    size_t rbItemsLen = 0;
+    size_t noCrossLineCodeBeforeLine = 0;
+    size_t resumeCol = 0;
+
+    auto emitBlockFence = [&](const std::string& firstLinePrefix, const std::string& contLinePrefix,
+                              std::string formula, bool trailingNewline) {
+        const size_t itemIdx = res.items.size();
+        res.items.push_back({std::move(formula), true});
+        res.markdown.append(firstLinePrefix);
+        res.markdown.append("```");
+        res.markdown.append(kMathBlockFenceLang);
+        res.markdown.push_back('\n');
+        res.markdown.append(contLinePrefix);
+        res.markdown.append(std::to_string(itemIdx));
+        res.markdown.push_back('\n');
+        res.markdown.append(contLinePrefix);
+        res.markdown.append("```");
+        if (trailingNewline) res.markdown.push_back('\n');
+    };
+
+    auto rollbackUnclosedCodeSpanIfNeeded = [&](size_t curIdx) -> bool {
+        if (inlineState.openCodeTicks == 0) return false;
+        res.markdown.resize(rbOutLen);
+        res.items.resize(rbItemsLen);
+        inlineState.openCodeTicks = 0;
+        inlineState.inHtmlComment = false;
+        noCrossLineCodeBeforeLine = std::max(noCrossLineCodeBeforeLine, curIdx);
+        return true;
+    };
+
+    size_t idx = 0;
+    while (idx < lines.size()) {
         const std::string_view line = lines[idx].text;
+
+        // 1. Inside an open fenced code block: check quote-depth exit BEFORE appending
+        if (fenceWidth > 0) {
+            const auto fp = scanMathLinePrefix(line, fenceQuoteDepth);
+            if (fp.quoteDepth < fenceQuoteDepth) {
+                fenceWidth = 0;
+                // Fall through to parse current line normally
+            } else {
+                res.markdown.append(line);
+                if (lines[idx].hadNewline) res.markdown.push_back('\n');
+                const std::string_view fbody = line.substr(fp.firstNonSpace);
+                if (!fbody.empty() && fp.indentAfterQuotes >= fenceBaseIndent &&
+                    fp.indentAfterQuotes <= fenceBaseIndent + 3 && fbody[0] == fenceChar) {
+                    const size_t runLen = countCharRun(fbody, 0, fenceChar);
+                    if (runLen >= fenceWidth && fbody.find_first_not_of(" \t", runLen) == std::string_view::npos) {
+                        fenceWidth = 0;
+                    }
+                }
+                prevLineBlankOrIndentedCode = false;
+                resumeCol = 0;
+                ++idx;
+                continue;
+            }
+        }
+
         const auto pfx = scanMathLinePrefix(line, -1);
         const std::string_view body = line.substr(pfx.firstNonSpace);
 
-        // 1. Inside an open fenced code block: pass through verbatim
-        if (fenceWidth > 0) {
+        // If an unclosed inline code span hits a paragraph breaker, roll back & re-scan without cross-line backticks
+        if (inlineState.openCodeTicks > 0 && resumeCol == 0) {
+            const bool breaksPara = body.empty() ||
+                                    pfx.quoteDepth != paraQuoteDepth ||
+                                    isFenceOpenerBody(body, pfx.indentAfterQuotes) ||
+                                    isAtxHeadingBody(body) ||
+                                    isStandaloneHrBody(body) ||
+                                    looksLikeCalloutHeader(body);
+            if (breaksPara && rollbackUnclosedCodeSpanIfNeeded(idx)) {
+                idx = rbLineIdx;
+                resumeCol = rbResumeCol;
+                listStack.clear();
+                prevLineBlankOrIndentedCode = true;
+                continue;
+            }
+        }
+
+        // Continue an active multi-line inline code span or HTML comment within the same paragraph
+        if (resumeCol == 0 && (inlineState.openCodeTicks > 0 || inlineState.inHtmlComment)) {
+            const size_t contOutSize = res.markdown.size();
+            const size_t contItemsSize = res.items.size();
+            const size_t prevOpenTicks = inlineState.openCodeTicks;
+            inlineState.allowCrossLineCode = (idx >= noCrossLineCodeBeforeLine);
+            inlineState.emitPrefix = true;
+            inlineState.allowCrossLineMath = false;
+            res.markdown.append(preprocessInlineMathOnLine(line, pfx.afterQuotes, res.items, inlineState));
+            if (prevOpenTicks > 0 && inlineState.openCodeTicks > 0 &&
+                inlineState.resumedAfterCodeCloseOffset > pfx.afterQuotes) {
+                rbLineIdx = idx;
+                rbResumeCol = inlineState.resumedAfterCodeCloseOffset;
+                rbOutLen = contOutSize + inlineState.resumedAfterCodeCloseOutLen;
+                rbItemsLen = contItemsSize;
+                paraQuoteDepth = pfx.quoteDepth;
+            }
+            if (lines[idx].hadNewline) res.markdown.push_back('\n');
+            prevLineBlankOrIndentedCode = false;
+            ++idx;
+            continue;
+        }
+
+        // Blank line
+        if (body.empty() && resumeCol == 0) {
+            inlineState.inHtmlComment = false;
             res.markdown.append(line);
             if (lines[idx].hadNewline) res.markdown.push_back('\n');
+            prevLineBlankOrIndentedCode = true;
+            ++idx;
+            continue;
+        }
 
-            if (pfx.quoteDepth < fenceQuoteDepth) {
-                fenceWidth = 0;
-            } else if (pfx.indentAfterQuotes <= 3 && !body.empty() && body[0] == fenceChar) {
-                const size_t runLen = countCharRun(body, 0, fenceChar);
-                if (runLen >= fenceWidth && body.find_first_not_of(" \t", runLen) == std::string_view::npos) {
-                    fenceWidth = 0;
+        if (resumeCol == 0) {
+            // Maintain OpenList stack (consistent with markdown.cpp::preserveExtraBlankLines)
+            while (!listStack.empty() && listStack.back().quoteDepth > pfx.quoteDepth) {
+                listStack.pop_back();
+            }
+            size_t markerW = 0;
+            size_t markerB = 0;
+            char markerKind = 0;
+            const bool isList = detectMathListMarker(body, markerW, markerB, markerKind);
+            while (!listStack.empty() && listStack.back().quoteDepth == pfx.quoteDepth &&
+                   pfx.indentAfterQuotes < listStack.back().contentCol) {
+                if (isList && pfx.indentAfterQuotes >= listStack.back().markerIndent &&
+                    markerKind == listStack.back().markerKind) {
+                    listStack.pop_back();
+                    break;
+                }
+                if (prevLineBlankOrIndentedCode) {
+                    listStack.pop_back();
+                } else {
+                    break;
                 }
             }
-            prevLineBlankOrIndentedCode = false;
-            continue;
+
+            size_t baseIndent = (!listStack.empty() && listStack.back().quoteDepth == pfx.quoteDepth)
+                ? listStack.back().contentCol
+                : 0;
+
+            // Indented code block line
+            if (pfx.indentAfterQuotes >= baseIndent + 4 && prevLineBlankOrIndentedCode) {
+                res.markdown.append(line);
+                if (lines[idx].hadNewline) res.markdown.push_back('\n');
+                prevLineBlankOrIndentedCode = true;
+                ++idx;
+                continue;
+            }
+
+            // Opening fenced code block (top-level / blockquote / list)
+            if (pfx.indentAfterQuotes <= baseIndent + 3 && isFenceOpenerBody(body, 0)) {
+                fenceWidth = countCharRun(body, 0, body[0]);
+                fenceChar = body[0];
+                fenceQuoteDepth = pfx.quoteDepth;
+                fenceBaseIndent = baseIndent;
+                res.markdown.append(line);
+                if (lines[idx].hadNewline) res.markdown.push_back('\n');
+                prevLineBlankOrIndentedCode = false;
+                ++idx;
+                continue;
+            }
+
+            std::string_view afterItem = body;
+            size_t blockMathOffset = pfx.firstNonSpace;
+            std::string firstBlockPrefix(line.substr(0, pfx.firstNonSpace));
+            std::string contBlockPrefix(line.substr(0, pfx.firstNonSpace));
+
+            if (isList && pfx.indentAfterQuotes <= baseIndent + 3) {
+                listStack.push_back({pfx.quoteDepth, pfx.indentAfterQuotes, pfx.indentAfterQuotes + markerW, markerKind});
+                baseIndent = listStack.back().contentCol;
+                afterItem = body.substr(markerB);
+                blockMathOffset = pfx.firstNonSpace + markerB;
+                firstBlockPrefix = std::string(line.substr(0, blockMathOffset));
+                contBlockPrefix = makeMathQuotePrefix(pfx.quoteDepth, baseIndent);
+
+                // Same-line fenced code block after list marker (`- ```cpp`)
+                if (isFenceOpenerBody(afterItem, 0)) {
+                    fenceWidth = countCharRun(afterItem, 0, afterItem[0]);
+                    fenceChar = afterItem[0];
+                    fenceQuoteDepth = pfx.quoteDepth;
+                    fenceBaseIndent = baseIndent;
+                    res.markdown.append(line);
+                    if (lines[idx].hadNewline) res.markdown.push_back('\n');
+                    prevLineBlankOrIndentedCode = false;
+                    ++idx;
+                    continue;
+                }
+            }
+
+            const bool atBlockIndent = (pfx.indentAfterQuotes <= baseIndent + 3);
+
+            // 4A. Display Math Block: `$$...$$`
+            if (atBlockIndent && countCharRun(afterItem, 0, '$') == 2) {
+                const std::string_view afterOpen = line.substr(blockMathOffset + 2);
+                const size_t firstCloseOnSameLine = findUnescapedDoubleDollar(afterOpen);
+                if (firstCloseOnSameLine != std::string_view::npos) {
+                    if (afterOpen.find_first_not_of(" \t", firstCloseOnSameLine + 2) == std::string_view::npos) {
+                        std::string_view formula = afterOpen.substr(0, firstCloseOnSameLine);
+                        while (!formula.empty() && isSpaceChar(formula.front())) formula.remove_prefix(1);
+                        while (!formula.empty() && isSpaceChar(formula.back())) formula.remove_suffix(1);
+                        if (!formula.empty()) {
+                            emitBlockFence(firstBlockPrefix, contBlockPrefix, std::string(formula), lines[idx].hadNewline);
+                            prevLineBlankOrIndentedCode = false;
+                            ++idx;
+                            continue;
+                        }
+                    }
+                    // Otherwise (e.g. `$$a$$ and $$b$$` or `$$a$$ trailing`), fall through to inline math!
+                } else {
+                    size_t closeLineIdx = std::string_view::npos;
+                    size_t closeColInBody = std::string_view::npos;
+                    size_t closeTrailingCol = std::string_view::npos;
+                    bool prevLookBlank = false;
+                    for (size_t k = idx + 1; k < lines.size(); ++k) {
+                        if (breaksBlockquoteMathContinuation(lines[k].text, pfx.quoteDepth, prevLookBlank)) break;
+                        const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
+                        const std::string_view kb = lines[k].text.substr(kp.firstNonSpace);
+                        prevLookBlank = kb.empty();
+                        if (countCharRun(kb, 0, '$') == 2) {
+                            closeLineIdx = k;
+                            closeColInBody = 0;
+                            closeTrailingCol = kp.firstNonSpace + 2;
+                            break;
+                        }
+                        const size_t tailPos = findTrailingClosingDoubleDollar(kb);
+                        if (tailPos != std::string_view::npos) {
+                            closeLineIdx = k;
+                            closeColInBody = tailPos;
+                            closeTrailingCol = lines[k].text.size();
+                            break;
+                        }
+                    }
+
+                    if (closeLineIdx != std::string_view::npos) {
+                        std::string formula;
+                        std::string_view firstRest = afterOpen;
+                        while (!firstRest.empty() && isSpaceChar(firstRest.front())) firstRest.remove_prefix(1);
+                        if (!firstRest.empty()) formula.append(firstRest);
+
+                        for (size_t k = idx + 1; k <= closeLineIdx; ++k) {
+                            const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
+                            std::string_view seg = lines[k].text.substr(kp.afterQuotes);
+                            if (k == closeLineIdx) {
+                                const std::string_view kb = lines[k].text.substr(kp.firstNonSpace);
+                                seg = kb.substr(0, closeColInBody);
+                                while (!seg.empty() && isSpaceChar(seg.back())) seg.remove_suffix(1);
+                                if (seg.empty()) continue;
+                            }
+                            if (!formula.empty()) formula.push_back('\n');
+                            formula.append(seg);
+                        }
+                        while (!formula.empty() && (formula.front() == '\n' || isSpaceChar(formula.front()))) formula.erase(formula.begin());
+                        while (!formula.empty() && (formula.back() == '\n' || isSpaceChar(formula.back()))) formula.pop_back();
+
+                        std::string_view trailingText = (closeTrailingCol < lines[closeLineIdx].text.size())
+                            ? lines[closeLineIdx].text.substr(closeTrailingCol)
+                            : std::string_view{};
+                        while (!trailingText.empty() && isSpaceChar(trailingText.front())) trailingText.remove_prefix(1);
+
+                        if (!formula.empty()) {
+                            emitBlockFence(firstBlockPrefix, contBlockPrefix, std::move(formula),
+                                           lines[closeLineIdx].hadNewline || !trailingText.empty());
+                            if (!trailingText.empty()) {
+                                const std::string trailLine = makeMathQuotePrefix(pfx.quoteDepth, 0) + std::string(trailingText);
+                                InlineScanState trailState{};
+                                trailState.allowCrossLineCode = false;
+                                trailState.emitPrefix = true;
+                                trailState.allowCrossLineMath = false;
+                                res.markdown.append(preprocessInlineMathOnLine(trailLine, 0, res.items, trailState));
+                                if (lines[closeLineIdx].hadNewline) res.markdown.push_back('\n');
+                            }
+                            idx = closeLineIdx + 1;
+                            prevLineBlankOrIndentedCode = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 4B. Display Math Block: `\[...\]` (single-line or multi-line)
+            if (atBlockIndent && afterItem.size() >= 2 && afterItem[0] == '\\' && afterItem[1] == '[') {
+                const std::string_view afterOpen = line.substr(blockMathOffset + 2);
+                size_t sameClose = std::string_view::npos;
+                for (size_t j = 0; j + 1 < afterOpen.size(); ++j) {
+                    if (afterOpen[j] == '\\' && afterOpen[j + 1] == ']' && !isEscapedByBackslash(afterOpen, j)) {
+                        sameClose = j;
+                        break;
+                    }
+                }
+                if (sameClose != std::string_view::npos) {
+                    if (afterOpen.find_first_not_of(" \t", sameClose + 2) == std::string_view::npos) {
+                        std::string_view formula = afterOpen.substr(0, sameClose);
+                        while (!formula.empty() && isSpaceChar(formula.front())) formula.remove_prefix(1);
+                        while (!formula.empty() && isSpaceChar(formula.back())) formula.remove_suffix(1);
+                        if (!formula.empty()) {
+                            emitBlockFence(firstBlockPrefix, contBlockPrefix, std::string(formula), lines[idx].hadNewline);
+                            prevLineBlankOrIndentedCode = false;
+                            ++idx;
+                            continue;
+                        }
+                    }
+                } else {
+                    size_t closeLineIdx = std::string_view::npos;
+                    size_t closeColInBody = std::string_view::npos;
+                    size_t closeTrailingCol = std::string_view::npos;
+                    bool prevLookBlank = false;
+                    for (size_t k = idx + 1; k < lines.size(); ++k) {
+                        if (breaksBlockquoteMathContinuation(lines[k].text, pfx.quoteDepth, prevLookBlank)) break;
+                        const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
+                        const std::string_view kb = lines[k].text.substr(kp.firstNonSpace);
+                        prevLookBlank = kb.empty();
+                        if (kb.size() >= 2 && kb[0] == '\\' && kb[1] == ']') {
+                            closeLineIdx = k;
+                            closeColInBody = 0;
+                            closeTrailingCol = kp.firstNonSpace + 2;
+                            break;
+                        }
+                        size_t end = kb.size();
+                        while (end > 0 && isSpaceChar(kb[end - 1])) --end;
+                        if (end >= 2 && kb[end - 2] == '\\' && kb[end - 1] == ']' && !isEscapedByBackslash(kb, end - 2)) {
+                            closeLineIdx = k;
+                            closeColInBody = end - 2;
+                            closeTrailingCol = lines[k].text.size();
+                            break;
+                        }
+                    }
+                    if (closeLineIdx != std::string_view::npos) {
+                        std::string formula;
+                        std::string_view firstRest = afterOpen;
+                        while (!firstRest.empty() && isSpaceChar(firstRest.front())) firstRest.remove_prefix(1);
+                        if (!firstRest.empty()) formula.append(firstRest);
+                        for (size_t k = idx + 1; k <= closeLineIdx; ++k) {
+                            const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
+                            std::string_view seg = lines[k].text.substr(kp.afterQuotes);
+                            if (k == closeLineIdx) {
+                                const std::string_view kb = lines[k].text.substr(kp.firstNonSpace);
+                                seg = kb.substr(0, closeColInBody);
+                                while (!seg.empty() && isSpaceChar(seg.back())) seg.remove_suffix(1);
+                                if (seg.empty()) continue;
+                            }
+                            if (!formula.empty()) formula.push_back('\n');
+                            formula.append(seg);
+                        }
+                        while (!formula.empty() && (formula.front() == '\n' || isSpaceChar(formula.front()))) formula.erase(formula.begin());
+                        while (!formula.empty() && (formula.back() == '\n' || isSpaceChar(formula.back()))) formula.pop_back();
+                        std::string_view trailingText = (closeTrailingCol < lines[closeLineIdx].text.size())
+                            ? lines[closeLineIdx].text.substr(closeTrailingCol)
+                            : std::string_view{};
+                        while (!trailingText.empty() && isSpaceChar(trailingText.front())) trailingText.remove_prefix(1);
+                        if (!formula.empty()) {
+                            emitBlockFence(firstBlockPrefix, contBlockPrefix, std::move(formula),
+                                           lines[closeLineIdx].hadNewline || !trailingText.empty());
+                            if (!trailingText.empty()) {
+                                const std::string trailLine = makeMathQuotePrefix(pfx.quoteDepth, 0) + std::string(trailingText);
+                                InlineScanState trailState{};
+                                trailState.allowCrossLineCode = false;
+                                trailState.emitPrefix = true;
+                                trailState.allowCrossLineMath = false;
+                                res.markdown.append(preprocessInlineMathOnLine(trailLine, 0, res.items, trailState));
+                                if (lines[closeLineIdx].hadNewline) res.markdown.push_back('\n');
+                            }
+                            idx = closeLineIdx + 1;
+                            prevLineBlankOrIndentedCode = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 4C. Bare top-level / blockquote `\begin{env}...\end{env}`
+            if (atBlockIndent && body.compare(0, 7, "\\begin{") == 0) {
+                const size_t rb = body.find('}', 7);
+                if (rb != std::string_view::npos) {
+                    const std::string_view envName = body.substr(7, rb - 7);
+                    if (isBareMathEnvironmentName(envName)) {
+                        const std::string endTag = "\\end{" + std::string(envName) + "}";
+                        const std::string_view sameRest = body.substr(rb + 1);
+                        const size_t sameEndPos = sameRest.find(endTag);
+                        if (sameEndPos != std::string_view::npos &&
+                            sameRest.find_first_not_of(" \t", sameEndPos + endTag.size()) == std::string_view::npos) {
+                            std::string formula(body.substr(0, rb + 1 + sameEndPos + endTag.size()));
+                            emitBlockFence(firstBlockPrefix, contBlockPrefix, std::move(formula), lines[idx].hadNewline);
+                            prevLineBlankOrIndentedCode = false;
+                            ++idx;
+                            continue;
+                        }
+                        if (sameEndPos == std::string_view::npos) {
+                            size_t closeLineIdx = std::string_view::npos;
+                            size_t closeEndCol = std::string_view::npos;
+                            bool prevLookBlank = false;
+                            for (size_t k = idx + 1; k < lines.size(); ++k) {
+                                if (breaksBlockquoteMathContinuation(lines[k].text, pfx.quoteDepth, prevLookBlank)) break;
+                                const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
+                                const std::string_view kb = lines[k].text.substr(kp.firstNonSpace);
+                                prevLookBlank = kb.empty();
+                                const size_t posEnd = kb.find(endTag);
+                                if (posEnd != std::string_view::npos &&
+                                    kb.find_first_not_of(" \t", posEnd + endTag.size()) == std::string_view::npos) {
+                                    closeLineIdx = k;
+                                    closeEndCol = kp.firstNonSpace + posEnd + endTag.size();
+                                    break;
+                                }
+                            }
+                            if (closeLineIdx != std::string_view::npos) {
+                                std::string formula(body);
+                                for (size_t k = idx + 1; k <= closeLineIdx; ++k) {
+                                    const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
+                                    std::string_view seg = (k == closeLineIdx)
+                                        ? lines[k].text.substr(kp.afterQuotes, closeEndCol - kp.afterQuotes)
+                                        : lines[k].text.substr(kp.afterQuotes);
+                                    formula.push_back('\n');
+                                    formula.append(seg);
+                                }
+                                emitBlockFence(firstBlockPrefix, contBlockPrefix, std::move(formula), lines[closeLineIdx].hadNewline);
+                                idx = closeLineIdx + 1;
+                                prevLineBlankOrIndentedCode = false;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // 2. Check for opening fenced code block (``` or ~~~)
-        if (isFenceOpenerBody(body, pfx.indentAfterQuotes)) {
-            const size_t runLen = countCharRun(body, 0, body[0]);
-            fenceWidth = runLen;
-            fenceChar = body[0];
-            fenceQuoteDepth = pfx.quoteDepth;
-            res.markdown.append(line);
-            if (lines[idx].hadNewline) res.markdown.push_back('\n');
-            prevLineBlankOrIndentedCode = false;
-            continue;
-        }
+        // 5. Ordinary line (or resumed tail after cross-line inline math): extract inline spans
+        const size_t scanStart = (resumeCol > 0) ? resumeCol : pfx.afterQuotes;
+        const size_t savedOutSize = res.markdown.size();
+        const size_t savedItemsSize = res.items.size();
 
-        // 3. Indented code block line (4+ spaces after blank or prior indented code)
-        if (body.empty()) {
-            res.markdown.append(line);
-            if (lines[idx].hadNewline) res.markdown.push_back('\n');
-            prevLineBlankOrIndentedCode = true;
-            continue;
-        }
-        if (pfx.indentAfterQuotes >= 4 && prevLineBlankOrIndentedCode) {
-            res.markdown.append(line);
-            if (lines[idx].hadNewline) res.markdown.push_back('\n');
-            prevLineBlankOrIndentedCode = true;
-            continue;
-        }
+        InlineScanState scanSt{};
+        scanSt.allowCrossLineCode = (idx >= noCrossLineCodeBeforeLine);
+        scanSt.emitPrefix = (resumeCol == 0);
+        scanSt.allowCrossLineMath = true;
 
-        // 4. Display Math Block: starts with "$$" (at quote/indent prefix)
-        size_t mathStartInLine = pfx.firstNonSpace;
-        std::string_view blockPrefix = line.substr(0, pfx.firstNonSpace);
-        bool startsDisplayMath = (pfx.indentAfterQuotes <= 3 && body.size() >= 2 && body[0] == '$' && body[1] == '$');
+        std::string processed = preprocessInlineMathOnLine(line, scanStart, res.items, scanSt);
 
-        if (startsDisplayMath) {
-            const std::string_view afterOpen = line.substr(mathStartInLine + 2);
-            // Case A: Check whether closing `$$` already appears on the opener line
-            const size_t firstCloseOnSameLine = findUnescapedDoubleDollar(afterOpen);
-            if (firstCloseOnSameLine != std::string_view::npos) {
-                if (afterOpen.find_first_not_of(" \t", firstCloseOnSameLine + 2) == std::string_view::npos) {
-                    std::string_view formula = afterOpen.substr(0, firstCloseOnSameLine);
-                    while (!formula.empty() && isSpaceChar(formula.front())) formula.remove_prefix(1);
-                    while (!formula.empty() && isSpaceChar(formula.back())) formula.remove_suffix(1);
-                    if (!formula.empty()) {
-                        const size_t itemIdx = res.items.size();
-                        res.items.push_back({std::string(formula), true});
-                        res.markdown.append(blockPrefix);
-                        res.markdown.append("```");
-                        res.markdown.append(kMathBlockFenceLang);
-                        res.markdown.push_back('\n');
-                        res.markdown.append(blockPrefix);
-                        res.markdown.append(std::to_string(itemIdx));
-                        res.markdown.push_back('\n');
-                        res.markdown.append(blockPrefix);
-                        res.markdown.append("```");
-                        if (lines[idx].hadNewline) res.markdown.push_back('\n');
-                        prevLineBlankOrIndentedCode = false;
+        // Multi-line inline `$...$` within the same continuous paragraph
+        if (scanSt.unclosedMathStarted) {
+            size_t foundLine = std::string_view::npos;
+            size_t foundCloseCol = std::string_view::npos;
+            for (size_t k = idx + 1; k < lines.size(); ++k) {
+                const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
+                const std::string_view kb = lines[k].text.substr(kp.firstNonSpace);
+                if (kb.empty() || kp.quoteDepth != pfx.quoteDepth) break;
+                if (isFenceOpenerBody(kb, kp.indentAfterQuotes) || isAtxHeadingBody(kb) ||
+                    isStandaloneHrBody(kb) || looksLikeCalloutHeader(kb) || looksLikeTableRow(lines[k].text, kp.afterQuotes)) {
+                    break;
+                }
+                if (countCharRun(kb, 0, '$') == 2 || kb.compare(0, 2, "\\[") == 0 || kb.compare(0, 7, "\\begin{") == 0) {
+                    break;
+                }
+                bool hitDollarOrTick = false;
+                for (size_t j = kp.afterQuotes; j < lines[k].text.size();) {
+                    if (lines[k].text[j] == '\\' && j + 1 < lines[k].text.size()) {
+                        j += isAsciiByte(lines[k].text[j + 1]) ? 2 : 1;
                         continue;
                     }
-                }
-                // Otherwise (e.g. `$$a$$ and $$b$$` or `$$a$$ trailing`), fall through to inline math!
-            } else {
-                // Case B: Multi-line block `$$\n ... \n$$` — verify a closing `$$` exists before consuming.
-                // Supports Obsidian-style lazy continuation lines inside blockquotes / Callouts.
-                size_t closeLineIdx = std::string_view::npos;
-                size_t closeColInBody = std::string_view::npos;
-                for (size_t k = idx + 1; k < lines.size(); ++k) {
-                    if (breaksBlockquoteMathContinuation(lines[k].text, pfx.quoteDepth)) break;
-                    const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
-                    const std::string_view kb = lines[k].text.substr(kp.firstNonSpace);
-                    // Closing $$ can be at start of line (`$$`) or end of last math line (`... $$`)
-                    if (kb.size() >= 2 && kb[0] == '$' && kb[1] == '$' &&
-                        kb.find_first_not_of(" \t", 2) == std::string_view::npos) {
-                        closeLineIdx = k;
-                        closeColInBody = 0;
+                    if (lines[k].text[j] == '`') {
+                        hitDollarOrTick = true;
                         break;
                     }
-                    const size_t tailPos = findTrailingClosingDoubleDollar(kb);
-                    if (tailPos != std::string_view::npos) {
-                        closeLineIdx = k;
-                        closeColInBody = tailPos;
-                        break;
-                    }
-                }
-
-                if (closeLineIdx != std::string_view::npos) {
-                    std::string formula;
-                    // Text remaining on opener line after $$
-                    std::string_view firstRest = afterOpen;
-                    while (!firstRest.empty() && isSpaceChar(firstRest.front())) firstRest.remove_prefix(1);
-                    if (!firstRest.empty()) {
-                        formula.append(firstRest);
-                    }
-                    for (size_t k = idx + 1; k <= closeLineIdx; ++k) {
-                        const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
-                        std::string_view seg = lines[k].text.substr(kp.afterQuotes);
-                        if (k == closeLineIdx) {
-                            const std::string_view kb = lines[k].text.substr(kp.firstNonSpace);
-                            seg = kb.substr(0, closeColInBody);
-                            while (!seg.empty() && isSpaceChar(seg.back())) seg.remove_suffix(1);
-                            if (seg.empty()) continue;
+                    if (lines[k].text[j] == '$') {
+                        hitDollarOrTick = true;
+                        const size_t closeRun = countCharRun(lines[k].text, j, '$');
+                        if (closeRun == 1 && j > kp.afterQuotes && !isSpaceChar(lines[k].text[j - 1]) &&
+                            !(j + 1 < lines[k].text.size() && isAsciiDigit(lines[k].text[j + 1]))) {
+                            bool currencyConflict = false;
+                            if (isAsciiDigit(line[scanSt.unclosedMathBodyStart]) &&
+                                isCjkOrOpenDelimiterBefore(lines[k].text, j) &&
+                                hasValidClosingSingleDollarAfter(lines[k].text, j + 1, false)) {
+                                currencyConflict = true;
+                            }
+                            if (!currencyConflict) {
+                                foundLine = k;
+                                foundCloseCol = j;
+                            }
                         }
-                        if (!formula.empty()) formula.push_back('\n');
-                        formula.append(seg);
+                        break;
                     }
-                    while (!formula.empty() && (formula.front() == '\n' || isSpaceChar(formula.front()))) formula.erase(formula.begin());
-                    while (!formula.empty() && (formula.back() == '\n' || isSpaceChar(formula.back()))) formula.pop_back();
+                    ++j;
+                }
+                if (hitDollarOrTick) break;
+            }
 
+            if (foundLine != std::string_view::npos) {
+                std::string formula(line.substr(scanSt.unclosedMathBodyStart));
+                for (size_t k = idx + 1; k <= foundLine; ++k) {
+                    const auto kp = scanMathLinePrefix(lines[k].text, pfx.quoteDepth);
+                    std::string_view seg = (k == foundLine)
+                        ? lines[k].text.substr(kp.afterQuotes, foundCloseCol - kp.afterQuotes)
+                        : lines[k].text.substr(kp.afterQuotes);
+                    formula.push_back('\n');
+                    formula.append(seg);
+                }
+                while (!formula.empty() && isSpaceChar(formula.front())) formula.erase(formula.begin());
+                while (!formula.empty() && isSpaceChar(formula.back())) formula.pop_back();
+                if (!formula.empty()) {
                     const size_t itemIdx = res.items.size();
-                    res.items.push_back({std::move(formula), true});
-                    res.markdown.append(blockPrefix);
-                    res.markdown.append("```");
-                    res.markdown.append(kMathBlockFenceLang);
-                    res.markdown.push_back('\n');
-                    res.markdown.append(blockPrefix);
+                    res.items.push_back({std::move(formula), false});
+                    res.markdown.append(processed.substr(0, scanSt.unclosedMathOutPos));
+                    res.markdown.append(kMathInlineStartUtf8);
                     res.markdown.append(std::to_string(itemIdx));
-                    res.markdown.push_back('\n');
-                    res.markdown.append(blockPrefix);
-                    res.markdown.append("```");
-                    if (lines[closeLineIdx].hadNewline) res.markdown.push_back('\n');
-                    idx = closeLineIdx;
+                    res.markdown.append(kMathInlineEndUtf8);
+                    idx = foundLine;
+                    resumeCol = foundCloseCol + 1;
                     prevLineBlankOrIndentedCode = false;
                     continue;
                 }
             }
         }
 
-        // 5. Ordinary line: extract inline $...$ and $$...$$ spans
-        if (line.find('$', pfx.afterQuotes) != std::string_view::npos) {
-            res.markdown.append(preprocessInlineMathOnLine(line, pfx.afterQuotes, res.items));
-        } else {
-            res.markdown.append(line);
+        if (scanSt.openCodeTicks > 0 || scanSt.inHtmlComment) {
+            rbLineIdx = idx;
+            rbResumeCol = resumeCol;
+            rbOutLen = savedOutSize;
+            rbItemsLen = savedItemsSize;
+            paraQuoteDepth = pfx.quoteDepth;
+            inlineState.openCodeTicks = scanSt.openCodeTicks;
+            inlineState.inHtmlComment = scanSt.inHtmlComment;
         }
+
+        res.markdown.append(processed);
         if (lines[idx].hadNewline) res.markdown.push_back('\n');
         prevLineBlankOrIndentedCode = false;
+        resumeCol = 0;
+        ++idx;
+
+        if (idx >= lines.size() && inlineState.openCodeTicks > 0 && rollbackUnclosedCodeSpanIfNeeded(lines.size())) {
+            idx = rbLineIdx;
+            resumeCol = rbResumeCol;
+            listStack.clear();
+            prevLineBlankOrIndentedCode = true;
+        }
     }
 
     return res;
@@ -615,9 +1369,13 @@ const std::unordered_map<std::wstring_view, SymbolEntry>& symbolTable() {
         {L"int", {L"\u222B", MathStyle::BigOp, true}},
         {L"iint", {L"\u222C", MathStyle::BigOp, true}},
         {L"iiint", {L"\u222D", MathStyle::BigOp, true}},
+        {L"iiiint", {L"\u2A0C", MathStyle::BigOp, true}},
         {L"oint", {L"\u222E", MathStyle::BigOp, true}},
+        {L"oiint", {L"\u222F", MathStyle::BigOp, true}},
+        {L"smallint", {L"\u222B", MathStyle::Roman, true}},
         {L"bigcup", {L"\u22C3", MathStyle::BigOp, false}},
         {L"bigcap", {L"\u22C2", MathStyle::BigOp, false}},
+        {L"biguplus", {L"\u2A04", MathStyle::BigOp, false}},
         {L"bigsqcup", {L"\u2A06", MathStyle::BigOp, false}},
         {L"bigvee", {L"\u22C1", MathStyle::BigOp, false}},
         {L"bigwedge", {L"\u22C0", MathStyle::BigOp, false}},
@@ -642,11 +1400,20 @@ const std::unordered_map<std::wstring_view, SymbolEntry>& symbolTable() {
         {L"odot", {L"\u2299", MathStyle::Operator}},
         {L"cup", {L"\u222A", MathStyle::Operator}},
         {L"cap", {L"\u2229", MathStyle::Operator}},
+        {L"uplus", {L"\u228E", MathStyle::Operator}},
+        {L"sqcap", {L"\u2293", MathStyle::Operator}},
+        {L"sqcup", {L"\u2294", MathStyle::Operator}},
+        {L"wr", {L"\u2240", MathStyle::Operator}},
+        {L"bigcirc", {L"\u25EF", MathStyle::Operator}},
+        {L"boxplus", {L"\u229E", MathStyle::Operator}},
+        {L"boxtimes", {L"\u22A0", MathStyle::Operator}},
         {L"setminus", {L"\u2216", MathStyle::Operator}},
         {L"land", {L"\u2227", MathStyle::Operator}},
         {L"wedge", {L"\u2227", MathStyle::Operator}},
         {L"lor", {L"\u2228", MathStyle::Operator}},
         {L"vee", {L"\u2228", MathStyle::Operator}},
+        {L"triangleleft", {L"\u25C3", MathStyle::Operator}},
+        {L"triangleright", {L"\u25B9", MathStyle::Operator}},
         {L"dagger", {L"\u2020", MathStyle::Roman}},
         {L"ddagger", {L"\u2021", MathStyle::Roman}},
 
@@ -654,16 +1421,29 @@ const std::unordered_map<std::wstring_view, SymbolEntry>& symbolTable() {
         {L"le", {L"\u2264", MathStyle::Operator}},
         {L"leq", {L"\u2264", MathStyle::Operator}},
         {L"leqslant", {L"\u2A7D", MathStyle::Operator}},
+        {L"nleq", {L"\u2270", MathStyle::Operator}},
         {L"ge", {L"\u2265", MathStyle::Operator}},
         {L"geq", {L"\u2265", MathStyle::Operator}},
         {L"geqslant", {L"\u2A7E", MathStyle::Operator}},
+        {L"ngeq", {L"\u2271", MathStyle::Operator}},
+        {L"nless", {L"\u226E", MathStyle::Operator}},
+        {L"ngtr", {L"\u226F", MathStyle::Operator}},
         {L"ne", {L"\u2260", MathStyle::Operator}},
         {L"neq", {L"\u2260", MathStyle::Operator}},
         {L"equiv", {L"\u2261", MathStyle::Operator}},
         {L"approx", {L"\u2248", MathStyle::Operator}},
         {L"sim", {L"\u223C", MathStyle::Operator}},
+        {L"nsim", {L"\u2241", MathStyle::Operator}},
         {L"simeq", {L"\u2243", MathStyle::Operator}},
         {L"cong", {L"\u2245", MathStyle::Operator}},
+        {L"ncong", {L"\u2247", MathStyle::Operator}},
+        {L"lesssim", {L"\u2272", MathStyle::Operator}},
+        {L"gtrsim", {L"\u2273", MathStyle::Operator}},
+        {L"triangleq", {L"\u225C", MathStyle::Operator}},
+        {L"doteq", {L"\u2250", MathStyle::Operator}},
+        {L"eqqcolon", {L"\u2255", MathStyle::Operator}},
+        {L"asymp", {L"\u224D", MathStyle::Operator}},
+        {L"bowtie", {L"\u22C8", MathStyle::Operator}},
         {L"propto", {L"\u221D", MathStyle::Operator}},
         {L"ll", {L"\u226A", MathStyle::Operator}},
         {L"gg", {L"\u226B", MathStyle::Operator}},
@@ -675,14 +1455,27 @@ const std::unordered_map<std::wstring_view, SymbolEntry>& symbolTable() {
         {L"supset", {L"\u2283", MathStyle::Operator}},
         {L"subseteq", {L"\u2286", MathStyle::Operator}},
         {L"supseteq", {L"\u2287", MathStyle::Operator}},
+        {L"nsubseteq", {L"\u2288", MathStyle::Operator}},
+        {L"nsupseteq", {L"\u2289", MathStyle::Operator}},
+        {L"subsetneq", {L"\u228A", MathStyle::Operator}},
+        {L"supsetneq", {L"\u228B", MathStyle::Operator}},
+        {L"sqsubset", {L"\u228F", MathStyle::Operator}},
+        {L"sqsupset", {L"\u2290", MathStyle::Operator}},
+        {L"sqsubseteq", {L"\u2291", MathStyle::Operator}},
+        {L"sqsupseteq", {L"\u2292", MathStyle::Operator}},
         {L"in", {L"\u2208", MathStyle::Operator}},
         {L"notin", {L"\u2209", MathStyle::Operator}},
         {L"ni", {L"\u220B", MathStyle::Operator}},
         {L"mid", {L"\u2223", MathStyle::Operator}},
+        {L"nmid", {L"\u2224", MathStyle::Operator}},
         {L"parallel", {L"\u2225", MathStyle::Operator}},
+        {L"nparallel", {L"\u2226", MathStyle::Operator}},
         {L"perp", {L"\u22A5", MathStyle::Operator}},
         {L"models", {L"\u22A8", MathStyle::Operator}},
         {L"vdash", {L"\u22A2", MathStyle::Operator}},
+        {L"vDash", {L"\u22A8", MathStyle::Operator}},
+        {L"nvdash", {L"\u22AC", MathStyle::Operator}},
+        {L"nvDash", {L"\u22AD", MathStyle::Operator}},
         {L"dashv", {L"\u22A3", MathStyle::Operator}},
         {L"coloneqq", {L"\u2254", MathStyle::Operator}},
 
@@ -690,6 +1483,7 @@ const std::unordered_map<std::wstring_view, SymbolEntry>& symbolTable() {
         {L"to", {L"\u2192", MathStyle::Operator}},
         {L"rightarrow", {L"\u2192", MathStyle::Operator}},
         {L"longrightarrow", {L"\u27F6", MathStyle::Operator}},
+        {L"twoheadrightarrow", {L"\u21A0", MathStyle::Operator}},
         {L"leftarrow", {L"\u2190", MathStyle::Operator}},
         {L"longleftarrow", {L"\u27F5", MathStyle::Operator}},
         {L"gets", {L"\u2190", MathStyle::Operator}},
@@ -700,6 +1494,7 @@ const std::unordered_map<std::wstring_view, SymbolEntry>& symbolTable() {
         {L"implies", {L"\u27F9", MathStyle::Operator}},
         {L"Leftarrow", {L"\u21D0", MathStyle::Operator}},
         {L"Longleftarrow", {L"\u27F8", MathStyle::Operator}},
+        {L"impliedby", {L"\u27F8", MathStyle::Operator}},
         {L"Leftrightarrow", {L"\u21D4", MathStyle::Operator}},
         {L"Longleftrightarrow", {L"\u27FA", MathStyle::Operator}},
         {L"iff", {L"\u27FA", MathStyle::Operator}},
@@ -710,12 +1505,21 @@ const std::unordered_map<std::wstring_view, SymbolEntry>& symbolTable() {
         {L"updownarrow", {L"\u2195", MathStyle::Operator}},
         {L"Uparrow", {L"\u21D1", MathStyle::Operator}},
         {L"Downarrow", {L"\u21D3", MathStyle::Operator}},
+        {L"Updownarrow", {L"\u21D5", MathStyle::Operator}},
         {L"nearrow", {L"\u2197", MathStyle::Operator}},
         {L"searrow", {L"\u2198", MathStyle::Operator}},
         {L"swarrow", {L"\u2199", MathStyle::Operator}},
         {L"nwarrow", {L"\u2196", MathStyle::Operator}},
         {L"hookrightarrow", {L"\u21AA", MathStyle::Operator}},
+        {L"hookleftarrow", {L"\u21A9", MathStyle::Operator}},
+        {L"rightharpoonup", {L"\u21C0", MathStyle::Operator}},
+        {L"rightharpoondown", {L"\u21C1", MathStyle::Operator}},
+        {L"leftrightharpoons", {L"\u21CB", MathStyle::Operator}},
         {L"rightleftharpoons", {L"\u21CC", MathStyle::Operator}},
+        {L"leadsto", {L"\u21DD", MathStyle::Operator}},
+        {L"rightsquigarrow", {L"\u21DD", MathStyle::Operator}},
+        {L"nrightarrow", {L"\u219B", MathStyle::Operator}},
+        {L"nRightarrow", {L"\u21CF", MathStyle::Operator}},
 
         // Misc math symbols
         {L"infty", {L"\u221E", MathStyle::Roman}},
@@ -733,20 +1537,42 @@ const std::unordered_map<std::wstring_view, SymbolEntry>& symbolTable() {
         {L"angle", {L"\u2220", MathStyle::Roman}},
         {L"triangle", {L"\u25B3", MathStyle::Roman}},
         {L"square", {L"\u25A1", MathStyle::Roman}},
+        {L"blacksquare", {L"\u25A0", MathStyle::Roman}},
+        {L"Box", {L"\u25A1", MathStyle::Roman}},
+        {L"Diamond", {L"\u25C7", MathStyle::Roman}},
+        {L"lozenge", {L"\u25CA", MathStyle::Roman}},
         {L"diamond", {L"\u22C4", MathStyle::Operator}},
+        {L"surd", {L"\u221A", MathStyle::Roman}},
         {L"degree", {L"\u00B0", MathStyle::Roman}},
         {L"prime", {L"\u2032", MathStyle::Roman}},
+        {L"imath", {L"\u0131", MathStyle::Italic}},
+        {L"jmath", {L"\u0237", MathStyle::Italic}},
         {L"hbar", {L"\u210F", MathStyle::Italic}},
+        {L"hslash", {L"\u210F", MathStyle::Italic}},
         {L"ell", {L"\u2113", MathStyle::Italic}},
         {L"wp", {L"\u2118", MathStyle::Roman}},
         {L"Re", {L"\u211C", MathStyle::Roman}},
         {L"Im", {L"\u2111", MathStyle::Roman}},
         {L"aleph", {L"\u2135", MathStyle::Roman}},
+        {L"complement", {L"\u2201", MathStyle::Roman}},
+        {L"varkappa", {L"\u03F0", MathStyle::Italic}},
+        {L"flat", {L"\u266D", MathStyle::Roman}},
+        {L"natural", {L"\u266E", MathStyle::Roman}},
+        {L"sharp", {L"\u266F", MathStyle::Roman}},
+        {L"clubsuit", {L"\u2663", MathStyle::Roman}},
+        {L"diamondsuit", {L"\u2662", MathStyle::Roman}},
+        {L"heartsuit", {L"\u2661", MathStyle::Roman}},
+        {L"spadesuit", {L"\u2660", MathStyle::Roman}},
         {L"therefore", {L"\u2234", MathStyle::Operator}},
         {L"because", {L"\u2235", MathStyle::Operator}},
         {L"dots", {L"\u2026", MathStyle::Roman}},
         {L"ldots", {L"\u2026", MathStyle::Roman}},
+        {L"dotsc", {L"\u2026", MathStyle::Roman}},
+        {L"dotso", {L"\u2026", MathStyle::Roman}},
         {L"cdots", {L"\u22EF", MathStyle::Roman}},
+        {L"dotsb", {L"\u22EF", MathStyle::Roman}},
+        {L"dotsm", {L"\u22EF", MathStyle::Roman}},
+        {L"dotsi", {L"\u22EF", MathStyle::Roman}},
         {L"vdots", {L"\u22EE", MathStyle::Roman}},
         {L"ddots", {L"\u22F1", MathStyle::Roman}},
         {L"langle", {L"\u27E8", MathStyle::Roman}},
@@ -755,6 +1581,10 @@ const std::unordered_map<std::wstring_view, SymbolEntry>& symbolTable() {
         {L"rfloor", {L"\u230B", MathStyle::Roman}},
         {L"lceil", {L"\u2308", MathStyle::Roman}},
         {L"rceil", {L"\u2309", MathStyle::Roman}},
+        {L"lbrace", {L"{", MathStyle::Roman}},
+        {L"rbrace", {L"}", MathStyle::Roman}},
+        {L"lbrack", {L"[", MathStyle::Roman}},
+        {L"rbrack", {L"]", MathStyle::Roman}},
         {L"vert", {L"|", MathStyle::Roman}},
         {L"lvert", {L"|", MathStyle::Roman}},
         {L"rvert", {L"|", MathStyle::Roman}},
@@ -779,7 +1609,9 @@ const std::unordered_map<std::wstring_view, bool>& operatorNameTable() {
         {L"sech", false}, {L"csch", false}, {L"sgn", false},
         {L"log", false}, {L"ln", false}, {L"lg", false},
         {L"exp", false}, {L"arg", false}, {L"deg", false}, {L"dim", false},
-        {L"hom", false}, {L"ker", false}, {L"mod", false}, {L"bmod", false},
+        {L"hom", false}, {L"ker", false},
+        {L"lcm", false}, {L"rank", false}, {L"tr", false}, {L"Tr", false},
+        {L"diag", false}, {L"Var", false}, {L"Cov", false},
         {L"lim", true}, {L"limsup", true}, {L"liminf", true}, {L"sup", true},
         {L"inf", true}, {L"max", true}, {L"min", true}, {L"det", true},
         {L"gcd", true}, {L"Pr", true}, {L"argmax", true}, {L"argmin", true},
@@ -791,19 +1623,21 @@ bool isAsciiAlphaWide(wchar_t c) {
     return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
 }
 
-// LaTeX 数学表达式递归下降解析器（设最大递归深度 32 防止深层嵌套栈溢出）
+// LaTeX 数学表达式递归下降解析器（设最大递归深度 64 防止深层嵌套栈溢出）
 class LatexParser {
 public:
-    explicit LatexParser(std::wstring_view src) : src_(src) {}
+    explicit LatexParser(std::wstring_view src, int initialDepth = 0)
+        : src_(src), initialDepth_(initialDepth) {}
 
     MathNode parseTopLevel() {
-        return parseSequence(L"", false, 0);
+        return parseSequence(L"", false, initialDepth_);
     }
 
 private:
-    static constexpr int kMaxDepth = 32;
+    static constexpr int kMaxDepth = 64;
     std::wstring_view src_;
     size_t pos_ = 0;
+    int initialDepth_ = 0;
 
     bool eof() const { return pos_ >= src_.size(); }
     wchar_t peek(size_t offset = 0) const { return pos_ + offset < src_.size() ? src_[pos_ + offset] : L'\0'; }
@@ -830,10 +1664,45 @@ private:
     }
 
     void skipOptionalRowSpacing() {
-        skipSpaces();
-        if (!eof() && src_[pos_] == L'[') {
-            size_t rb = src_.find(L']', pos_ + 1);
-            if (rb != std::wstring_view::npos && rb - pos_ <= 24) pos_ = rb + 1;
+        size_t p = pos_;
+        while (p < src_.size() && (src_[p] == L' ' || src_[p] == L'\t')) ++p;
+        if (p >= src_.size() || src_[p] != L'[') return;
+        const size_t rb = src_.find(L']', p + 1);
+        if (rb == std::wstring_view::npos || rb - p > 32) return;
+
+        std::wstring_view spec = src_.substr(p + 1, rb - (p + 1));
+        while (!spec.empty() && (spec.front() == L' ' || spec.front() == L'\t')) spec.remove_prefix(1);
+        while (!spec.empty() && (spec.back() == L' ' || spec.back() == L'\t')) spec.remove_suffix(1);
+        if (spec.empty()) return;
+
+        size_t i = 0;
+        if (spec[i] == L'+' || spec[i] == L'-') ++i;
+        bool hasIntDigits = false;
+        while (i < spec.size() && spec[i] >= L'0' && spec[i] <= L'9') {
+            hasIntDigits = true;
+            ++i;
+        }
+        bool hasFracDigits = false;
+        if (i < spec.size() && spec[i] == L'.') {
+            ++i;
+            while (i < spec.size() && spec[i] >= L'0' && spec[i] <= L'9') {
+                hasFracDigits = true;
+                ++i;
+            }
+        }
+        if (!hasIntDigits && !hasFracDigits) return;
+
+        while (i < spec.size() && (spec[i] == L' ' || spec[i] == L'\t')) ++i;
+        const std::wstring_view unit = spec.substr(i);
+        static constexpr std::wstring_view kUnits[] = {
+            L"pt", L"em", L"ex", L"mm", L"cm", L"in", L"px", L"mu", L"bp", L"sp", L"pc", L"dd", L"cc"
+        };
+        bool unitValid = false;
+        for (auto u : kUnits) {
+            if (unit == u) { unitValid = true; break; }
+        }
+        if (unitValid) {
+            pos_ = rb + 1;
         }
     }
 
@@ -903,10 +1772,14 @@ private:
             ++pos_;
             return std::wstring(1, c);
         }
+        if (c == L'<') { ++pos_; return L"\u27E8"; }
+        if (c == L'>') { ++pos_; return L"\u27E9"; }
         if (c == L'\\') {
             const std::wstring cmd = readCommandName();
-            if (cmd == L"{") return L"{";
-            if (cmd == L"}") return L"}";
+            if (cmd == L"{" || cmd == L"lbrace") return L"{";
+            if (cmd == L"}" || cmd == L"rbrace") return L"}";
+            if (cmd == L"lbrack") return L"[";
+            if (cmd == L"rbrack") return L"]";
             if (cmd == L"|" || cmd == L"Vert" || cmd == L"lVert" || cmd == L"rVert") return L"\u2016";
             if (cmd == L"vert" || cmd == L"lvert" || cmd == L"rvert") return L"|";
             if (cmd == L"langle") return L"\u27E8";
@@ -918,20 +1791,127 @@ private:
             if (cmd == L"backslash") return L"\\";
             if (cmd == L"uparrow") return L"\u2191";
             if (cmd == L"downarrow") return L"\u2193";
+            if (cmd == L"updownarrow") return L"\u2195";
+            if (cmd == L"Uparrow") return L"\u21D1";
+            if (cmd == L"Downarrow") return L"\u21D3";
+            if (cmd == L"Updownarrow") return L"\u21D5";
             return cmd;
         }
         ++pos_;
         return std::wstring(1, c);
     }
 
-    // 递归覆写子树样式；对黑板粗体/花体/哥特体直接转换其 Unicode 数学字母码点
+    // 读取无花括号或花括号内的 TeX 尺寸参数并换算为 em 宽度（供 \hspace / \kern / \mkern 使用）
+    std::wstring readDimensionRaw() {
+        skipSpaces();
+        if (eof()) return {};
+        if (src_[pos_] == L'{') return readBracedRawText();
+        const size_t start = pos_;
+        if (src_[pos_] == L'+' || src_[pos_] == L'-') ++pos_;
+        while (!eof() && ((src_[pos_] >= L'0' && src_[pos_] <= L'9') || src_[pos_] == L'.')) ++pos_;
+        while (!eof() && (src_[pos_] == L' ' || src_[pos_] == L'\t')) ++pos_;
+        while (!eof() && isAsciiAlphaWide(src_[pos_])) ++pos_;
+        return std::wstring(src_.substr(start, pos_ - start));
+    }
+
+    static float parseLengthToEm(std::wstring_view raw) {
+        while (!raw.empty() && (raw.front() == L' ' || raw.front() == L'\t')) raw.remove_prefix(1);
+        while (!raw.empty() && (raw.back() == L' ' || raw.back() == L'\t')) raw.remove_suffix(1);
+        if (raw.empty()) return 0.40f;
+
+        size_t i = 0;
+        float sign = 1.0f;
+        if (raw[i] == L'+') { ++i; }
+        else if (raw[i] == L'-') { sign = -1.0f; ++i; }
+
+        double num = 0.0;
+        bool hasDigits = false;
+        while (i < raw.size() && raw[i] >= L'0' && raw[i] <= L'9') {
+            hasDigits = true;
+            num = num * 10.0 + (raw[i] - L'0');
+            ++i;
+        }
+        if (i < raw.size() && raw[i] == L'.') {
+            ++i;
+            double frac = 0.1;
+            while (i < raw.size() && raw[i] >= L'0' && raw[i] <= L'9') {
+                hasDigits = true;
+                num += (raw[i] - L'0') * frac;
+                frac *= 0.1;
+                ++i;
+            }
+        }
+        if (!hasDigits) return 0.40f;
+
+        while (i < raw.size() && (raw[i] == L' ' || raw[i] == L'\t')) ++i;
+        const std::wstring_view unit = raw.substr(i);
+        const float val = sign * static_cast<float>(num);
+        float em = 0.40f;
+        if (unit == L"em") em = val;
+        else if (unit == L"ex") em = val * 0.48f;
+        else if (unit == L"mu") em = val / 18.0f;
+        else if (unit == L"pt" || unit == L"bp") em = val / 11.0f;
+        else if (unit == L"pc") em = val * 1.1f;
+        else if (unit == L"px") em = val / 16.0f;
+        else if (unit == L"mm") em = val * 0.28f;
+        else if (unit == L"cm") em = val * 2.8f;
+        else if (unit == L"in") em = val * 7.2f;
+        else if (unit.empty()) em = val;
+        return std::clamp(em, -4.0f, 20.0f);
+    }
+
+    // 解析 \operatorname{...} 内部文本，处理 \, / \: / \; / \  及反斜杠转义
+    std::wstring parseOperatorNameText() {
+        const std::wstring raw = readBracedRawText();
+        std::wstring out;
+        out.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == L'\\' && i + 1 < raw.size()) {
+                const wchar_t nx = raw[i + 1];
+                if (nx == L',') { out.push_back(L'\u2009'); ++i; continue; }
+                if (nx == L':') { out.push_back(L'\u2005'); ++i; continue; }
+                if (nx == L';') { out.push_back(L'\u2004'); ++i; continue; }
+                if (nx == L' ') { out.push_back(L' '); ++i; continue; }
+                if (nx == L'!') { ++i; continue; }
+                if (isAsciiAlphaWide(nx)) {
+                    size_t j = i + 1;
+                    while (j < raw.size() && isAsciiAlphaWide(raw[j])) ++j;
+                    const std::wstring_view sub = std::wstring_view(raw).substr(i + 1, j - (i + 1));
+                    const auto& syms = symbolTable();
+                    if (auto it = syms.find(sub); it != syms.end()) {
+                        out.append(it->second.glyph);
+                    } else {
+                        out.append(sub);
+                    }
+                    i = j - 1;
+                    continue;
+                }
+                out.push_back(nx);
+                ++i;
+                continue;
+            }
+            out.push_back(raw[i]);
+        }
+        return out;
+    }
+
+    // 递归覆写子树样式；对黑板粗体/花体/哥特体直接转换其 Unicode 数学字母码点，
+    // 对 Operator/Punct/BigOp 仅在请求粗体时保留间距/算子语义并设 forceBold。
     void applyStyleRecursive(MathNode& node, MathStyle style) {
         if (node.kind == MathNodeKind::Text) {
+            if (node.style == MathStyle::Operator || node.style == MathStyle::Punct || node.style == MathStyle::BigOp) {
+                if (style == MathStyle::Bold || style == MathStyle::BoldItalic) {
+                    node.forceBold = true;
+                }
+                return;
+            }
             if (style == MathStyle::Blackboard || style == MathStyle::Calligraphic || style == MathStyle::Fraktur) {
                 std::wstring mapped;
                 for (wchar_t ch : node.text) mapped += mapMathAlpha(ch, style);
                 node.text = std::move(mapped);
                 node.style = MathStyle::Roman;
+            } else if (style == MathStyle::BoldItalic) {
+                node.style = (node.style == MathStyle::Roman) ? MathStyle::Bold : MathStyle::BoldItalic;
             } else {
                 node.style = style;
             }
@@ -965,56 +1945,227 @@ private:
         if (eof() || depth >= kMaxDepth) return MathNode{};
         if (src_[pos_] == L'{') {
             ++pos_;
-            MathNode inner = parseSequence(L"}", false, depth + 1);
+            MathNode inner = parseSequence(L"}", false, depth);
             if (!eof() && src_[pos_] == L'}') ++pos_;
             return inner;
         }
-        return parseAtom(depth + 1, /*singleToken=*/true);
+        return parseAtom(depth, /*singleToken=*/true);
     }
 
     MathNode parseOptionalBracketArg(int depth) {
         skipSpaces();
         if (eof() || src_[pos_] != L'[' || depth >= kMaxDepth) return MathNode{};
         ++pos_;
-        MathNode inner = parseSequence(L"]", false, depth + 1);
+        MathNode inner = parseSequence(L"]", false, depth);
         if (!eof() && src_[pos_] == L']') ++pos_;
         return inner;
+    }
+
+    // 解析文本模式参数（\text / \textbf / \textit / \texttt / \textrm / \mbox）：
+    // 支持内嵌 $...$ 数学子式、\, / \  / ~ 与嵌套字体修饰命令。
+    MathNode parseTextModeArg(MathStyle baseStyle, int depth) {
+        skipSpaces();
+        if (eof() || depth >= kMaxDepth) return MathNode{};
+        if (src_[pos_] != L'{') {
+            if (src_[pos_] == L'\\') {
+                const std::wstring sub = readCommandName();
+                return makeText(sub, baseStyle);
+            }
+            return makeText(std::wstring(1, src_[pos_++]), baseStyle);
+        }
+        ++pos_;
+        MathNode row{};
+        row.kind = MathNodeKind::Row;
+        std::wstring buf;
+        auto flushBuf = [&]() {
+            if (!buf.empty()) {
+                row.children.push_back(makeText(std::move(buf), baseStyle));
+                buf.clear();
+            }
+        };
+
+        while (!eof()) {
+            const wchar_t c = src_[pos_];
+            if (c == L'}') {
+                ++pos_;
+                break;
+            }
+            if (c == L'{') {
+                flushBuf();
+                MathNode inner = parseTextModeArg(baseStyle, depth + 1);
+                if (!inner.isEmpty()) row.children.push_back(std::move(inner));
+                continue;
+            }
+            if (c == L'$') {
+                size_t j = pos_ + 1;
+                int bdepth = 0;
+                size_t closeAt = std::wstring_view::npos;
+                while (j < src_.size()) {
+                    if (src_[j] == L'\\' && j + 1 < src_.size()) {
+                        j += 2;
+                        continue;
+                    }
+                    if (src_[j] == L'{') ++bdepth;
+                    else if (src_[j] == L'}') {
+                        if (bdepth == 0) break;
+                        --bdepth;
+                    } else if (src_[j] == L'$' && bdepth == 0) {
+                        closeAt = j;
+                        break;
+                    }
+                    ++j;
+                }
+                if (closeAt != std::wstring_view::npos) {
+                    flushBuf();
+                    const std::wstring_view mathSlice = src_.substr(pos_ + 1, closeAt - (pos_ + 1));
+                    LatexParser subParser(mathSlice, depth + 1);
+                    MathNode m = subParser.parseTopLevel();
+                    if (!m.isEmpty()) row.children.push_back(std::move(m));
+                    pos_ = closeAt + 1;
+                    continue;
+                }
+                buf.push_back(c);
+                ++pos_;
+                continue;
+            }
+            if (c == L'~') {
+                flushBuf();
+                row.children.push_back(makeSpace(0.33f));
+                ++pos_;
+                continue;
+            }
+            if (c == L'\\') {
+                const std::wstring cmd = readCommandName();
+                if (cmd == L",") { flushBuf(); row.children.push_back(makeSpace(0.17f)); continue; }
+                if (cmd == L":") { flushBuf(); row.children.push_back(makeSpace(0.22f)); continue; }
+                if (cmd == L";") { flushBuf(); row.children.push_back(makeSpace(0.28f)); continue; }
+                if (cmd == L"!") { flushBuf(); row.children.push_back(makeSpace(-0.14f)); continue; }
+                if (cmd == L" ") { buf.push_back(L' '); continue; }
+                if (cmd == L"quad") { flushBuf(); row.children.push_back(makeSpace(0.90f)); continue; }
+                if (cmd == L"qquad") { flushBuf(); row.children.push_back(makeSpace(1.80f)); continue; }
+                if (cmd == L"{" || cmd == L"}" || cmd == L"%" || cmd == L"$" || cmd == L"&" || cmd == L"#" || cmd == L"_" || cmd == L"-") {
+                    buf.append(cmd);
+                    continue;
+                }
+                if (cmd == L"textbf") {
+                    flushBuf();
+                    MathNode inner = parseTextModeArg(MathStyle::Bold, depth + 1);
+                    if (!inner.isEmpty()) row.children.push_back(std::move(inner));
+                    continue;
+                }
+                if (cmd == L"textit") {
+                    flushBuf();
+                    MathNode inner = parseTextModeArg(MathStyle::Italic, depth + 1);
+                    if (!inner.isEmpty()) row.children.push_back(std::move(inner));
+                    continue;
+                }
+                if (cmd == L"texttt") {
+                    flushBuf();
+                    MathNode inner = parseTextModeArg(MathStyle::Mono, depth + 1);
+                    if (!inner.isEmpty()) row.children.push_back(std::move(inner));
+                    continue;
+                }
+                if (cmd == L"textrm" || cmd == L"text" || cmd == L"mbox") {
+                    flushBuf();
+                    MathNode inner = parseTextModeArg(MathStyle::Roman, depth + 1);
+                    if (!inner.isEmpty()) row.children.push_back(std::move(inner));
+                    continue;
+                }
+                if (cmd == L"emph") {
+                    flushBuf();
+                    const MathStyle emp = (baseStyle == MathStyle::Italic) ? MathStyle::Roman : MathStyle::Italic;
+                    MathNode inner = parseTextModeArg(emp, depth + 1);
+                    if (!inner.isEmpty()) row.children.push_back(std::move(inner));
+                    continue;
+                }
+                if (cmd == L"textbackslash") { buf.push_back(L'\\'); continue; }
+                if (cmd == L"dots" || cmd == L"ldots") { buf.push_back(L'\u2026'); continue; }
+                buf.append(cmd);
+                continue;
+            }
+            buf.push_back(c);
+            ++pos_;
+        }
+        flushBuf();
+        if (row.children.empty()) return makeText(L"", baseStyle);
+        if (row.children.size() == 1) return std::move(row.children[0]);
+        return row;
+    }
+
+    void skipOptionalPlacementSpec() {
+        skipSpaces();
+        if (pos_ + 2 < src_.size() && src_[pos_] == L'[' && src_[pos_ + 2] == L']') {
+            const wchar_t ch = src_[pos_ + 1];
+            if (ch == L't' || ch == L'b' || ch == L'c') pos_ += 3;
+        }
+    }
+
+    static bool isStarredMatrixEnv(std::wstring_view envName) {
+        return envName == L"pmatrix*" || envName == L"bmatrix*" || envName == L"Bmatrix*" ||
+               envName == L"vmatrix*" || envName == L"Vmatrix*" || envName == L"matrix*";
     }
 
     // 解析 \begin{env}...\end{env} 二维网格环境（各类矩阵、cases 分段、align 对齐与 array 列规格），
     // 以 '&' 分列、'\\'（含可选 [行距]）分行构建 Matrix 节点。
     MathNode parseEnvironment(const std::wstring& envName, int depth) {
-        // Skip optional alignment spec for array (`\begin{array}{ccc}`) or column count for alignat (`\begin{alignat}{2}`)
         std::string colAligns;
+        char starAlign = '\0';
         if (envName == L"array") {
+            skipOptionalPlacementSpec();
             const std::wstring spec = readBracedRawText();
             for (wchar_t ch : spec) {
                 if (ch == L'l' || ch == L'c' || ch == L'r') colAligns.push_back(static_cast<char>(ch));
             }
+        } else if (envName == L"subarray") {
+            const std::wstring spec = readBracedRawText();
+            for (wchar_t ch : spec) {
+                if (ch == L'l' || ch == L'c' || ch == L'r') { starAlign = static_cast<char>(ch); break; }
+            }
+        } else if (envName == L"aligned" || envName == L"gathered") {
+            skipOptionalPlacementSpec();
         } else if (envName == L"alignat" || envName == L"alignat*" || envName == L"alignedat") {
+            skipOptionalPlacementSpec();
             (void)readBracedRawText();
+            skipOptionalPlacementSpec();
+        } else if (isStarredMatrixEnv(envName)) {
+            skipSpaces();
+            if (pos_ + 2 < src_.size() && src_[pos_] == L'[' && src_[pos_ + 2] == L']') {
+                const wchar_t ch = src_[pos_ + 1];
+                if (ch == L'l' || ch == L'c' || ch == L'r') {
+                    starAlign = static_cast<char>(ch);
+                    pos_ += 3;
+                }
+            }
         }
 
         MathNode mat{};
         mat.kind = MathNodeKind::Matrix;
         mat.colAligns = std::move(colAligns);
-        mat.isSmall = (envName == L"smallmatrix");
+        mat.isSmall = (envName == L"smallmatrix" || envName == L"subarray");
         mat.isCases = (envName == L"cases" || envName == L"dcases" || envName == L"rcases" || envName == L"drcases");
         mat.isAligned = (envName == L"aligned" || envName == L"align" || envName == L"align*" ||
+                         envName == L"flalign" || envName == L"flalign*" ||
                          envName == L"alignat" || envName == L"alignat*" || envName == L"alignedat" ||
                          envName == L"split" || envName == L"eqnarray" || envName == L"eqnarray*");
 
-        if (envName == L"pmatrix") { mat.leftDelim = L"("; mat.rightDelim = L")"; }
-        else if (envName == L"bmatrix") { mat.leftDelim = L"["; mat.rightDelim = L"]"; }
-        else if (envName == L"Bmatrix") { mat.leftDelim = L"{"; mat.rightDelim = L"}"; }
-        else if (envName == L"vmatrix") { mat.leftDelim = L"|"; mat.rightDelim = L"|"; }
-        else if (envName == L"Vmatrix") { mat.leftDelim = L"\u2016"; mat.rightDelim = L"\u2016"; }
+        if (envName == L"dcases" || envName == L"drcases") {
+            mat.displayOverride = 1;
+        } else if (!mat.isAligned && envName != L"gather" && envName != L"gather*" &&
+                   envName != L"gathered" && envName != L"multline" && envName != L"multline*") {
+            mat.displayOverride = 0;
+        }
+
+        if (envName == L"pmatrix" || envName == L"pmatrix*") { mat.leftDelim = L"("; mat.rightDelim = L")"; }
+        else if (envName == L"bmatrix" || envName == L"bmatrix*") { mat.leftDelim = L"["; mat.rightDelim = L"]"; }
+        else if (envName == L"Bmatrix" || envName == L"Bmatrix*") { mat.leftDelim = L"{"; mat.rightDelim = L"}"; }
+        else if (envName == L"vmatrix" || envName == L"vmatrix*") { mat.leftDelim = L"|"; mat.rightDelim = L"|"; }
+        else if (envName == L"Vmatrix" || envName == L"Vmatrix*") { mat.leftDelim = L"\u2016"; mat.rightDelim = L"\u2016"; }
         else if (envName == L"cases" || envName == L"dcases") { mat.leftDelim = L"{"; mat.rightDelim = L""; }
         else if (envName == L"rcases" || envName == L"drcases") { mat.leftDelim = L""; mat.rightDelim = L"}"; }
 
         std::vector<MathNode> currentRow;
         while (!eof() && depth < kMaxDepth) {
-            MathNode cell = parseSequence(L"", true, depth + 1);
+            MathNode cell = parseSequence(L"", true, depth);
             currentRow.push_back(std::move(cell));
 
             if (eof()) break;
@@ -1048,6 +2199,11 @@ private:
                 mat.rows.push_back(std::move(currentRow));
             }
         }
+        if (starAlign != '\0') {
+            size_t maxCols = 0;
+            for (const auto& r : mat.rows) maxCols = std::max(maxCols, r.size());
+            if (maxCols > 0) mat.colAligns.assign(maxCols, starAlign);
+        }
         return mat;
     }
 
@@ -1080,9 +2236,8 @@ private:
             if (cmd == L"thinspace") return makeSpace(0.17f);
             if (cmd == L"quad") return makeSpace(0.90f);
             if (cmd == L"qquad") return makeSpace(1.80f);
-            if (cmd == L"hspace" || cmd == L"hspace*" || cmd == L"kern") {
-                (void)readBracedRawText();
-                return makeSpace(0.40f);
+            if (cmd == L"hspace" || cmd == L"hspace*" || cmd == L"kern" || cmd == L"mkern") {
+                return makeSpace(parseLengthToEm(readDimensionRaw()));
             }
 
             // Escaped literal punctuation
@@ -1093,6 +2248,13 @@ private:
 
             // Fractions & binomials
             if (cmd == L"frac" || cmd == L"dfrac" || cmd == L"tfrac" || cmd == L"cfrac") {
+                if (cmd == L"cfrac") {
+                    skipSpaces();
+                    if (pos_ + 2 < src_.size() && src_[pos_] == L'[' && src_[pos_ + 2] == L']' &&
+                        (src_[pos_ + 1] == L'l' || src_[pos_ + 1] == L'r' || src_[pos_ + 1] == L'c')) {
+                        pos_ += 3;
+                    }
+                }
                 MathNode n{};
                 n.kind = MathNodeKind::Frac;
                 n.hasBar = true;
@@ -1139,12 +2301,40 @@ private:
                 }
                 return n;
             }
-            if (cmd == L"big" || cmd == L"Big" || cmd == L"bigg" || cmd == L"Bigg" ||
-                cmd == L"bigl" || cmd == L"bigr" || cmd == L"Bigl" || cmd == L"Bigr" ||
-                cmd == L"biggl" || cmd == L"biggr" || cmd == L"Biggl" || cmd == L"Biggr" ||
-                cmd == L"middle") {
+            if (cmd == L"right") {
                 const std::wstring d = readDelimiter();
-                return makeText(d.empty() ? L"" : d, MathStyle::Roman);
+                return d.empty() ? MathNode{} : makeText(d, MathStyle::Roman);
+            }
+            if (cmd == L"middle") {
+                const std::wstring d = readDelimiter();
+                if (d.empty()) return MathNode{};
+                MathNode n = makeText(d, MathStyle::Operator);
+                n.isMiddleDelim = true;
+                return n;
+            }
+            {
+                float bigScale = 0.0f;
+                bool isMid = false;
+                if (cmd == L"big" || cmd == L"bigl" || cmd == L"bigr" || cmd == L"bigm") {
+                    bigScale = 1.25f;
+                    isMid = (cmd == L"bigm");
+                } else if (cmd == L"Big" || cmd == L"Bigl" || cmd == L"Bigr" || cmd == L"Bigm") {
+                    bigScale = 1.75f;
+                    isMid = (cmd == L"Bigm");
+                } else if (cmd == L"bigg" || cmd == L"biggl" || cmd == L"biggr" || cmd == L"biggm") {
+                    bigScale = 2.25f;
+                    isMid = (cmd == L"biggm");
+                } else if (cmd == L"Bigg" || cmd == L"Biggl" || cmd == L"Biggr" || cmd == L"Biggm") {
+                    bigScale = 2.75f;
+                    isMid = (cmd == L"Biggm");
+                }
+                if (bigScale > 0.0f) {
+                    const std::wstring d = readDelimiter();
+                    if (d.empty()) return MathNode{};
+                    MathNode n = makeText(d, isMid ? MathStyle::Operator : MathStyle::Roman);
+                    n.delimScale = bigScale;
+                    return n;
+                }
             }
 
             // Environments \begin{...} ... \end{...}
@@ -1184,6 +2374,19 @@ private:
                 return n;
             }
 
+            // Extensible arrows (\xrightarrow, \xleftarrow, ...)
+            if (cmd == L"xrightarrow" || cmd == L"xleftarrow" || cmd == L"xleftrightarrow" ||
+                cmd == L"xRightarrow" || cmd == L"xLeftarrow" || cmd == L"xLeftrightarrow") {
+                MathNode under = parseOptionalBracketArg(depth + 1);
+                MathNode over = parseRequiredArg(depth + 1);
+                MathNode n{};
+                n.kind = MathNodeKind::ExtArrow;
+                n.arrowKind = cmd;
+                n.children.push_back(std::move(over));
+                n.children.push_back(std::move(under));
+                return n;
+            }
+
             // Accents & decorations
             auto makeAccent = [&](MathAccentKind ak) {
                 MathNode n{};
@@ -1202,37 +2405,63 @@ private:
             if (cmd == L"vec") return makeAccent(MathAccentKind::Vec);
             if (cmd == L"overrightarrow") return makeAccent(MathAccentKind::OverRightArrow);
             if (cmd == L"overleftarrow") return makeAccent(MathAccentKind::OverLeftArrow);
+            if (cmd == L"overleftrightarrow") return makeAccent(MathAccentKind::OverLeftRightArrow);
+            if (cmd == L"underrightarrow") return makeAccent(MathAccentKind::UnderRightArrow);
+            if (cmd == L"underleftarrow") return makeAccent(MathAccentKind::UnderLeftArrow);
             if (cmd == L"dot") return makeAccent(MathAccentKind::Dot);
             if (cmd == L"ddot") return makeAccent(MathAccentKind::Ddot);
+            if (cmd == L"dddot") return makeAccent(MathAccentKind::Dddot);
+            if (cmd == L"ddddot") return makeAccent(MathAccentKind::Ddddot);
+            if (cmd == L"check") return makeAccent(MathAccentKind::Check);
+            if (cmd == L"breve") return makeAccent(MathAccentKind::Breve);
+            if (cmd == L"acute") return makeAccent(MathAccentKind::Acute);
+            if (cmd == L"grave") return makeAccent(MathAccentKind::Grave);
+            if (cmd == L"mathring") return makeAccent(MathAccentKind::MathRing);
             if (cmd == L"overbrace") return makeAccent(MathAccentKind::Overbrace);
             if (cmd == L"underbrace") return makeAccent(MathAccentKind::Underbrace);
             if (cmd == L"cancel") return makeAccent(MathAccentKind::Cancel);
+            if (cmd == L"bcancel") return makeAccent(MathAccentKind::BCancel);
+            if (cmd == L"xcancel") return makeAccent(MathAccentKind::XCancel);
             if (cmd == L"boxed") return makeAccent(MathAccentKind::Boxed);
 
             // Text & font style commands
-            if (cmd == L"text" || cmd == L"textrm" || cmd == L"mbox" || cmd == L"operatorname" || cmd == L"operatorname*") {
-                const std::wstring raw = readBracedRawText();
-                return makeText(raw, MathStyle::Roman);
+            if (cmd == L"operatorname" || cmd == L"operatorname*") {
+                MathNode n = makeText(parseOperatorNameText(), (cmd == L"operatorname*") ? MathStyle::BigOp : MathStyle::Roman);
+                n.isNamedOp = true;
+                return n;
             }
-            if (cmd == L"textbf") return makeText(readBracedRawText(), MathStyle::Bold);
-            if (cmd == L"textit") return makeText(readBracedRawText(), MathStyle::Italic);
-            if (cmd == L"texttt" || cmd == L"mathtt") return makeText(readBracedRawText(), MathStyle::Mono);
+            if (cmd == L"text" || cmd == L"textrm" || cmd == L"mbox") {
+                return parseTextModeArg(MathStyle::Roman, depth + 1);
+            }
+            if (cmd == L"textbf") return parseTextModeArg(MathStyle::Bold, depth + 1);
+            if (cmd == L"textit") return parseTextModeArg(MathStyle::Italic, depth + 1);
+            if (cmd == L"texttt") return parseTextModeArg(MathStyle::Mono, depth + 1);
+            if (cmd == L"mathtt") {
+                MathNode arg = parseRequiredArg(depth + 1);
+                applyStyleRecursive(arg, MathStyle::Mono);
+                return arg;
+            }
             if (cmd == L"mathrm" || cmd == L"rm") {
                 MathNode arg = parseRequiredArg(depth + 1);
                 applyStyleRecursive(arg, MathStyle::Roman);
                 return arg;
             }
-            if (cmd == L"mathbf" || cmd == L"boldsymbol" || cmd == L"bm" || cmd == L"bf") {
+            if (cmd == L"mathbf" || cmd == L"bf") {
                 MathNode arg = parseRequiredArg(depth + 1);
                 applyStyleRecursive(arg, MathStyle::Bold);
                 return arg;
             }
-            if (cmd == L"mathit") {
+            if (cmd == L"boldsymbol" || cmd == L"bm") {
+                MathNode arg = parseRequiredArg(depth + 1);
+                applyStyleRecursive(arg, MathStyle::BoldItalic);
+                return arg;
+            }
+            if (cmd == L"mathit" || cmd == L"it") {
                 MathNode arg = parseRequiredArg(depth + 1);
                 applyStyleRecursive(arg, MathStyle::Italic);
                 return arg;
             }
-            if (cmd == L"mathsf") {
+            if (cmd == L"mathsf" || cmd == L"sf") {
                 MathNode arg = parseRequiredArg(depth + 1);
                 applyStyleRecursive(arg, MathStyle::Sans);
                 return arg;
@@ -1242,7 +2471,7 @@ private:
                 applyStyleRecursive(arg, MathStyle::Blackboard);
                 return arg;
             }
-            if (cmd == L"mathcal" || cmd == L"mathscr") {
+            if (cmd == L"mathcal" || cmd == L"mathscr" || cmd == L"cal") {
                 MathNode arg = parseRequiredArg(depth + 1);
                 applyStyleRecursive(arg, MathStyle::Calligraphic);
                 return arg;
@@ -1263,25 +2492,66 @@ private:
                 (void)readBracedRawText();
                 return MathNode{};
             }
-            if (cmd == L"phantom") {
+            if (cmd == L"phantom" || cmd == L"hphantom" || cmd == L"vphantom") {
                 MathNode n{};
                 n.kind = MathNodeKind::Phantom;
+                n.phantomMode = (cmd == L"hphantom") ? 1 : (cmd == L"vphantom" ? 2 : 0);
                 n.children.push_back(parseRequiredArg(depth + 1));
                 return n;
             }
+            if (cmd == L"smash") {
+                skipSpaces();
+                if (pos_ + 2 < src_.size() && src_[pos_] == L'[' && src_[pos_ + 2] == L']' &&
+                    (src_[pos_ + 1] == L't' || src_[pos_ + 1] == L'b')) {
+                    pos_ += 3;
+                }
+                return parseRequiredArg(depth + 1);
+            }
             if (cmd == L"not") {
-                // Handle \not\in -> ∉, \not= -> ≠, \not\subset -> ⊄
+                // Handle \not\in -> ∉, \not= -> ≠, \not< -> ≮, \not\leq -> ≰, ...
                 skipSpaces();
                 if (!eof() && src_[pos_] == L'=') { ++pos_; return makeText(L"\u2260", MathStyle::Operator); }
+                if (!eof() && src_[pos_] == L'<') { ++pos_; return makeText(L"\u226E", MathStyle::Operator); }
+                if (!eof() && src_[pos_] == L'>') { ++pos_; return makeText(L"\u226F", MathStyle::Operator); }
                 if (!eof() && src_[pos_] == L'\\') {
                     const size_t saved = pos_;
                     const std::wstring nextCmd = readCommandName();
                     if (nextCmd == L"in") return makeText(L"\u2209", MathStyle::Operator);
                     if (nextCmd == L"subset") return makeText(L"\u2284", MathStyle::Operator);
+                    if (nextCmd == L"subseteq") return makeText(L"\u2288", MathStyle::Operator);
+                    if (nextCmd == L"supseteq") return makeText(L"\u2289", MathStyle::Operator);
                     if (nextCmd == L"equiv") return makeText(L"\u2262", MathStyle::Operator);
+                    if (nextCmd == L"leq" || nextCmd == L"le") return makeText(L"\u2270", MathStyle::Operator);
+                    if (nextCmd == L"geq" || nextCmd == L"ge") return makeText(L"\u2271", MathStyle::Operator);
+                    if (nextCmd == L"sim") return makeText(L"\u2241", MathStyle::Operator);
+                    if (nextCmd == L"approx") return makeText(L"\u2249", MathStyle::Operator);
+                    if (nextCmd == L"cong") return makeText(L"\u2247", MathStyle::Operator);
+                    if (nextCmd == L"mid") return makeText(L"\u2224", MathStyle::Operator);
+                    if (nextCmd == L"parallel") return makeText(L"\u2226", MathStyle::Operator);
                     pos_ = saved;
                 }
                 return makeText(L"\u0338", MathStyle::Roman);
+            }
+            if (cmd == L"bmod") {
+                return makeText(L"mod", MathStyle::Operator);
+            }
+            if (cmd == L"mod") {
+                MathNode row{};
+                row.kind = MathNodeKind::Row;
+                row.children.push_back(makeSpace(0.90f));
+                row.children.push_back(makeText(L"mod", MathStyle::Roman));
+                row.children.push_back(makeSpace(0.35f));
+                row.children.push_back(parseRequiredArg(depth + 1));
+                return row;
+            }
+            if (cmd == L"pod") {
+                MathNode row{};
+                row.kind = MathNodeKind::Row;
+                row.children.push_back(makeSpace(0.90f));
+                row.children.push_back(makeText(L"(", MathStyle::Roman));
+                row.children.push_back(parseRequiredArg(depth + 1));
+                row.children.push_back(makeText(L")", MathStyle::Roman));
+                return row;
             }
             if (cmd == L"pmod") {
                 MathNode row{};
@@ -1302,7 +2572,12 @@ private:
             // Named upright math operators (\sin, \lim, \max, ...)
             const auto& ops = operatorNameTable();
             if (auto it = ops.find(cmd); it != ops.end()) {
-                return makeText(cmd, it->second ? MathStyle::BigOp : MathStyle::Roman, false);
+                std::wstring disp = cmd;
+                if (cmd == L"limsup") disp = L"lim\u2009sup";
+                else if (cmd == L"liminf") disp = L"lim\u2009inf";
+                MathNode n = makeText(std::move(disp), it->second ? MathStyle::BigOp : MathStyle::Roman, false);
+                n.isNamedOp = true;
+                return n;
             }
 
             // Symbol table lookup
@@ -1364,20 +2639,43 @@ private:
             return makeText(std::wstring(1, c), MathStyle::Italic);
         }
 
+        // Tilted space ~
+        if (c == L'~') {
+            ++pos_;
+            return makeSpace(0.33f);
+        }
+
         // Any other character (brackets, CJK text, Unicode symbols)
         ++pos_;
-        return makeText(std::wstring(1, c), MathStyle::Roman);
+        MathNode n = makeText(std::wstring(1, c), MathStyle::Roman);
+        if (c == L'&') n.isColumnSep = true;
+        return n;
+    }
+
+    static MathNode packRowNodes(std::vector<MathNode>& nodes, int disp, int scriptLvl) {
+        if (nodes.empty()) return MathNode{};
+        if (nodes.size() == 1 && disp < 0 && scriptLvl == 0) {
+            return std::move(nodes[0]);
+        }
+        MathNode r{};
+        r.kind = MathNodeKind::Row;
+        r.displayOverride = disp;
+        r.scriptSizeLevel = scriptLvl;
+        r.children = std::move(nodes);
+        return r;
     }
 
     // 解析连续原子序列直至遇到 stopToken 或矩阵分隔符（& / \\ / \end）：
     // 每个原子后贪心挂载 \limits/\nolimits、连续导数撇号 '、下标 _ 与上标 ^，
-    // 透传 \displaystyle / \textstyle 作用域，并在顶层遇到独立换行符 \\ 时安全升格为多行 Matrix。
+    // 透传 \displaystyle / \textstyle / \scriptstyle / \color / \rm 等作用域，
+    // 处理中缀分式（\over / \choose / \atop）并在顶层遇到独立换行符 \\ 时升格为多行 Matrix。
     MathNode parseSequence(std::wstring_view stopToken, bool stopAtMatrixSep, int depth) {
         MathNode row{};
         row.kind = MathNodeKind::Row;
         if (depth >= kMaxDepth) return row;
 
         while (!eof()) {
+            const size_t beforePos = pos_;
             skipSpaces();
             if (eof()) break;
 
@@ -1396,8 +2694,8 @@ private:
                 if (src_[pos_] == L'\\' && pos_ + 1 < src_.size() && src_[pos_ + 1] == L'\\') break;
                 if (matchesCommandAt(L"\\end")) break;
             }
-            // Prevent unclosed \left( inside a matrix/aligned from swallowing \end{...}
-            if (stopToken == L"\\right" && matchesCommandAt(L"\\end")) break;
+            // Prevent unclosed \left( inside a matrix/aligned or braced group from swallowing \end{...} or `}`
+            if (stopToken == L"\\right" && (matchesCommandAt(L"\\end") || src_[pos_] == L'}')) break;
             // Stray closing brace/bracket safeguard
             if (stopToken.empty() && src_[pos_] == L'}') {
                 ++pos_;
@@ -1428,6 +2726,93 @@ private:
                 break;
             }
 
+            // Size declarations \scriptstyle / \scriptscriptstyle apply to the remainder of the current group
+            if (matchesCommandAt(L"\\scriptstyle") || matchesCommandAt(L"\\scriptscriptstyle")) {
+                const bool isSS = matchesCommandAt(L"\\scriptscriptstyle");
+                pos_ += isSS ? 18 : 12;
+                const int lvl = isSS ? 2 : 1;
+                if (row.children.empty()) {
+                    row.scriptSizeLevel = lvl;
+                    continue;
+                }
+                MathNode tail = parseSequence(stopToken, stopAtMatrixSep, depth + 1);
+                if (!tail.isEmpty()) {
+                    if (tail.kind == MathNodeKind::Row) {
+                        tail.scriptSizeLevel = lvl;
+                        row.children.push_back(std::move(tail));
+                    } else {
+                        MathNode wrapped{};
+                        wrapped.kind = MathNodeKind::Row;
+                        wrapped.scriptSizeLevel = lvl;
+                        wrapped.children.push_back(std::move(tail));
+                        row.children.push_back(std::move(wrapped));
+                    }
+                }
+                break;
+            }
+
+            // \color{name} wraps remainder of current group in Color node
+            if (matchesCommandAt(L"\\color")) {
+                pos_ += 6;
+                const std::wstring cName = readBracedRawText();
+                MathNode tail = parseSequence(stopToken, stopAtMatrixSep, depth + 1);
+                if (!tail.isEmpty()) {
+                    MathNode col{};
+                    col.kind = MathNodeKind::Color;
+                    col.colorName = cName;
+                    col.children.push_back(std::move(tail));
+                    row.children.push_back(std::move(col));
+                }
+                break;
+            }
+
+            // Legacy font style declarations \rm \bf \it \sf \tt \cal apply to remainder of current group
+            {
+                MathStyle declStyle = MathStyle::Auto;
+                size_t cmdLen = 0;
+                if (matchesCommandAt(L"\\rm")) { declStyle = MathStyle::Roman; cmdLen = 3; }
+                else if (matchesCommandAt(L"\\bf")) { declStyle = MathStyle::Bold; cmdLen = 3; }
+                else if (matchesCommandAt(L"\\it")) { declStyle = MathStyle::Italic; cmdLen = 3; }
+                else if (matchesCommandAt(L"\\sf")) { declStyle = MathStyle::Sans; cmdLen = 3; }
+                else if (matchesCommandAt(L"\\tt")) { declStyle = MathStyle::Mono; cmdLen = 3; }
+                else if (matchesCommandAt(L"\\cal")) { declStyle = MathStyle::Calligraphic; cmdLen = 4; }
+                if (cmdLen > 0) {
+                    pos_ += cmdLen;
+                    MathNode tail = parseSequence(stopToken, stopAtMatrixSep, depth + 1);
+                    if (!tail.isEmpty()) {
+                        applyStyleRecursive(tail, declStyle);
+                        row.children.push_back(std::move(tail));
+                    }
+                    break;
+                }
+            }
+
+            // Infix fractions \over / \choose / \atop
+            if (matchesCommandAt(L"\\over") || matchesCommandAt(L"\\choose") || matchesCommandAt(L"\\atop")) {
+                const bool isOver = matchesCommandAt(L"\\over");
+                const bool isChoose = matchesCommandAt(L"\\choose");
+                pos_ += isChoose ? 7 : 5;
+
+                MathNode num = packRowNodes(row.children, row.displayOverride, row.scriptSizeLevel);
+                MathNode den = parseSequence(stopToken, stopAtMatrixSep, depth + 1);
+                MathNode frac{};
+                frac.kind = MathNodeKind::Frac;
+                frac.hasBar = isOver;
+                frac.displayOverride = row.displayOverride;
+                frac.scriptSizeLevel = row.scriptSizeLevel;
+                frac.children.push_back(std::move(num));
+                frac.children.push_back(std::move(den));
+                if (isChoose) {
+                    MathNode del{};
+                    del.kind = MathNodeKind::Delimited;
+                    del.leftDelim = L"(";
+                    del.rightDelim = L")";
+                    del.children.push_back(std::move(frac));
+                    return del;
+                }
+                return frac;
+            }
+
             // Standalone \\ outside matrix acts as line break in top-level / braced math (e.g. \substack)
             if (!stopAtMatrixSep && src_[pos_] == L'\\' && pos_ + 1 < src_.size() && src_[pos_ + 1] == L'\\') {
                 pos_ += 2;
@@ -1435,8 +2820,14 @@ private:
                 MathNode mat{};
                 mat.kind = MathNodeKind::Matrix;
                 mat.displayOverride = row.displayOverride;
-                mat.rows.push_back({std::move(row)});
+
+                bool row0HasAmp = false;
+                for (const auto& ch : row.children) {
+                    if (ch.isColumnSep) { row0HasAmp = true; break; }
+                }
+
                 std::vector<MathNode> nextRow;
+                std::vector<std::vector<MathNode>> tailRows;
                 while (!eof()) {
                     MathNode cell = parseSequence(stopToken, true, depth + 1);
                     nextRow.push_back(std::move(cell));
@@ -1448,7 +2839,7 @@ private:
                     if (!eof() && src_[pos_] == L'\\' && pos_ + 1 < src_.size() && src_[pos_ + 1] == L'\\') {
                         pos_ += 2;
                         skipOptionalRowSpacing();
-                        mat.rows.push_back(std::move(nextRow));
+                        tailRows.push_back(std::move(nextRow));
                         nextRow.clear();
                         continue;
                     }
@@ -1460,13 +2851,37 @@ private:
                         if (!cell.isEmpty()) { allEmpty = false; break; }
                     }
                     if (!allEmpty) {
-                        mat.rows.push_back(std::move(nextRow));
+                        tailRows.push_back(std::move(nextRow));
                     }
+                }
+
+                if (row0HasAmp) {
+                    mat.isAligned = true;
+                    std::vector<MathNode> row0Cells;
+                    std::vector<MathNode> cur;
+                    for (auto& ch : row.children) {
+                        if (ch.isColumnSep) {
+                            row0Cells.push_back(packRowNodes(cur, -1, 0));
+                            cur.clear();
+                        } else {
+                            cur.push_back(std::move(ch));
+                        }
+                    }
+                    row0Cells.push_back(packRowNodes(cur, -1, 0));
+                    mat.rows.push_back(std::move(row0Cells));
+                } else {
+                    mat.rows.push_back({std::move(row)});
+                }
+                for (auto& tr : tailRows) {
+                    mat.rows.push_back(std::move(tr));
                 }
                 return mat;
             }
 
-            MathNode atom = parseAtom(depth + 1, /*singleToken=*/false);
+            MathNode atom{};
+            if (src_[pos_] != L'^' && src_[pos_] != L'_') {
+                atom = parseAtom(depth, /*singleToken=*/false);
+            }
 
             // Parse any trailing \limits / \nolimits, primes `'`, subscripts `_`, superscripts `^`
             int limitsMode = -1;
@@ -1508,14 +2923,32 @@ private:
                 }
                 if (src_[pos_] == L'_') {
                     ++pos_;
-                    sub = parseRequiredArg(depth + 1);
-                    hasSub = true;
+                    MathNode nextSub = parseRequiredArg(depth + 1);
+                    if (!hasSub) {
+                        sub = std::move(nextSub);
+                        hasSub = true;
+                    } else {
+                        MathNode combined{};
+                        combined.kind = MathNodeKind::Row;
+                        combined.children.push_back(std::move(sub));
+                        combined.children.push_back(std::move(nextSub));
+                        sub = std::move(combined);
+                    }
                     continue;
                 }
                 if (src_[pos_] == L'^') {
                     ++pos_;
-                    sup = parseRequiredArg(depth + 1);
-                    hasSup = true;
+                    MathNode nextSup = parseRequiredArg(depth + 1);
+                    if (!hasSup) {
+                        sup = std::move(nextSup);
+                        hasSup = true;
+                    } else {
+                        MathNode combined{};
+                        combined.kind = MathNodeKind::Row;
+                        combined.children.push_back(std::move(sup));
+                        combined.children.push_back(std::move(nextSup));
+                        sup = std::move(combined);
+                    }
                     continue;
                 }
                 break;
@@ -1532,9 +2965,13 @@ private:
             } else if (!atom.isEmpty()) {
                 row.children.push_back(std::move(atom));
             }
+
+            if (pos_ == beforePos) {
+                ++pos_;
+            }
         }
 
-        if (row.children.size() == 1 && row.displayOverride < 0) {
+        if (row.children.size() == 1 && row.displayOverride < 0 && row.scriptSizeLevel == 0) {
             return std::move(row.children[0]);
         }
         return row;

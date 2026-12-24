@@ -6,7 +6,7 @@ Unicode True
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.3.0"
+  !define APP_VERSION "2.4.0"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "C:\edit-markdown-build\EditMarkdown.exe"
@@ -69,8 +69,8 @@ LangString FINISH_RUN_TEXT ${LANG_ENGLISH} "Launch Edit Markdown now"
 LangString SEC_CORE_TITLE ${LANG_SIMPCHINESE} "Edit Markdown 主程序 (必需)"
 LangString SEC_CORE_TITLE ${LANG_ENGLISH} "Edit Markdown Core (Required)"
 
-LangString SEC_FILE_ASSOC_TITLE ${LANG_SIMPCHINESE} "注册 Markdown (.md / .markdown) 打开方式与默认应用"
-LangString SEC_FILE_ASSOC_TITLE ${LANG_ENGLISH} "Register Markdown (.md / .markdown) Open With & Default App"
+LangString SEC_FILE_ASSOC_TITLE ${LANG_SIMPCHINESE} "注册 Markdown (.md / .markdown / .mdown / .mkd) 打开方式与默认应用"
+LangString SEC_FILE_ASSOC_TITLE ${LANG_ENGLISH} "Register Markdown (.md / .markdown / .mdown / .mkd) Open With & Default App"
 
 LangString SEC_CONTEXT_MENU_TITLE ${LANG_SIMPCHINESE} "添加到 Markdown 文件右键菜单"
 LangString SEC_CONTEXT_MENU_TITLE ${LANG_ENGLISH} "Add Markdown Explorer Context Menu"
@@ -79,13 +79,13 @@ LangString SEC_DESKTOP_TITLE ${LANG_SIMPCHINESE} "桌面快捷方式"
 LangString SEC_DESKTOP_TITLE ${LANG_ENGLISH} "Desktop Shortcut"
 
 LangString DESC_SecCore ${LANG_SIMPCHINESE} "将 Edit Markdown 全局安装到 Program Files，并创建开始菜单快捷方式与系统应用卸载项。"
-LangString DESC_SecFileAssoc ${LANG_SIMPCHINESE} "遵循 Windows 原生机制注册 .md 与 .markdown 候选打开方式：安装后双击文件可由系统弹窗选择并记住默认程序，同时出现在系统“默认应用”设置中（卸载时彻底清理）。"
-LangString DESC_SecContextMenu ${LANG_SIMPCHINESE} "为 .md、.markdown 文件添加右键“使用 Edit Markdown 打开”菜单项（卸载时彻底清理）。"
+LangString DESC_SecFileAssoc ${LANG_SIMPCHINESE} "遵循 Windows 原生机制注册 .md、.markdown、.mdown、.mkd 候选打开方式与专属文档图标：安装后选择为默认程序时自动显示 Markdown 文件图标，同时出现在系统“默认应用”设置中（卸载时彻底清理）。"
+LangString DESC_SecContextMenu ${LANG_SIMPCHINESE} "为 .md、.markdown、.mdown、.mkd 文件添加右键“使用 Edit Markdown 打开”菜单项（卸载时彻底清理）。"
 LangString DESC_SecDesktop ${LANG_SIMPCHINESE} "为所有用户在桌面创建 Edit Markdown 快捷方式。"
 
 LangString DESC_SecCore ${LANG_ENGLISH} "Install Edit Markdown for all users into Program Files with Start Menu shortcuts and Settings/Apps uninstall entry."
-LangString DESC_SecFileAssoc ${LANG_ENGLISH} "Register Edit Markdown using native Windows Default Apps for .md and .markdown so Windows prompts to choose/remember it on open and lists it in Settings > Default Apps (cleanly removed on uninstall)."
-LangString DESC_SecContextMenu ${LANG_ENGLISH} "Add 'Open with Edit Markdown' to the right-click menu for .md and .markdown files (cleanly removed on uninstall)."
+LangString DESC_SecFileAssoc ${LANG_ENGLISH} "Register Edit Markdown using native Windows Default Apps for .md, .markdown, .mdown, and .mkd with its dedicated Markdown document icon so Windows displays the custom file icon when selected as default and lists Edit Markdown in Settings > Default Apps (cleanly removed on uninstall)."
+LangString DESC_SecContextMenu ${LANG_ENGLISH} "Add 'Open with Edit Markdown' to the right-click menu for .md, .markdown, .mdown, and .mkd files (cleanly removed on uninstall)."
 LangString DESC_SecDesktop ${LANG_ENGLISH} "Create a Desktop shortcut for all users."
 
 LangString CTX_MENU_TEXT ${LANG_SIMPCHINESE} "使用 Edit Markdown 打开"
@@ -290,7 +290,6 @@ FunctionEnd
 Function ${un}RemoveShellIntegration
   !insertmacro UnregisterMarkdownExt "${un}" ".md" "${IS_UNINSTALL}"
   !insertmacro UnregisterMarkdownExt "${un}" ".markdown" "${IS_UNINSTALL}"
-  ; 同步清理旧版安装器曾写入的 .mdown / .mkd 残留项
   !insertmacro UnregisterMarkdownExt "${un}" ".mdown" "${IS_UNINSTALL}"
   !insertmacro UnregisterMarkdownExt "${un}" ".mkd" "${IS_UNINSTALL}"
 
@@ -488,17 +487,17 @@ Section "$(SEC_FILE_ASSOC_TITLE)" SecFileAssoc
   SetRegView 64
   SetShellVarContext all
 
-  ; 1. 注册 Applications\EditMarkdown.exe 以支持“打开方式”菜单与友好名称/图标
+  ; 1. 注册 Applications\EditMarkdown.exe 以支持“打开方式”菜单与专属 Markdown 文件图标（资源 ID 102）
   WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}" "FriendlyAppName" "${APP_DISPLAY_NAME}"
-  WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\DefaultIcon" "" "$INSTDIR\${APP_EXE_NAME},0"
+  WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\DefaultIcon" "" "$INSTDIR\${APP_EXE_NAME},-102"
   WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\shell\open" "FriendlyAppName" "${APP_DISPLAY_NAME}"
   WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\shell\open" "MultiSelectModel" "Document"
   WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\shell\open\command" "" '"$INSTDIR\${APP_EXE_NAME}" "%1"'
 
-  ; 2. 注册专属 ProgID（供 OpenWithProgids、系统“如何打开此文件”弹窗与“默认应用”使用）
+  ; 2. 注册专属 ProgID（供 OpenWithProgids、系统“如何打开此文件”弹窗与“默认应用”使用；DefaultIcon 指向文档图标资源 ID 102）
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}" "" "$(PROGID_DESC)"
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}" "FriendlyTypeName" "$(PROGID_DESC)"
-  WriteRegStr HKLM "Software\Classes\${APP_PROGID}\DefaultIcon" "" "$INSTDIR\${APP_EXE_NAME},0"
+  WriteRegStr HKLM "Software\Classes\${APP_PROGID}\DefaultIcon" "" "$INSTDIR\${APP_EXE_NAME},-102"
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}\Application" "ApplicationName" "${APP_DISPLAY_NAME}"
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}\Application" "ApplicationDescription" "$(APP_CAP_DESC)"
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}\Application" "ApplicationIcon" "$INSTDIR\${APP_EXE_NAME},0"
@@ -514,9 +513,11 @@ Section "$(SEC_FILE_ASSOC_TITLE)" SecFileAssoc
   WriteRegStr HKLM "${APP_CAPABILITIES_KEY}" "ApplicationIcon" "$INSTDIR\${APP_EXE_NAME},0"
   WriteRegStr HKLM "Software\RegisteredApplications" "${APP_DISPLAY_NAME}" "${APP_CAPABILITIES_KEY}"
 
-  ; 4. 仅为核心 Markdown 扩展名注册候选关联（不强抢默认打开方式，由系统弹窗供用户选择并保留）
+  ; 4. 为常见 Markdown 扩展名注册候选关联（不强抢默认打开方式，由系统弹窗供用户选择并保留）
   !insertmacro RegisterMarkdownFileAssoc ".md"
   !insertmacro RegisterMarkdownFileAssoc ".markdown"
+  !insertmacro RegisterMarkdownFileAssoc ".mdown"
+  !insertmacro RegisterMarkdownFileAssoc ".mkd"
 
   ; 立即同步通知资源管理器与系统设置刷新文件关联缓存
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
@@ -528,6 +529,8 @@ Section "$(SEC_CONTEXT_MENU_TITLE)" SecContextMenu
 
   !insertmacro RegisterMarkdownContextMenu ".md"
   !insertmacro RegisterMarkdownContextMenu ".markdown"
+  !insertmacro RegisterMarkdownContextMenu ".mdown"
+  !insertmacro RegisterMarkdownContextMenu ".mkd"
 
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
 SectionEnd

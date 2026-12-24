@@ -6,8 +6,10 @@
 #include <dwrite_1.h>
 #include <dwrite_2.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cwctype>
 #include <initializer_list>
 #include <mutex>
@@ -359,6 +361,7 @@ std::wstring g_cachedSysDefaultFont;
 bool g_sysDefaultFontCached = false;
 
 std::mutex g_prewarmMutex;
+std::condition_variable g_prewarmCv;
 std::vector<InstalledFontInfo> g_prewarmedCatalog;
 uint64_t g_catalogGen = 1;
 uint64_t g_prewarmGen = 0;
@@ -367,25 +370,33 @@ std::atomic<bool> g_prewarmRunning{false};
 std::atomic<bool> g_prewarmCancel{false};
 std::thread g_prewarmThread;
 
-// 字体回退链构建后不可变，按 (工厂, CJK 字体, 数学字体) 缓存，避免预览每次重建都为每个文本格式重复构建。
+// 字体回退链构建后不可变，按 (工厂, CJK 字体, 数学字体) LRU 缓存（固定 8 项），避免预览与数学排版交替时单槽颠簸。
 // 持有工厂与回退对象的引用，使指针比较安全；字体集合变化（WM_FONTCHANGE）时清空。
+struct FallbackEntry {
+    IDWriteFactory* factory = nullptr;
+    IDWriteFontFallback* obj = nullptr;
+    std::wstring cjk;
+    std::wstring math;
+    uint64_t lastUsed = 0;
+
+    void reset() {
+        if (obj) { obj->Release(); obj = nullptr; }
+        if (factory) { factory->Release(); factory = nullptr; }
+        cjk.clear();
+        math.clear();
+        lastUsed = 0;
+    }
+};
+
 std::mutex g_fallbackMutex;
-IDWriteFactory* g_fallbackFactory = nullptr;
-IDWriteFontFallback* g_fallbackObj = nullptr;
-std::wstring g_fallbackCjk;
-std::wstring g_fallbackMath;
+std::array<FallbackEntry, 8> g_fallbackCache{};
+uint64_t g_fallbackStamp = 0;
 
 void clearFallbackCacheLocked() {
-    if (g_fallbackObj) {
-        g_fallbackObj->Release();
-        g_fallbackObj = nullptr;
+    for (auto& e : g_fallbackCache) {
+        e.reset();
     }
-    if (g_fallbackFactory) {
-        g_fallbackFactory->Release();
-        g_fallbackFactory = nullptr;
-    }
-    g_fallbackCjk.clear();
-    g_fallbackMath.clear();
+    g_fallbackStamp = 0;
 }
 
 std::wstring systemDefaultFontFamilyCopy() {
@@ -398,28 +409,19 @@ std::wstring systemDefaultFontFamilyCopy() {
 }
 
 bool hasInstalledFontViaRegistryOrGdi(const wchar_t* regValueName, const wchar_t* gdiFaceName) {
-    auto checkRegHive = [regValueName](HKEY root, bool& keyOpened) -> bool {
+    auto checkRegHive = [regValueName](HKEY root) -> bool {
         HKEY hKey = nullptr;
         if (RegOpenKeyExW(root, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
                 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
             return false;
         }
-        keyOpened = true;
         const bool exists = (RegQueryValueExW(hKey, regValueName, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS);
         RegCloseKey(hKey);
         return exists;
     };
 
-    bool hklmOpened = false;
-    if (checkRegHive(HKEY_LOCAL_MACHINE, hklmOpened)) {
+    if (checkRegHive(HKEY_LOCAL_MACHINE) || checkRegHive(HKEY_CURRENT_USER)) {
         return true;
-    }
-    bool hkcuOpened = false;
-    if (checkRegHive(HKEY_CURRENT_USER, hkcuOpened)) {
-        return true;
-    }
-    if (hklmOpened) {
-        return false;
     }
 
     bool found = false;
@@ -441,7 +443,7 @@ std::vector<InstalledFontInfo> enumerateSystemFontsInternal(const std::atomic<bo
     std::vector<InstalledFontInfo> result;
     LocalComPtr<IDWriteFactory> factory;
     if (FAILED(createDWriteFactoryDynamic(
-            DWRITE_FACTORY_TYPE_ISOLATED,
+            DWRITE_FACTORY_TYPE_SHARED,
             __uuidof(IDWriteFactory),
             reinterpret_cast<IUnknown**>(factory.put()))) || !factory) {
         return result;
@@ -590,15 +592,20 @@ std::vector<InstalledFontInfo> enumerateSystemFonts() {
     return enumerateSystemFontsInternal(nullptr);
 }
 
-// 进程级系统字体目录懒加载缓存：若后台预热已完成则零耗时接管，否则同步扫描。
+// 进程级系统字体目录懒加载缓存：若后台预热正在进行则等待并直接复用，绝不触发并发双扫。
 const std::vector<InstalledFontInfo>& cachedSystemFonts() {
     if (!g_fontCacheReady) {
         bool adopted = false;
         {
-            std::lock_guard<std::mutex> lock(g_prewarmMutex);
+            std::unique_lock<std::mutex> lock(g_prewarmMutex);
+            if (g_prewarmRunning.load(std::memory_order_acquire)) {
+                g_prewarmCv.wait(lock, []() {
+                    return !g_prewarmRunning.load(std::memory_order_acquire);
+                });
+            }
             if (g_prewarmReady && g_prewarmGen == g_catalogGen) {
                 g_fontCache = std::move(g_prewarmedCatalog);
-                g_prewarmedCatalog.clear();
+                std::vector<InstalledFontInfo>().swap(g_prewarmedCatalog);
                 g_prewarmReady = false;
                 g_fontCacheReady = true;
                 adopted = true;
@@ -606,7 +613,10 @@ const std::vector<InstalledFontInfo>& cachedSystemFonts() {
         }
         if (!adopted) {
             g_fontCache = enumerateSystemFontsInternal(nullptr);
+            std::lock_guard<std::mutex> lock(g_prewarmMutex);
             g_fontCacheReady = true;
+            std::vector<InstalledFontInfo>().swap(g_prewarmedCatalog);
+            g_prewarmReady = false;
         }
     }
     return g_fontCache;
@@ -617,30 +627,38 @@ void invalidateSystemFontCache() {
         std::lock_guard<std::mutex> fallbackLock(g_fallbackMutex);
         clearFallbackCacheLocked();
     }
+    std::lock_guard<std::mutex> lock(g_prewarmMutex);
     g_fontCache.clear();
     g_fontCacheReady = false;
-    g_cachedSysDefaultFont.clear();
-    g_sysDefaultFontCached = false;
-    std::lock_guard<std::mutex> lock(g_prewarmMutex);
+    {
+        std::lock_guard<std::mutex> sysLock(g_sysDefaultFontMutex);
+        g_cachedSysDefaultFont.clear();
+        g_sysDefaultFontCached = false;
+    }
     ++g_catalogGen;
     g_prewarmedCatalog.clear();
     g_prewarmReady = false;
 }
 
 void trimSystemFontCache() {
+    {
+        std::lock_guard<std::mutex> fallbackLock(g_fallbackMutex);
+        clearFallbackCacheLocked();
+    }
     if (g_prewarmRunning.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(g_prewarmMutex);
     std::vector<InstalledFontInfo>().swap(g_fontCache);
     g_fontCacheReady = false;
-    std::lock_guard<std::mutex> lock(g_prewarmMutex);
     std::vector<InstalledFontInfo>().swap(g_prewarmedCatalog);
     g_prewarmReady = false;
 }
 
 void prewarmSystemFontsAsync() {
-    if (g_fontCacheReady || g_prewarmRunning.load(std::memory_order_acquire)) return;
+    if (g_prewarmRunning.load(std::memory_order_acquire)) return;
     uint64_t targetGen = 0;
     {
         std::lock_guard<std::mutex> lock(g_prewarmMutex);
+        if (g_fontCacheReady) return;
         if (g_prewarmReady && g_prewarmGen == g_catalogGen) return;
         targetGen = g_catalogGen;
     }
@@ -656,27 +674,42 @@ void prewarmSystemFontsAsync() {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             auto scanned = enumerateSystemFontsInternal(&g_prewarmCancel);
-            if (!g_prewarmCancel.load(std::memory_order_acquire) && !scanned.empty()) {
+            {
                 std::lock_guard<std::mutex> lock(g_prewarmMutex);
-                if (targetGen == g_catalogGen) {
+                if (!g_prewarmCancel.load(std::memory_order_acquire) &&
+                    !scanned.empty() &&
+                    targetGen == g_catalogGen &&
+                    !g_fontCacheReady) {
                     g_prewarmedCatalog = std::move(scanned);
                     g_prewarmGen = targetGen;
                     g_prewarmReady = true;
                 }
+                g_prewarmRunning.store(false, std::memory_order_release);
             }
-            g_prewarmRunning.store(false, std::memory_order_release);
+            g_prewarmCv.notify_all();
         });
     } catch (...) {
-        g_prewarmRunning.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(g_prewarmMutex);
+            g_prewarmRunning.store(false, std::memory_order_release);
+        }
+        g_prewarmCv.notify_all();
     }
 }
 
 void shutdownSystemFontPrewarm() {
     g_prewarmCancel.store(true, std::memory_order_release);
+    g_prewarmCv.notify_all();
     if (g_prewarmThread.joinable()) {
         g_prewarmThread.join();
     }
-    g_prewarmRunning.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_prewarmMutex);
+        g_prewarmRunning.store(false, std::memory_order_release);
+        std::vector<InstalledFontInfo>().swap(g_prewarmedCatalog);
+        g_prewarmReady = false;
+    }
+    g_prewarmCv.notify_all();
     std::lock_guard<std::mutex> fallbackLock(g_fallbackMutex);
     clearFallbackCacheLocked();
 }
@@ -881,12 +914,19 @@ const wchar_t* defaultCodeFontFamily() {
     return kDefaultCode;
 }
 
-// 探测系统默认数学字体：优先通过轻量只读注册表探测 Cambria Math，仅在注册表键缺失时回退 GDI 枚举，未安装时回退至 Segoe UI Symbol。
+// 探测系统默认数学字体：优先探测 Cambria Math（注册表/GDI），未安装时按序回退 Cambria / Times New Roman，最后兜底 Segoe UI Symbol。
 const wchar_t* defaultMathFontFamily() {
     static const wchar_t* kDefaultMath = []() -> const wchar_t* {
-        return hasInstalledFontViaRegistryOrGdi(L"Cambria & Cambria Math (TrueType)", L"Cambria Math")
-            ? L"Cambria Math"
-            : L"Segoe UI Symbol";
+        if (hasInstalledFontViaRegistryOrGdi(L"Cambria & Cambria Math (TrueType)", L"Cambria Math")) {
+            return L"Cambria Math";
+        }
+        if (hasInstalledFontViaRegistryOrGdi(L"Cambria (TrueType)", L"Cambria")) {
+            return L"Cambria";
+        }
+        if (hasInstalledFontViaRegistryOrGdi(L"Times New Roman (TrueType)", L"Times New Roman")) {
+            return L"Times New Roman";
+        }
+        return L"Segoe UI Symbol";
     }();
     return kDefaultMath;
 }
@@ -960,7 +1000,7 @@ ResolvedFonts resolveFontConfig(const FontConfig& config) {
         if (!dwriteTried) {
             dwriteTried = true;
             if (SUCCEEDED(createDWriteFactoryDynamic(
-                    DWRITE_FACTORY_TYPE_ISOLATED,
+                    DWRITE_FACTORY_TYPE_SHARED,
                     __uuidof(IDWriteFactory),
                     reinterpret_cast<IUnknown**>(factory.put()))) && factory) {
                 factory->GetSystemFontCollection(collection.put(), FALSE);
@@ -1085,6 +1125,15 @@ void applyMixedScriptFonts(
     std::wstring_view cjkFamily) {
     if (!layout || text.empty() || cjkFamily.empty() || iequals(primaryFamily, cjkFamily)) return;
 
+    bool allSimple = true;
+    for (wchar_t ch : text) {
+        if (ch >= 0x00B7) {
+            allSimple = false;
+            break;
+        }
+    }
+    if (allSimple) return;
+
     const std::wstring cjkNull(cjkFamily);
     const auto runs = splitScriptFontRuns(text);
     for (const auto& run : runs) {
@@ -1116,11 +1165,22 @@ void applyFontFallback(
     }
 
     {
-        std::lock_guard<std::mutex> lock(g_fallbackMutex);
-        if (g_fallbackObj && g_fallbackFactory == dwriteFactory &&
-            std::wstring_view(g_fallbackCjk) == cjkFamily &&
-            std::wstring_view(g_fallbackMath) == mathFallbackFamily) {
-            format1->SetFontFallback(g_fallbackObj);
+        LocalComPtr<IDWriteFontFallback> cachedHit;
+        {
+            std::lock_guard<std::mutex> lock(g_fallbackMutex);
+            for (auto& e : g_fallbackCache) {
+                if (e.obj && e.factory == dwriteFactory &&
+                    std::wstring_view(e.cjk) == cjkFamily &&
+                    std::wstring_view(e.math) == mathFallbackFamily) {
+                    e.lastUsed = ++g_fallbackStamp;
+                    e.obj->AddRef();
+                    cachedHit.reset(e.obj);
+                    break;
+                }
+            }
+        }
+        if (cachedHit) {
+            format1->SetFontFallback(cachedHit.get());
             return;
         }
     }
@@ -1182,13 +1242,39 @@ void applyFontFallback(
     if (SUCCEEDED(builder->CreateFontFallback(customFallback.put())) && customFallback) {
         format1->SetFontFallback(customFallback.get());
         std::lock_guard<std::mutex> lock(g_fallbackMutex);
-        clearFallbackCacheLocked();
-        g_fallbackFactory = dwriteFactory;
-        g_fallbackFactory->AddRef();
-        g_fallbackObj = customFallback.get();
-        g_fallbackObj->AddRef();
-        g_fallbackCjk.assign(cjkFamily.data(), cjkFamily.size());
-        g_fallbackMath.assign(mathFallbackFamily.data(), mathFallbackFamily.size());
+        bool exists = false;
+        size_t victimIdx = 0;
+        uint64_t minStamp = UINT64_MAX;
+        for (size_t i = 0; i < g_fallbackCache.size(); ++i) {
+            auto& e = g_fallbackCache[i];
+            if (e.obj && e.factory == dwriteFactory &&
+                std::wstring_view(e.cjk) == cjkFamily &&
+                std::wstring_view(e.math) == mathFallbackFamily) {
+                e.lastUsed = ++g_fallbackStamp;
+                exists = true;
+                break;
+            }
+            if (!e.obj) {
+                victimIdx = i;
+                minStamp = 0;
+                break;
+            }
+            if (e.lastUsed < minStamp) {
+                minStamp = e.lastUsed;
+                victimIdx = i;
+            }
+        }
+        if (!exists) {
+            auto& slot = g_fallbackCache[victimIdx];
+            slot.reset();
+            slot.factory = dwriteFactory;
+            slot.factory->AddRef();
+            slot.obj = customFallback.get();
+            slot.obj->AddRef();
+            slot.cjk.assign(cjkFamily.data(), cjkFamily.size());
+            slot.math.assign(mathFallbackFamily.data(), mathFallbackFamily.size());
+            slot.lastUsed = ++g_fallbackStamp;
+        }
     }
 }
 

@@ -785,6 +785,34 @@ std::vector<HotkeyAction> HotkeyManager::matchChord(const KeyChord& chord) const
     return matches;
 }
 
+size_t HotkeyManager::matchChordInto(const KeyChord& chord, std::array<HotkeyAction, 4>& out) const {
+    if (chord.empty()) return 0;
+    size_t count = 0;
+    for (const auto& sp : specs()) {
+        if (chordFor(sp.action) == chord) {
+            if (count < out.size()) out[count++] = sp.action;
+            else break;
+        }
+    }
+    if (count > 0) return count;
+
+    uint16_t fallbackVk = 0;
+    if (chord.vk == VK_ADD) fallbackVk = VK_OEM_PLUS;
+    else if (chord.vk == VK_SUBTRACT) fallbackVk = VK_OEM_MINUS;
+    else if (chord.vk == VK_NUMPAD0) fallbackVk = '0';
+
+    if (fallbackVk != 0) {
+        const KeyChord fb{chord.modifiers, fallbackVk};
+        for (const auto& sp : specs()) {
+            if (chordFor(sp.action) == fb) {
+                if (count < out.size()) out[count++] = sp.action;
+                else break;
+            }
+        }
+    }
+    return count;
+}
+
 std::wstring HotkeyManager::formatModifiersPrefix(uint8_t modifiers) {
     std::wstring out;
     if (modifiers & kModCtrl) out += L"Ctrl+";

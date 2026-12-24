@@ -108,6 +108,7 @@ void ScaledVector::ClearValueAt(size_t index) noexcept {
 
 void ScaledVector::Clear() noexcept {
 	bytes.clear();
+	bytes.shrink_to_fit();
 }
 
 void ScaledVector::Truncate(size_t length) noexcept {
@@ -147,6 +148,7 @@ void UndoActions::PushBack() {
 
 void UndoActions::Clear() noexcept {
 	types.clear();
+	types.shrink_to_fit();
 	positions.Clear();
 	lengths.Clear();
 }
@@ -186,6 +188,7 @@ Sci::Position UndoActions::Length(int action) const noexcept {
 
 void ScrapStack::Clear() noexcept {
 	stack.clear();
+	stack.shrink_to_fit();
 	current = 0;
 }
 

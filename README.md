@@ -37,8 +37,8 @@ Get the latest Windows x64 builds from [**GitHub Releases**](https://github.com/
 
 | Distribution | Best For | Installation & System Footprint |
 | --- | --- | --- |
-| **Windows Installer** (`*-win64-setup.exe`) | Daily Windows use & Explorer integration | Installs globally for all users into `C:\Program Files\Edit Markdown` (requires administrator privileges). Uses native Windows Default Apps registration (`HKLM`) for `.md` and `.markdown` so double-clicking lets Windows prompt and remember your default editor and lists Edit Markdown in **Settings → Apps → Default apps**, with complete registry cleanup on uninstall (and an optional prompt to remove personal settings/cache). Custom hotkeys are stored in `%APPDATA%\Edit Markdown\hotkeys.json`. |
-| **Portable Build** | USB drives, zero-install, or clean evaluation | Run directly with **no installation** and **no shell registry changes**. Custom hotkeys stay local in `hotkeys.json` alongside the executable. |
+| **Windows Installer** (`*-win64-setup.exe`) | Daily Windows use & Explorer integration | Installs globally for all users into `C:\Program Files\Edit Markdown` (requires administrator privileges). Uses native Windows Default Apps registration (`HKLM`) with a dedicated Markdown file icon (`MoyingFile.ico`) for `.md`, `.markdown`, `.mdown`, and `.mkd` so double-clicking lets Windows prompt and remember your default editor and lists Edit Markdown in **Settings → Apps → Default apps**, with complete registry cleanup on uninstall (and an optional prompt to remove personal settings/cache). Custom hotkeys are stored in `%APPDATA%\Edit Markdown\hotkeys.json`. |
+| **Portable Build** | USB drives, zero-install, or clean evaluation | Run directly with **no installation**; automatically syncs non-intrusive per-user (`HKCU`) **Open With** / Default Apps capabilities and the dedicated Markdown file icon without overriding existing user defaults. Custom hotkeys stay local in `hotkeys.json` alongside the executable. |
 
 ### System Requirements
 
@@ -174,10 +174,10 @@ Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.3.0-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.4.0-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.3.0-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.4.0-win64-setup.exe`.
 
 </details>
 
@@ -189,6 +189,7 @@ The generated installer is written to `dist\EditMarkdown-2.3.0-win64-setup.exe`.
 ├── CMakeLists.txt                        # CMake build and CTest configuration
 ├── LICENSE                               # GNU General Public License v3.0
 ├── README.md                             # Project documentation
+├── files_icon/                           # Source artwork for dedicated Markdown file icon
 ├── icon/                                 # Application icon assets & generator script
 ├── installer/
 │   └── Moying.nsi                        # Per-machine (HKLM) NSIS installer & zero-residue uninstaller
@@ -196,6 +197,8 @@ The generated installer is written to `dist\EditMarkdown-2.3.0-win64-setup.exe`.
 │   ├── app.h, app.cpp                    # Main window, multi-tab workspace, editor & settings UI
 │   ├── apple_corners.h                   # Continuous squircle & concentric corner geometry
 │   ├── document.h, document.cpp          # UTF-8/BOM validation & atomic file I/O
+│   ├── dx_loader.h, dx_loader.cpp        # Dynamic Direct2D / DirectWrite system DLL loader
+│   ├── file_assoc.h, file_assoc.cpp      # Per-user (HKCU) Markdown file icon & Open With sync
 │   ├── flowchart.h, flowchart.cpp        # Native Mermaid flowchart parser & 2D layout engine
 │   ├── fonts.h, fonts.cpp                # 4-category font catalog, presets & CJK/Latin fallback
 │   ├── hotkeys.h, hotkeys.cpp            # Obsidian-style hotkeys, conflict resolver & hotkeys.json
@@ -211,6 +214,7 @@ The generated installer is written to `dist\EditMarkdown-2.3.0-win64-setup.exe`.
 │   ├── tab_bar.h, tab_bar.cpp            # Tab geometry, overflow scroll, drag reorder & disambiguation
 │   ├── theme.h, theme.cpp                # Material You (OKLCH) palette & registry settings
 │   ├── Moying.ico                        # Application icon
+│   ├── MoyingFile.ico                    # Dedicated Markdown document file icon
 │   ├── Moying.manifest                   # Per-Monitor V2 DPI & Common Controls v6 manifest
 │   └── Moying.rc                         # Windows resources & version metadata
 ├── tests/

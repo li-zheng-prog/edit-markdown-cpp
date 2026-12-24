@@ -3,6 +3,41 @@
 All notable changes to **Edit Markdown** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-24
+
+### Added
+- **Dedicated Markdown File Icon**: Embedded a dedicated Markdown document icon (`MoyingFile.ico`) for `.md`, `.markdown`, `.mdown`, and `.mkd` files in Windows Explorer, registered via both the NSIS installer (`HKLM`) and automatic background per-user sync (`HKCU`) for portable builds alongside **Open With** and Default Apps capabilities without overriding existing user default choices.
+- **Expanded LaTeX Math Commands & Environments**: Broadened native LaTeX AST and 2D rendering support for additional math commands, multi-line/matrix environments, text/math styles, and adaptive delimiter scaling.
+- **Richer Editor & Preview Syntax Coverage**: Expanded fenced code block language profiles and keyword tables; added editor syntax styles for `***bold italic***`, `~~strikethrough~~`, `==highlight==`, HTML/Obsidian comments, inline HTML tags, and dedicated dark/light LaTeX math token slots (replacing the legacy solid purple block background), as well as preview support for `==highlight==`, hidden `%%...%%` comments, and inline HTML formatting (`<sup>`, `<sub>`, `<mark>`, `<kbd>`, `<u>`, etc.).
+
+### Changed
+- **Significantly Lower Memory Footprint**: Eliminated redundant in-memory document copies between the editor and preview, introduced viewport-windowed lazy layout materialization for large documents, pooled DirectWrite text formats and rounded-corner geometry, and added tiered automatic memory trimming when idle, minimized, switching pages, or closing large tabs.
+- **Zero-Idle-Wakeup Scrollbars & Leaner Runtime**: Stopped high-refresh-rate scrollbar animations from ticking while idle, reduced per-keystroke and tab-bar layout allocations, streamed PDF export output directly, and deferred loading transient system DLLs until file dialogs or PDF export are actually invoked.
+
+### Fixed
+- **Editor Line-Wrap & Magenta Bar Glitch**: Fixed a Scintilla wrapping desync where external syntax styling (`SCI_SETSTYLINGEX`, such as inline code or bold spans changing font widths after initial layout) invalidated line caches without queueing line-wrap height recalculation—eliminating `#FF00FE` magenta diagnostic bars on shrunk lines and clipped trailing text on expanded lines; also ensured `WrapLines` refreshes style data before computing `wrapWidth`, re-reads `wrapPending` bounds after styling, and wraps newly exposed lines when visible contraction shifts `topLine`.
+- **LaTeX Math Parsing & 2D Layout**: Fixed parser infinite loops on edge-case inputs, unintended line-break removal, prime (`'`) superscript overwrites, multiline math sentinel leaks, inline math line-height collapse, and duplicate table layout passes in preview.
+- **Markdown Preview & Editor Highlighting**: Fixed edge cases in preview images, links, callouts, inline HTML/highlights, and nested lists, along with editor Markdown syntax highlighting gaps and Scintilla composite CJK/Latin font handling.
+- **Code Block Syntax Highlighting**: Fixed token truncation and multi-language lexical edge cases in fenced code blocks.
+- **Mermaid Flowcharts & Mind Maps**: Fixed compact arrow parsing (such as `C-.-D`), inline label unescaping (preserving backslashes in Windows paths and `__dunder__` identifiers), layout accuracy, and click-to-source line jumps.
+- **Font Fallback & Transition Resource Stability**: Fixed concurrent font-scan races, mixed CJK/ASCII fallback thrashing, and transient offscreen buffer retention across page and settings transitions.
+
+---
+
+## [2.3.0] - 2026-12-15
+
+### Added
+- **Per-Machine (`HKLM`) Windows Installer & Default Apps Integration**: Upgraded the NSIS installer to install globally to `C:\Program Files\Edit Markdown`, register native Windows Default Apps capabilities (**Settings → Apps → Default apps**), automatically migrate legacy per-user (`HKCU`) installs, and provide zero-residue uninstallation with an optional prompt to remove personal settings and caches.
+- **Dynamic DirectX Loading**: Loaded Direct2D and DirectWrite dynamically for cleaner startup behavior and reduced static runtime dependencies.
+
+### Changed
+- **Cold-Start Optimization & Portable/Installed Config Split**: Accelerated cold startup and asynchronous system font prewarming; stored custom hotkeys in `%APPDATA%\Edit Markdown\hotkeys.json` for installed builds while keeping portable builds self-contained beside the executable.
+
+### Fixed
+- **Preview Responsiveness & Blank-Line Preservation**: Improved live Markdown preview responsiveness, preserved consecutive blank lines in preview output, and hardened single-instance tab forwarding and Scintilla Direct2D stability.
+
+---
+
 ## [2.1.1] - 2026-12-05
 
 ### Added

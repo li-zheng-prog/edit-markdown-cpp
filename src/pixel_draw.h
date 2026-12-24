@@ -47,8 +47,12 @@ public:
     ~CachedBuffer();
     CachedBuffer(const CachedBuffer&) = delete;
     CachedBuffer& operator=(const CachedBuffer&) = delete;
+    CachedBuffer(CachedBuffer&& other) noexcept;
+    CachedBuffer& operator=(CachedBuffer&& other) noexcept;
+    void swap(CachedBuffer& other) noexcept;
 
-    HDC begin(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware = false, HRGN updateRgn = nullptr);
+    HDC begin(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware = false,
+        HRGN updateRgn = nullptr, int originX = 0, int originY = 0);
     void excludeRect(const RECT& r);
     void makeRectOpaque(const RECT& r);
     void finish();
@@ -80,6 +84,8 @@ private:
     void* gdipGraphics_ = nullptr;
     int capW_ = 0;
     int capH_ = 0;
+    int originX_ = 0;
+    int originY_ = 0;
     bool alphaAware_ = false;
     bool fastPixelDirect_ = false;
     RECT activeDirtyRect_{};

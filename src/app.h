@@ -50,6 +50,7 @@ private:
         int editorScrollPx = 0;
         int editorXOffset = 0;
         double previewScrollRatio = 0.0;
+        size_t approxBytes = 0;
         // Cached label width to avoid GetDC during live resize / scroll / drag
         std::wstring cachedLabel;
         int cachedDpi = 0;
@@ -202,7 +203,7 @@ private:
     mutable UINT cachedAnimIntervalMs_ = 0;
 
     std::vector<TabState> tabs_;
-    std::vector<ClosedTabRecord> closedTabs_;
+    std::deque<ClosedTabRecord> closedTabs_;
     int activeTab_ = 0;
     uint64_t nextTabId_ = 1;
 
@@ -315,7 +316,16 @@ private:
     int editorNcH_ = 0;
 
     // Scintilla 子窗 WM_PAINT 观测（轻量子类），用于验证像素确实提交而不只信 RedrawWindow 返回
+    enum class TrimLevel {
+        Idle,
+        Minimized,
+    };
+
     bool editorSubclassInstalled_ = false;
+    bool editorCacheTrimmed_ = false;
+    bool wsScrollHoldPending_ = false;
+    bool tabLabelsDirty_ = true;
+    int lastTabLabelsDpi_ = 0;
     uint64_t editorPaintSeq_ = 0;
     int editorLastPaintW_ = 0;
     int editorLastPaintH_ = 0;
@@ -981,6 +991,9 @@ private:
     void refreshTheme(bool showFeedback = false);
     void handleSystemThemeRefresh();
     void applyEditorTheme();
+    void syncEditorBufferedDraw();
+    void setEditorHiddenCacheState(bool hidden);
+    void trimMemory(TrimLevel level);
     void restyleEditor();
     void updateLineNumberMargin();
     void updateEditorMargins();

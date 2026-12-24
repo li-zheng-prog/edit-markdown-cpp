@@ -52,7 +52,7 @@ size_t findTrailingClosingDoubleDollar(std::string_view s);
 
 // 判断在 openQuoteDepth 层引用块内打开的多行 $$ 公式遇到当前行时是否应中止向后扫描
 // （兼容 Obsidian 风格懒续行，仅在浅层空行、围栏代码块、ATX 标题、分隔线或新 Callout 时中止）
-bool breaksBlockquoteMathContinuation(std::string_view line, int openQuoteDepth);
+bool breaksBlockquoteMathContinuation(std::string_view line, int openQuoteDepth, bool prevLineWasBlank = false);
 
 // ---------------------------------------------------------------------------
 // LaTeX 数学公式 AST 定义（纯 C++ 数据结构）
@@ -64,6 +64,7 @@ enum class MathStyle : unsigned char {
     Auto,        // Variables italic, digits/symbols upright
     Roman,       // \mathrm, \text, upright functions (\sin, \log)
     Bold,        // \mathbf, \boldsymbol
+    BoldItalic,  // \boldsymbol / \bm on italic variables & Greek
     Italic,      // \mathit
     Sans,        // \mathsf
     Mono,        // \mathtt
@@ -86,11 +87,23 @@ enum class MathAccentKind : unsigned char {
     Vec,
     OverRightArrow,
     OverLeftArrow,
+    OverLeftRightArrow,
+    UnderRightArrow,
+    UnderLeftArrow,
     Dot,
     Ddot,
+    Dddot,
+    Ddddot,
+    Check,
+    Breve,
+    Acute,
+    Grave,
+    MathRing,
     Overbrace,
     Underbrace,
     Cancel,
+    BCancel,
+    XCancel,
     Boxed,
 };
 
@@ -105,6 +118,7 @@ enum class MathNodeKind : unsigned char {
     Accent,
     Matrix,
     OverUnder,   // \overset / \underset / \stackrel
+    ExtArrow,    // \xrightarrow / \xleftarrow / ...
     Color,
     Phantom,
 };
@@ -118,15 +132,23 @@ struct MathNode {
     std::wstring leftDelim;
     std::wstring rightDelim;
     std::wstring colorName;
+    std::wstring arrowKind;
     float spaceEm = 0.0f;
+    float delimScale = 0.0f;
 
     bool hasBar = true;           // Frac: true for \frac, false for \binom
     int displayOverride = -1;     // -1 inherit, 0 textstyle, 1 displaystyle
     int limitsMode = -1;          // -1 auto, 0 nolimits (side), 1 limits (above/below)
+    int scriptSizeLevel = 0;      // 0 normal, 1 \scriptstyle, 2 \scriptscriptstyle
     bool isIntegralLike = false;  // \int defaults to side limits even in display mode
     bool isAligned = false;       // aligned/align: alternating right/left column alignment
     bool isCases = false;         // cases: left brace + left-aligned columns
     bool isSmall = false;         // smallmatrix
+    bool isNamedOp = false;       // named upright operator (\sin, \Pr, \operatorname, ...)
+    bool isMiddleDelim = false;   // \middle delimiter inside \left...\right
+    bool forceBold = false;       // preserve Operator/BigOp/Punct spacing while rendering bold
+    bool isColumnSep = false;     // unescaped '&' candidate for top-level aligned split
+    int phantomMode = 0;          // 0 \phantom, 1 \hphantom, 2 \vphantom
 
     // Child slots:
     // Row: children = sequence
@@ -135,6 +157,7 @@ struct MathNode {
     // Scripts: children[0] = base, children[1] = sub (may be empty Row), children[2] = sup (may be empty Row)
     // Delimited / Accent / Color / Phantom: children[0] = body
     // OverUnder: children[0] = base, children[1] = over (may be empty), children[2] = under (may be empty)
+    // ExtArrow: children[0] = over, children[1] = under (may be empty)
     std::vector<MathNode> children;
 
     // Matrix rows & cells

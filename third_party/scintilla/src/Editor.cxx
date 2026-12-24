@@ -1683,6 +1683,7 @@ bool Editor::WrapBlock(Surface *surface, Sci::Line lineToWrap, Sci::Line lineToW
 // Return true if wrapping occurred.
 bool Editor::WrapLines(WrapScope ws) {
 	Sci::Line goodTopLine = topLine;
+	Sci::Line wrappedStart = WrapPending::lineLarge;
 	bool wrapOccurred = false;
 	if (!Wrapping()) {
 		if (wrapWidth != LineLayout::wrapWidthInfinite) {
@@ -1748,16 +1749,17 @@ bool Editor::WrapLines(WrapScope ws) {
 
 		if (lineToWrap < lineToWrapEnd) {
 
+			RefreshStyleData();
 			PRectangle rcTextArea = GetClientRectangle();
 			rcTextArea.left = static_cast<XYPOSITION>(vs.textStart);
 			rcTextArea.right -= vs.rightMarginWidth;
 			wrapWidth = static_cast<int>(rcTextArea.Width());
-			RefreshStyleData();
 			AutoSurface surface(this);
 			if (surface) {
 //Platform::DebugPrintf("Wraplines: scope=%0d need=%0d..%0d perform=%0d..%0d\n", ws, wrapPending.start, wrapPending.end, lineToWrap, lineToWrapEnd);
 
 				wrapOccurred = WrapBlock(surface, lineToWrap, lineToWrapEnd);
+				wrappedStart = lineToWrap;
 
 				goodTopLine = pcs->DisplayFromDoc(lineDocTop) + std::min(
 					subLineTop, static_cast<Sci::Line>(pcs->GetHeight(lineDocTop)-1));
@@ -1765,7 +1767,8 @@ bool Editor::WrapLines(WrapScope ws) {
 		}
 
 		// If wrapping is done, bring it to resting position
-		if (wrapPending.start >= lineEndNeedWrap) {
+		const Sci::Line currentEndNeedWrap = std::min(wrapPending.end, pdoc->LinesTotal());
+		if (wrapPending.start >= currentEndNeedWrap) {
 			wrapPending.Reset();
 		}
 	}
@@ -1774,12 +1777,32 @@ bool Editor::WrapLines(WrapScope ws) {
 		SetScrollBars();
 		const Sci::Line maxTop = MaxScrollPos();
 		const Sci::Line clampedTop = std::clamp<Sci::Line>(goodTopLine, 0, maxTop);
+		const Sci::Line prevTopLine = topLine;
 		if (clampedTop >= maxTop) {
 			ySubLineOffset = 0;
 		}
 		if (clampedTop != topLine) {
 			CancelSmoothVerticalScroll();
 			SetTopLine(clampedTop);
+		}
+		if (ws == WrapScope::wsVisible && clampedTop < prevTopLine && wrapPending.NeedsWrap()) {
+			const Sci::Line exposedStart = std::max(wrapPending.start, pcs->DocFromDisplay(clampedTop));
+			const Sci::Line exposedEnd = std::min(wrappedStart, std::min(wrapPending.end, pdoc->LinesTotal()));
+			if (exposedStart < exposedEnd) {
+				AutoSurface surface(this);
+				if (surface && WrapBlock(surface, exposedStart, exposedEnd)) {
+					SetScrollBars();
+					const Sci::Line maxTop2 = MaxScrollPos();
+					const Sci::Line clampedTop2 = std::clamp<Sci::Line>(topLine, 0, maxTop2);
+					if (clampedTop2 >= maxTop2) {
+						ySubLineOffset = 0;
+					}
+					if (clampedTop2 != topLine) {
+						CancelSmoothVerticalScroll();
+						SetTopLine(clampedTop2);
+					}
+				}
+			}
 		}
 		SetVerticalScrollPos();
 	}
@@ -2834,6 +2857,11 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 		}
 		if (FlagSet(mh.modificationType, ModificationFlags::ChangeStyle)) {
 			view.llc.Invalidate(LineLayout::ValidLevel::checkTextAndStyle);
+			if (Wrapping() && mh.length > 0) {
+				const Sci::Line lineStart = pdoc->SciLineFromPosition(mh.position);
+				const Sci::Line lineEnd = pdoc->SciLineFromPosition(mh.position + mh.length - 1);
+				NeedWrapping(lineStart, lineEnd + 1);
+			}
 		}
 	} else {
 		if ((undoSelectionHistoryOption == UndoSelectionHistoryOption::Enabled) &&
