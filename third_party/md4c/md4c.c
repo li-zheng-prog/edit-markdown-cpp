@@ -4589,6 +4589,8 @@ md_process_table_row(MD_CTX* ctx, MD_BLOCKTYPE cell_type, OFF beg, OFF end,
     pipe_offs[j++] = end+1;
 
     /* Process cells. */
+    if(ctx->parser.block_range != NULL)
+        ctx->parser.block_range(MD_BLOCK_TR, beg, end, ctx->userdata);
     MD_ENTER_BLOCK(MD_BLOCK_TR, NULL);
     k = 0;
     for(i = 0; i < j-1  &&  k < col_count; i++) {
@@ -4848,6 +4850,16 @@ md_process_leaf_block(MD_CTX* ctx, const MD_BLOCK* block)
         default:
             /* Noop. */
             break;
+    }
+
+    if(ctx->parser.block_range != NULL  &&  block->n_lines > 0) {
+        if(block->type == MD_BLOCK_CODE  ||  block->type == MD_BLOCK_HTML) {
+            const MD_VERBATIMLINE* lines = (const MD_VERBATIMLINE*)(block + 1);
+            ctx->parser.block_range(block->type, lines[0].beg, lines[block->n_lines - 1].end, ctx->userdata);
+        } else {
+            const MD_LINE* lines = (const MD_LINE*)(block + 1);
+            ctx->parser.block_range(block->type, lines[0].beg, lines[block->n_lines - 1].end, ctx->userdata);
+        }
     }
 
     if(!is_in_tight_list  ||  block->type != MD_BLOCK_P)

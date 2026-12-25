@@ -1,16 +1,30 @@
-// 文档读写模块：负责 Markdown 文件的 UTF-8 合法性校验、BOM 识别与保留、
-// 宽字符转换，以及基于同目录临时文件的原子写盘。
+// ============================================================================
+// @file    src/document.cpp
+// @module  core.document
+// @layer   Core
+// @brief   Win32 implementation of strict UTF-8 conversion and atomic bounded Markdown file I/O.
+// @deps    document.h, Win32 (<windows.h>, <objbase.h>), STL (<algorithm>, <cstdint>).
+// @exports Implements document.h (toWide, readDocument, writeDocument) and internal handle/UTF-8 helpers.
+// @invariants
+//   - readDocument rejects non-disk handles (pipes/devices) and re-checks size per chunk against concurrent growth.
+//   - writeDocument normalizes paths (supporting long paths and resolving reparse points), stages in a short temp file
+//     in the final target directory, flushes before replace, and prefers ReplaceFileW to preserve ACLs/attributes/ADS.
+//   - Embedded NUL bytes are rejected even though MultiByteToWideChar accepts them.
+// ============================================================================
+
 #include "document.h"
 #include <windows.h>
 #include <objbase.h>
 #include <algorithm>
+#include <climits>
 #include <cstdint>
+#include <cstdio>
 
 namespace moying {
 namespace {
 constexpr std::string_view utf8Bom = "\xef\xbb\xbf";
 
-// Win32 文件句柄的 RAII 封装，确保任意返回路径都能安全关闭句柄。
+// RAII Win32 file handle wrapper using INVALID_HANDLE_VALUE as the closed sentinel.
 struct File {
     HANDLE handle = INVALID_HANDLE_VALUE;
     ~File() { close(); }
@@ -20,7 +34,7 @@ struct File {
     }
 };
 
-// 将 Win32 错误码格式化为系统错误文本写入 error，统一返回 false 便于早退。
+// Formats a Win32 error code into `error` (falling back to numeric text) and returns false.
 bool fail(std::wstring& error, DWORD code = GetLastError()) {
     wchar_t* value = nullptr;
     FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
@@ -30,16 +44,49 @@ bool fail(std::wstring& error, DWORD code = GetLastError()) {
     return false;
 }
 
-// 严格校验内容不含内嵌 NUL 字节且符合合法 UTF-8 编码，防止二进制文件或损坏编码被误读写。
+// Validates that `text` contains no embedded NULs and is strictly decodable UTF-8.
 bool valid(std::string_view text) {
     return text.find('\0') == std::string_view::npos && (text.empty() ||
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0));
 }
+
+bool hasExtendedPrefix(const std::wstring& path) {
+    return path.compare(0, 4, L"\\\\?\\") == 0 || path.compare(0, 4, L"\\\\.\\") == 0;
 }
 
-// 将 UTF-8 字符串严格转换为 UTF-16（std::wstring），遇到非法字节序列时返回空串。
+std::wstring applyLongPathPrefixIfNeeded(std::wstring path, size_t threshold = 230) {
+    if (path.empty() || hasExtendedPrefix(path) || path.size() < threshold) {
+        return path;
+    }
+    if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') {
+        return L"\\\\?\\UNC\\" + path.substr(2);
+    }
+    if (path.size() >= 3 && path[1] == L':' && path[2] == L'\\') {
+        return L"\\\\?\\" + path;
+    }
+    return path;
+}
+
+// Normalizes relative/drive-relative paths via GetFullPathNameW and adds \\?\ or \\?\UNC\ when near/over MAX_PATH.
+std::wstring normalizePathForIo(const std::wstring& path) {
+    if (path.empty()) return {};
+    if (hasExtendedPrefix(path)) return path;
+    const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (needed == 0) {
+        return applyLongPathPrefixIfNeeded(path);
+    }
+    std::wstring full(static_cast<size_t>(needed), L'\0');
+    const DWORD len = GetFullPathNameW(path.c_str(), needed, full.data(), nullptr);
+    if (len == 0 || len >= needed) {
+        return applyLongPathPrefixIfNeeded(path);
+    }
+    full.resize(static_cast<size_t>(len));
+    return applyLongPathPrefixIfNeeded(std::move(full));
+}
+}
+
 std::wstring toWide(std::string_view utf8) {
-    if (utf8.empty()) return {};
+    if (utf8.empty() || utf8.size() > static_cast<size_t>(INT_MAX)) return {};
     const auto size = static_cast<int>(utf8.size());
     const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), size, nullptr, 0);
     if (!count) return {};
@@ -48,16 +95,17 @@ std::wstring toWide(std::string_view utf8) {
     return result;
 }
 
-// 读取磁盘文档：仅允许常规磁盘文件（排除设备/管道），循环读完防止网络盘/云同步盘短读截断，
-// 剥离并记录 UTF-8 BOM，校验大小上限与编码合法性。
 bool readDocument(const std::wstring& path, Document& out, std::wstring& error) {
-    File file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    const std::wstring ioPath = normalizePathForIo(path);
+    if (ioPath.empty()) return fail(error, ERROR_INVALID_NAME);
+    File file{CreateFileW(ioPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
     if (file.handle == INVALID_HANDLE_VALUE) return fail(error);
+    // Win32: Reject non-disk handles (pipes, devices, console) before querying file size.
     if (GetFileType(file.handle) != FILE_TYPE_DISK) return fail(error, ERROR_INVALID_DATA);
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file.handle, &size)) return fail(error);
-    // 文件体积上限额外预留 3 字节，兼容带 UTF-8 BOM 的满载文档。
+    // Invariant: Allow +3 raw bytes for a potential UTF-8 BOM, then re-enforce maxDocumentBytes post-strip.
     constexpr size_t kMaxRawBytes = static_cast<size_t>(maxDocumentBytes) + 3u;
     if (size.QuadPart < 0 || static_cast<uint64_t>(size.QuadPart) > kMaxRawBytes) {
         return fail(error, ERROR_FILE_TOO_LARGE);
@@ -72,6 +120,7 @@ bool readDocument(const std::wstring& path, Document& out, std::wstring& error) 
             return fail(error);
         }
         if (bytes == 0) break;
+        // Invariant: Re-check cumulative size per chunk in case another writer extends the file mid-read.
         if (bytes > kMaxRawBytes - data.utf8.size()) {
             return fail(error, ERROR_FILE_TOO_LARGE);
         }
@@ -87,18 +136,68 @@ bool readDocument(const std::wstring& path, Document& out, std::wstring& error) 
     return true;
 }
 
-// 原子写入文档：先在目标文件同目录创建 GUID 临时文件并循环写完落盘（FlushFileBuffers），
-// 再通过 MoveFileExW 原子替换目标文件（遇到杀软/云同步短暂占用时自动退避重试），避免损坏原文件。
 bool writeDocument(const std::wstring& path, std::string_view utf8, bool bom, std::wstring& error) {
     if (utf8.size() > maxDocumentBytes) return fail(error, ERROR_FILE_TOO_LARGE);
     if (!valid(utf8)) return fail(error, ERROR_NO_UNICODE_TRANSLATION);
+    std::wstring targetPath = normalizePathForIo(path);
+    if (targetPath.empty()) return fail(error, ERROR_INVALID_NAME);
+
+    DWORD attrs = GetFileAttributesW(targetPath.c_str());
+    bool targetExists = (attrs != INVALID_FILE_ATTRIBUTES);
+    if (targetExists) {
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+            return fail(error, ERROR_ACCESS_DENIED);
+        }
+        // Win32: Resolve symlinks/reparse points so the temp file is staged on the final target's directory/volume.
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+            File linkTarget{CreateFileW(
+                targetPath.c_str(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr)};
+            if (linkTarget.handle == INVALID_HANDLE_VALUE) {
+                return fail(error);
+            }
+            const DWORD needed = GetFinalPathNameByHandleW(
+                linkTarget.handle, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            if (needed == 0) {
+                return fail(error);
+            }
+            std::wstring finalPath(static_cast<size_t>(needed), L'\0');
+            const DWORD len = GetFinalPathNameByHandleW(
+                linkTarget.handle, finalPath.data(), needed, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            if (len == 0 || len >= needed) {
+                return fail(error);
+            }
+            finalPath.resize(static_cast<size_t>(len));
+            targetPath = std::move(finalPath);
+            attrs = GetFileAttributesW(targetPath.c_str());
+            targetExists = (attrs != INVALID_FILE_ATTRIBUTES);
+            if (targetExists && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                return fail(error, ERROR_ACCESS_DENIED);
+            }
+        }
+        // Win32: Fail fast on read-only targets without sleeping through the transient-lock retry loop.
+        if (targetExists && (attrs & FILE_ATTRIBUTE_READONLY)) {
+            return fail(error, ERROR_ACCESS_DENIED);
+        }
+    }
+
     GUID id{};
     if (FAILED(CoCreateGuid(&id))) return fail(error, ERROR_GEN_FAILURE);
-    wchar_t name[40]{};
-    StringFromGUID2(id, name, 40);
-    const auto lastSlash = path.find_last_of(L"\\/");
-    const auto temp = (lastSlash == std::wstring::npos ? L"" : path.substr(0, lastSlash + 1)) +
-        L".moying-" + name + L".tmp";
+    wchar_t hexId[20]{};
+    std::swprintf(hexId, std::size(hexId), L"%08x%04x%04x",
+        static_cast<unsigned>(id.Data1),
+        static_cast<unsigned>(id.Data2),
+        static_cast<unsigned>(id.Data3));
+    // Win32: Stage short temp file in the destination's directory so ReplaceFileW/MoveFileExW stays on the same volume.
+    const auto lastSlash = targetPath.find_last_of(L"\\/");
+    std::wstring temp = (lastSlash == std::wstring::npos ? L"" : targetPath.substr(0, lastSlash + 1)) +
+        L".m-" + hexId + L".tmp";
+    temp = applyLongPathPrefixIfNeeded(std::move(temp), 240);
     File file{CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (file.handle == INVALID_HANDLE_VALUE) return fail(error);
     const auto write = [&file](std::string_view bytes) {
@@ -116,29 +215,67 @@ bool writeDocument(const std::wstring& path, std::string_view utf8, bool bom, st
         return true;
     };
     if ((bom && !write(utf8Bom)) || !write(utf8) || !FlushFileBuffers(file.handle)) {
-        // 先保存原始错误码再关闭并删除临时文件，防止清理操作覆盖 GetLastError。
         const auto code = GetLastError();
         file.close();
         DeleteFileW(temp.c_str());
         return fail(error, code);
     }
     file.close();
-    DWORD moveErr = ERROR_SUCCESS;
-    bool moved = false;
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            moved = true;
-            break;
+
+    auto isTransientLockErr = [](DWORD err) {
+        return err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED || err == ERROR_LOCK_VIOLATION;
+    };
+
+    DWORD replaceErr = ERROR_SUCCESS;
+    bool replaced = false;
+    bool fallbackToMove = !targetExists;
+
+    // Win32: Prefer ReplaceFileW on existing files to preserve ACLs, attributes, creation time, and NTFS ADS.
+    if (targetExists) {
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (ReplaceFileW(
+                    targetPath.c_str(),
+                    temp.c_str(),
+                    nullptr,
+                    REPLACEFILE_WRITE_THROUGH | REPLACEFILE_IGNORE_MERGE_ERRORS,
+                    nullptr,
+                    nullptr)) {
+                replaced = true;
+                break;
+            }
+            replaceErr = GetLastError();
+            if (replaceErr == ERROR_FILE_NOT_FOUND ||
+                replaceErr == ERROR_INVALID_FUNCTION ||
+                replaceErr == ERROR_NOT_SUPPORTED ||
+                replaceErr == ERROR_CALL_NOT_IMPLEMENTED) {
+                fallbackToMove = true;
+                break;
+            }
+            if (!isTransientLockErr(replaceErr)) {
+                break;
+            }
+            Sleep(static_cast<DWORD>(15 * (attempt + 1)));
         }
-        moveErr = GetLastError();
-        if (moveErr != ERROR_SHARING_VIOLATION && moveErr != ERROR_ACCESS_DENIED && moveErr != ERROR_LOCK_VIOLATION) {
-            break;
-        }
-        Sleep(static_cast<DWORD>(15 * (attempt + 1)));
     }
-    if (!moved) {
+
+    if (!replaced && fallbackToMove) {
+        // Win32: Fallback to MoveFileExW for new files or filesystems without ReplaceFileW support.
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (MoveFileExW(temp.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                replaced = true;
+                break;
+            }
+            replaceErr = GetLastError();
+            if (!isTransientLockErr(replaceErr)) {
+                break;
+            }
+            Sleep(static_cast<DWORD>(15 * (attempt + 1)));
+        }
+    }
+
+    if (!replaced) {
         DeleteFileW(temp.c_str());
-        return fail(error, moveErr);
+        return fail(error, replaceErr);
     }
     return true;
 }

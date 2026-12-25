@@ -1,7 +1,24 @@
-// 多标签栏布局与辅助逻辑模块：负责标签自适应排版、水平溢出滚动、
-// 命中测试、拖拽重排目标计算、关闭后焦点转移，以及文件路径归一化与重名消歧。
+// ============================================================================
+// @file    src/tab_bar.cpp
+// @module  ui.tab_bar
+// @layer   Layout
+// @brief   Implementation of adaptive tab-strip geometry, scrolling, hit testing, drag-reorder, and label disambiguation.
+// @deps    tab_bar.h, Win32 (GetFullPathNameW, CharLowerBuffW), STL (<algorithm>, <cstdint>, <cwctype>, <unordered_map>, <unordered_set>).
+// @exports Implements tab_bar.h and internal rect/path helpers.
+// @index
+//   [SECTION:INTERNAL_HELPERS] Rect Hit Helper, Parent Folder Extraction & Unicode Case Folding
+//   [SECTION:LAYOUT_ENGINE] 3-Tier Adaptive Tab-Bar Geometry Solver
+//   [SECTION:SCROLL_AND_INTERACTION] Viewport Scrolling, Hit Testing, Drag-Reorder & Close Selection
+//   [SECTION:PATH_AND_LABELS] Canonical Path Keys, Untitled Allocation & Basename Disambiguation
+// @invariants
+//   - Tab hit testing is strictly clipped to viewportRect so scrolled-out tabs never shadow scroll/dropdown buttons.
+//   - Overflow mode degrades gracefully by omitting scroll arrows if viewport width would drop below max(44, minW/2).
+//   - Canonical path keys keep trailing backslashes on drive roots (e.g. "c:\") while stripping them on deeper paths.
+// ============================================================================
+
 #include "tab_bar.h"
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cwctype>
 #include <unordered_map>
@@ -10,39 +27,63 @@
 namespace moying {
 namespace {
 
+// ----------------------------------------------------------------------------
+// [SECTION:INTERNAL_HELPERS] Rect Hit Helper, Parent Folder Extraction & Unicode Case Folding
+// ----------------------------------------------------------------------------
+
+// Half-open [left, right) x [top, bottom) containment check matching Win32 PtInRect semantics.
 bool ptInRect(const RECT& r, int x, int y) {
     return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 }
 
-// 提取路径的直接父目录名用于同名标签消歧；自动跳过末尾多余分隔符并忽略 "C:" 等盘符。
-std::wstring parentFolderName(std::wstring_view path) {
-    if (path.empty()) return {};
-    const size_t slash = path.find_last_of(L"\\/");
-    if (slash == std::wstring_view::npos || slash == 0) return {};
-    size_t end = slash;
-    while (end > 0 && (path[end - 1] == L'\\' || path[end - 1] == L'/')) --end;
-    if (end == 0) return {};
-    const size_t prevSlash = path.find_last_of(L"\\/", end - 1);
-    const size_t start = (prevSlash == std::wstring_view::npos) ? 0 : (prevSlash + 1);
-    std::wstring folder(path.substr(start, end - start));
-    if (folder.size() == 2 && folder[1] == L':') return {};
-    return folder;
-}
-
-// 使用 Win32 API 做 Unicode 感知的大小写折叠，用于不区分大小写的路径和文件名比对。
+// Win32: Uses locale-invariant LCMapStringEx for deterministic case folding consistent with NTFS semantics.
 std::wstring toLowerAsciiAndUnicode(std::wstring s) {
-    if (!s.empty()) {
-        CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
+    if (s.empty()) return s;
+    const int len = LCMapStringEx(
+        LOCALE_NAME_INVARIANT,
+        LCMAP_LOWERCASE,
+        s.data(),
+        static_cast<int>(s.size()),
+        nullptr,
+        0,
+        nullptr,
+        nullptr,
+        0);
+    if (len > 0) {
+        std::wstring out(static_cast<size_t>(len), L'\0');
+        const int written = LCMapStringEx(
+            LOCALE_NAME_INVARIANT,
+            LCMAP_LOWERCASE,
+            s.data(),
+            static_cast<int>(s.size()),
+            out.data(),
+            len,
+            nullptr,
+            nullptr,
+            0);
+        if (written > 0) {
+            out.resize(static_cast<size_t>(written));
+            return out;
+        }
     }
+    CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
     return s;
 }
 
-} // namespace
+void stripExtendedPathPrefix(std::wstring& p) {
+    if (p.compare(0, 8, L"\\\\?\\UNC\\") == 0) {
+        p = L"\\\\" + p.substr(8);
+    } else if (p.compare(0, 4, L"\\\\?\\") == 0 && p.size() >= 6 && p[5] == L':') {
+        p.erase(0, 4);
+    }
+}
 
-// 计算标签栏的三段式自适应布局：
-// 1. 自然宽度可放下：直接按自然宽度排列，不出现滚动按钮；
-// 2. 总最小宽度可放下：保留最小宽度，按各标签超出 minW 的弹性空间等比分配余量；
-// 3. 仍放不下：进入水平溢出滚动模式，展示左右滚动按钮（极窄窗口下隐藏箭头保底）。
+}
+
+// ----------------------------------------------------------------------------
+// [SECTION:LAYOUT_ENGINE] 3-Tier Adaptive Tab-Bar Geometry Solver
+// ----------------------------------------------------------------------------
+
 TabBarLayout computeTabBarLayout(
     const TabBarMetrics& metrics,
     const std::vector<int>& naturalWidths,
@@ -61,7 +102,6 @@ TabBarLayout computeTabBarLayout(
     const int scrollW = std::max(16, metrics.scrollBtnWidth);
     const int scrollGap = std::max(0, metrics.scrollBtnGap);
 
-    // 可选的最左侧下拉按钮（支持指定顶边内缩或默认垂直居中于标签条高度）
     int tabsAreaLeft = static_cast<int>(metrics.bounds.left);
     if (metrics.dropdownBtnSize > 0) {
         const int ddW = std::min(metrics.dropdownBtnSize, availW);
@@ -106,6 +146,7 @@ TabBarLayout computeTabBarLayout(
 
     std::vector<int> widths(static_cast<size_t>(n), minW);
     if (totalNatural <= maxTabsNoArrows) {
+        // Tier 1: All tabs fit at their clamped natural widths alongside the new-tab button.
         out.overflowing = false;
         widths = clampedNatural;
         const int usedW = static_cast<int>(totalNatural);
@@ -116,8 +157,7 @@ TabBarLayout computeTabBarLayout(
         out.scrollX = 0;
         out.maxScrollX = 0;
     } else if (totalMin <= maxTabsNoArrows) {
-        // 弹性压缩模式：每个标签先保底 minW，再按超出 minW 的余量等比分配剩余宽度，
-        // 整除产生的像素余数依次补给尚未达到自然宽度的标签。
+        // Tier 2: Minimum widths fit; distribute remaining budget proportionally to each tab's flex above minW.
         out.overflowing = false;
         const int extraBudget = maxTabsNoArrows - static_cast<int>(totalMin);
         int64_t totalFlex = 0;
@@ -140,8 +180,9 @@ TabBarLayout computeTabBarLayout(
                 }
             }
         }
-        int usedW = (n - 1) * gap;
-        for (int w : widths) usedW += w;
+        int64_t usedW64 = static_cast<int64_t>(n - 1) * gap;
+        for (int w : widths) usedW64 += w;
+        const int usedW = static_cast<int>(std::min<int64_t>(usedW64, INT_MAX));
         out.viewportRect = RECT{tabsAreaLeft, top, tabsAreaLeft + usedW, bottom};
         out.newBtnRect = RECT{out.viewportRect.right + newGap, newTop, out.viewportRect.right + newGap + newSz, newTop + newH};
         out.stripRect = RECT{metrics.bounds.left, top, out.newBtnRect.right, bottom};
@@ -149,8 +190,7 @@ TabBarLayout computeTabBarLayout(
         out.scrollX = 0;
         out.maxScrollX = 0;
     } else {
-        // Overflow mode: keep tabs at minW and show left/right scroll buttons when viewport fits.
-        // 溢出滚动模式：固定右侧新建按钮；若剩余视口足够宽则展示左右滚动按钮，否则回退为无箭头布局以最大化标签可视区。
+        // Tier 3: Overflow mode -- pin the new-tab button right and reserve scroll arrows if n > 1 and space permits.
         const int newLeft = metrics.bounds.right - newSz;
         const int outerCtrlGap = (metrics.overflowControlGap >= 0) ? metrics.overflowControlGap : std::max(gap, scrollGap);
         const int rightArrowRight = newLeft - outerCtrlGap;
@@ -162,16 +202,14 @@ TabBarLayout computeTabBarLayout(
         const int vpLeft = leftArrowRight + scrollGap;
         const int vpRight = rightArrowLeft - scrollGap;
 
-        if (vpRight - vpLeft >= std::max(44, minW / 2)) {
-            out.overflowing = true;
+        if (n > 1 && vpRight - vpLeft >= std::max(44, minW / 2)) {
             out.scrollLeftRect = RECT{leftArrowLeft, newTop, leftArrowRight, newTop + newH};
             out.scrollRightRect = RECT{rightArrowLeft, newTop, rightArrowRight, newTop + newH};
             out.viewportRect = RECT{vpLeft, top, vpRight, bottom};
             out.newBtnRect = RECT{newLeft, newTop, metrics.bounds.right, newTop + newH};
             out.stripRect = RECT{metrics.bounds.left, top, metrics.bounds.right, bottom};
         } else {
-            // Ultra-narrow window fallback: omit scroll buttons to maximize visible tab area
-            out.overflowing = (n > 1);
+            // Fallback (or single-tab narrow window): omit scroll arrows and clip strip.
             const int fallbackVpRight = std::max(tabsAreaLeft, newLeft - newGap);
             out.viewportRect = RECT{tabsAreaLeft, top, fallbackVpRight, bottom};
             out.newBtnRect = RECT{newLeft, newTop, metrics.bounds.right, newTop + newH};
@@ -181,12 +219,13 @@ TabBarLayout computeTabBarLayout(
         const int vpW = std::max(0, static_cast<int>(out.viewportRect.right - out.viewportRect.left));
         const int tabW = (vpW > 0) ? std::min(minW, std::max(44, vpW)) : minW;
         widths.assign(static_cast<size_t>(n), tabW);
-        out.totalContentWidth = n * tabW + (n - 1) * gap;
-        out.maxScrollX = std::max(0, out.totalContentWidth - vpW);
+        const int64_t totalContent64 = static_cast<int64_t>(n) * tabW + static_cast<int64_t>(n - 1) * gap;
+        out.totalContentWidth = static_cast<int>(std::min<int64_t>(totalContent64, INT_MAX));
+        out.maxScrollX = static_cast<int>(std::max<int64_t>(0, totalContent64 - vpW));
         out.scrollX = std::clamp(requestedScrollX, 0, out.maxScrollX);
+        out.overflowing = (out.maxScrollX > 0);
     }
 
-    // 按内容坐标 contentX 与滚动偏移 scrollX 生成每个标签的屏幕矩形；仅宽度足够时保留右侧关闭按钮区域。
     out.tabs.resize(static_cast<size_t>(n));
     const int contentBottom = std::max(top + 1, bottom - std::max(0, metrics.contentBottomInset));
     const int closeSz = std::max(12, metrics.closeBtnSize);
@@ -203,6 +242,7 @@ TabBarLayout computeTabBarLayout(
         slot.rect = RECT{x0, top, x1, bottom};
         const int cr = x1 - closePad;
         const int cl = cr - closeSz;
+        // Invariant: Leave closeRect empty when the tab is too narrow to reserve leading title space.
         if (cl > x0 + closePad) {
             slot.closeRect = RECT{cl, ct, cr, ct + closeSz};
         }
@@ -213,7 +253,10 @@ TabBarLayout computeTabBarLayout(
     return out;
 }
 
-// 计算将目标标签完整滚入可见视口所需的最小水平滚动偏移（左出界左对齐，右出界右对齐）。
+// ----------------------------------------------------------------------------
+// [SECTION:SCROLL_AND_INTERACTION] Viewport Scrolling, Hit Testing, Drag-Reorder & Close Selection
+// ----------------------------------------------------------------------------
+
 int ensureTabVisibleScrollX(const TabBarLayout& layout, int tabIndex) {
     if (tabIndex < 0 || tabIndex >= static_cast<int>(layout.tabs.size())) {
         return std::clamp(layout.scrollX, 0, layout.maxScrollX);
@@ -231,8 +274,6 @@ int ensureTabVisibleScrollX(const TabBarLayout& layout, int tabIndex) {
     return std::clamp(scroll, 0, layout.maxScrollX);
 }
 
-// 按交互优先级执行命中测试（下拉按钮 > 滚动按钮 > 新建按钮 > 视口内关闭按钮 > 标签主体），
-// 且仅在 viewportRect 内检测标签，避免命中被水平滚动裁切到视口外的槽位。
 TabHit hitTestTabBarLayout(const TabBarLayout& layout, int x, int y) {
     if (layout.dropdownBtnRect.right > layout.dropdownBtnRect.left && ptInRect(layout.dropdownBtnRect, x, y)) {
         return {TabHitPart::DropdownButton, -1};
@@ -246,6 +287,7 @@ TabHit hitTestTabBarLayout(const TabBarLayout& layout, int x, int y) {
     if (layout.newBtnRect.right > layout.newBtnRect.left && ptInRect(layout.newBtnRect, x, y)) {
         return {TabHitPart::NewTabButton, -1};
     }
+    // Invariant: Clip tab hit tests to viewportRect so scrolled-out slots cannot steal clicks from outer controls.
     if (ptInRect(layout.viewportRect, x, y)) {
         for (size_t i = 0; i < layout.tabs.size(); ++i) {
             const auto& slot = layout.tabs[i];
@@ -259,8 +301,6 @@ TabHit hitTestTabBarLayout(const TabBarLayout& layout, int x, int y) {
     return {};
 }
 
-// 计算拖拽重排目标索引：采用“过半触发”滞回策略，仅当拖拽标签中心越过相邻标签中线时
-// 才移动目标位置，避免不等宽标签交换后立即回弹抖动。
 int computeTabDragTargetIndex(const TabBarLayout& layout, int dragIndex, int dragCenterX) {
     const int n = static_cast<int>(layout.tabs.size());
     if (dragIndex < 0 || dragIndex >= n || n <= 1) return dragIndex;
@@ -289,7 +329,6 @@ int computeTabDragTargetIndex(const TabBarLayout& layout, int dragIndex, int dra
     return target;
 }
 
-// 计算关闭指定标签后应激活的新索引：关闭左侧标签则当前索引左移，关闭当前标签优先激活补位进来的右侧邻页。
 int nextActiveTabAfterClose(int tabCount, int activeIndex, int closingIndex) {
     if (tabCount <= 1) return 0;
     if (closingIndex < 0 || closingIndex >= tabCount) {
@@ -297,14 +336,17 @@ int nextActiveTabAfterClose(int tabCount, int activeIndex, int closingIndex) {
     }
     if (closingIndex < activeIndex) return activeIndex - 1;
     if (closingIndex > activeIndex) return activeIndex;
-    // Closing the active tab: prefer the tab moving into the same slot (right neighbor), else left neighbor.
     return (closingIndex + 1 < tabCount) ? closingIndex : (closingIndex - 1);
 }
 
-// 将文件路径规范化为绝对路径、统一反斜杠、去除末尾多余斜杠并小写化，用作已打开文档的去重键。
+// ----------------------------------------------------------------------------
+// [SECTION:PATH_AND_LABELS] Canonical Path Keys, Untitled Allocation & Basename Disambiguation
+// ----------------------------------------------------------------------------
+
 std::wstring canonicalFilePathKey(std::wstring_view path) {
     if (path.empty()) return {};
     std::wstring input(path);
+    stripExtendedPathPrefix(input);
     const DWORD needed = GetFullPathNameW(input.c_str(), 0, nullptr, nullptr);
     std::wstring full = input;
     if (needed > 0) {
@@ -316,7 +358,18 @@ std::wstring canonicalFilePathKey(std::wstring_view path) {
             full = input;
         }
     }
+    const DWORD longNeeded = GetLongPathNameW(full.c_str(), nullptr, 0);
+    if (longNeeded > 0) {
+        std::wstring longBuf(static_cast<size_t>(longNeeded), L'\0');
+        const DWORD longWritten = GetLongPathNameW(full.c_str(), longBuf.data(), longNeeded);
+        if (longWritten > 0 && longWritten < longNeeded) {
+            longBuf.resize(static_cast<size_t>(longWritten));
+            full = std::move(longBuf);
+        }
+    }
+    stripExtendedPathPrefix(full);
     std::replace(full.begin(), full.end(), L'/', L'\\');
+    // Invariant: Preserve trailing backslash on drive roots (e.g. "C:\") while stripping it on deeper paths.
     while (full.size() > 3 && full.back() == L'\\') {
         full.pop_back();
     }
@@ -329,7 +382,6 @@ std::wstring fileBaseName(std::wstring_view path) {
     return std::wstring(slash == std::wstring_view::npos ? path : path.substr(slash + 1));
 }
 
-// 为未保存标签分配最小可用序号（如 "未命名.md"、"未命名 2.md"），优先复用关闭后空出的编号。
 std::wstring allocateUntitledTabName(const std::vector<std::wstring>& existingNames, std::wstring_view baseName) {
     std::unordered_set<std::wstring> used(existingNames.begin(), existingNames.end());
     const std::wstring base = baseName.empty() ? std::wstring(L"\u672A\u547D\u540D") : std::wstring(baseName);
@@ -342,14 +394,34 @@ std::wstring allocateUntitledTabName(const std::vector<std::wstring>& existingNa
     return first;
 }
 
-// 生成各标签的展示标题：统计同名文件出现次数（不区分大小写），存在重名时附加直接父目录名以消歧。
+// Extracts ancestor directory segments from innermost to outermost (including drive/UNC root).
+std::vector<std::wstring> dirAncestorsInnerToOuter(std::wstring_view path) {
+    std::vector<std::wstring> out;
+    if (path.empty()) return out;
+    const size_t lastSlash = path.find_last_of(L"\\/");
+    if (lastSlash == std::wstring_view::npos || lastSlash == 0) return out;
+    std::wstring dir(path.substr(0, lastSlash));
+    stripExtendedPathPrefix(dir);
+    size_t end = dir.size();
+    while (end > 0) {
+        while (end > 0 && (dir[end - 1] == L'\\' || dir[end - 1] == L'/')) --end;
+        if (end == 0) break;
+        const size_t prevSlash = dir.find_last_of(L"\\/", end - 1);
+        const size_t start = (prevSlash == std::wstring_view::npos) ? 0 : (prevSlash + 1);
+        out.emplace_back(dir.substr(start, end - start));
+        end = start;
+    }
+    return out;
+}
+
 std::vector<std::wstring> buildTabDisplayLabels(
     const std::vector<std::wstring>& paths,
     const std::vector<std::wstring>& untitledNames,
     std::wstring_view defaultUntitled) {
     const size_t n = paths.size();
     std::vector<std::wstring> labels(n);
-    std::unordered_map<std::wstring, int> baseCounts;
+    std::vector<std::vector<std::wstring>> ancestors(n);
+    std::vector<size_t> nextAncestor(n, 0);
     const std::wstring fallback = defaultUntitled.empty()
         ? std::wstring(L"\u672A\u547D\u540D.md")
         : std::wstring(defaultUntitled);
@@ -361,22 +433,29 @@ std::vector<std::wstring> buildTabDisplayLabels(
                 : fallback;
         } else {
             labels[i] = fileBaseName(paths[i]);
-            ++baseCounts[toLowerAsciiAndUnicode(labels[i])];
+            ancestors[i] = dirAncestorsInnerToOuter(paths[i]);
         }
     }
 
-    for (size_t i = 0; i < n; ++i) {
-        if (paths[i].empty()) continue;
-        const std::wstring key = toLowerAsciiAndUnicode(labels[i]);
-        auto it = baseCounts.find(key);
-        if (it != baseCounts.end() && it->second > 1) {
-            const std::wstring parent = parentFolderName(paths[i]);
-            if (!parent.empty()) {
-                labels[i] = parent + L"/" + labels[i];
+    while (true) {
+        std::unordered_map<std::wstring, int> labelCounts;
+        for (size_t i = 0; i < n; ++i) {
+            if (!paths[i].empty()) {
+                ++labelCounts[toLowerAsciiAndUnicode(labels[i])];
             }
         }
+        bool progressed = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (paths[i].empty() || nextAncestor[i] >= ancestors[i].size()) continue;
+            const auto it = labelCounts.find(toLowerAsciiAndUnicode(labels[i]));
+            if (it != labelCounts.end() && it->second > 1) {
+                labels[i] = ancestors[i][nextAncestor[i]++] + L"/" + labels[i];
+                progressed = true;
+            }
+        }
+        if (!progressed) break;
     }
     return labels;
 }
 
-} // namespace moying
+}

@@ -1,5 +1,23 @@
-// 字体管理与排版回退模块：基于 DirectWrite 枚举并分类系统字体，
-// 提供自适应字体预设、Scintilla 复合字体规格、中英混排脚本切分及自定义字体回退链。
+// ============================================================================
+// @file    src/fonts.cpp
+// @module  core.fonts
+// @layer   Core
+// @brief   DirectWrite/GDI font enumeration, async catalog caching, preset resolution, mixed-script splitting, and fallback chains.
+// @deps    fonts.h, dx_loader.h, theme.h, DirectWrite 1/2 (<dwrite_1.h>, <dwrite_2.h>), Win32 Registry/GDI, STL
+// @exports Implements fonts.h; internal font capability probes, prewarm worker, and DirectWrite fallback LRU cache
+// @index
+//   [SECTION:INTERNAL_HELPERS] COM RAII wrapper, string matching, font capability probes, and UTF-16 helpers
+//   [SECTION:CACHE_STATE_AND_ENUMERATION] Process-wide cache state, registry/GDI probes, and DirectWrite enumeration
+//   [SECTION:PUBLIC_CATALOG_AND_PREWARM] Preset/category labels, cached catalog access, async prewarming, and filtering
+//   [SECTION:PRESETS_AND_RESOLUTION] Preset builders, matching, default family probes, and config resolution
+//   [SECTION:SCRIPT_RUNS_AND_FALLBACK] Scintilla font spec, mixed-script CJK run splitting, and DirectWrite fallback chain
+// @invariants
+//   - DirectWrite is loaded dynamically via dx_loader.h; every DWrite call must tolerate unavailable/older interfaces.
+//   - g_catalogGen guards against a stale background prewarm publishing data after invalidateSystemFontCache().
+//   - g_fallbackCache holds AddRef'd IDWriteFactory/IDWriteFontFallback pointers that must be released on shutdownSystemFontPrewarm().
+//   - All UTF-16 run splitting preserves surrogate pairs and emits code-unit offsets compatible with DWRITE_TEXT_RANGE.
+// ============================================================================
+
 #include "fonts.h"
 #include "dx_loader.h"
 #include "theme.h"
@@ -18,7 +36,11 @@
 namespace moying {
 namespace {
 
-// 轻量级局部 COM 智能指针，自动释放 DirectWrite 接口对象。
+// ----------------------------------------------------------------------------
+// [SECTION:INTERNAL_HELPERS] COM RAII wrapper, string matching, font capability probes, and UTF-16 helpers
+// ----------------------------------------------------------------------------
+
+// Minimal non-copyable COM smart pointer avoiding ATL/WRL header dependencies.
 template <typename T>
 class LocalComPtr {
 public:
@@ -73,7 +95,7 @@ bool icontains(std::wstring_view haystack, std::wstring_view needle) {
     return false;
 }
 
-// 识别面向编程与代码排版的专用等宽字体（与宋体/仿宋/Courier New 等通用或传统等宽字体区分）。
+// Matches well-known programming monospace families to rank dedicated code fonts above general monospace fonts.
 bool isDedicatedCodeFamily(std::wstring_view name) {
     static constexpr const wchar_t* kExactOrPrefix[] = {
         L"Consolas",
@@ -110,6 +132,7 @@ bool isDedicatedCodeFamily(std::wstring_view name) {
     return icontains(name, L" Mono") || icontains(name, L" Code") || icontains(name, L"Nerd Font");
 }
 
+// Reads a localized family name for locale (or index 0 when locale is null/empty).
 std::wstring readLocalizedName(IDWriteLocalizedStrings* names, const wchar_t* locale) {
     if (!names) return {};
     UINT32 index = 0;
@@ -134,6 +157,7 @@ bool hasChar(IDWriteFont* font, uint32_t cp) {
     return SUCCEEDED(font->HasCharacter(cp, &exists)) && exists;
 }
 
+// Perf: fetches sorted Unicode range table once per font so probe checks use binary search instead of COM calls.
 bool readUnicodeRanges(IDWriteFont1* font1, std::vector<DWRITE_UNICODE_RANGE>& outRanges) {
     outRanges.clear();
     if (!font1) return false;
@@ -166,6 +190,7 @@ bool rangesContainChar(const std::vector<DWRITE_UNICODE_RANGE>& ranges, uint32_t
     return cp >= it->first && cp <= it->last;
 }
 
+// Heuristic filter restricting expensive OpenType 'MATH' table loads to likely math families.
 bool isMathCandidateFamily(std::wstring_view name) {
     return icontains(name, L"Math") ||
            istartsWith(name, L"STIX") ||
@@ -176,7 +201,7 @@ bool isMathCandidateFamily(std::wstring_view name) {
            istartsWith(name, L"CMU ");
 }
 
-// 过滤已知的纯图标/符号字体族，避免其混入正文或代码字体候选列表。
+// Icon, emoji, and dingbat families excluded from text font categories even when IsSymbolFont() is false.
 bool isKnownExcludedSymbolFamily(std::wstring_view name) {
     static constexpr const wchar_t* kExcluded[] = {
         L"Segoe MDL2 Assets",
@@ -200,7 +225,8 @@ bool isKnownExcludedSymbolFamily(std::wstring_view name) {
     return false;
 }
 
-// 通过 DirectWrite 快速判断是否为等宽字体（先查轻量标记，仅对匹配代码前缀的字体惰性创建 FontFace 比对字形前进宽度）。
+// Perf: prefers IDWriteFont1::IsMonospacedFont(); only creates IDWriteFontFace for known code fonts
+// whose OS/2 fixed-pitch bit is unset, comparing design advance widths across 6 representative glyphs.
 bool detectMonospaceLazy(
     IDWriteFont* font,
     IDWriteFont1* font1,
@@ -213,7 +239,6 @@ bool detectMonospaceLazy(
         font->CreateFontFace(face.put());
     }
     if (!face) return false;
-    // Fallback check for ligature coding fonts that omit the OpenType isFixedPitch bit.
     static constexpr UINT32 kSamples[6] = {'i', 'l', 'm', 'W', '0', '{'};
     UINT16 glyphs[6] = {};
     if (FAILED(face->GetGlyphIndices(kSamples, 6, glyphs))) return false;
@@ -231,7 +256,7 @@ bool detectMonospaceLazy(
     return true;
 }
 
-// 读取单个 IDWriteFontFamily 的规范族名（优先 en-US，剔除 '@' 竖排别名）
+// Win32: prefers en-us as the locale-independent canonical family key and rejects '@' GDI vertical aliases.
 std::wstring extractCanonicalFamilyName(IDWriteFontFamily* family, std::wstring* outEn = nullptr, std::wstring* outZh = nullptr) {
     if (!family) return {};
     LocalComPtr<IDWriteLocalizedStrings> names;
@@ -255,7 +280,7 @@ std::wstring extractCanonicalFamilyName(IDWriteFontFamily* family, std::wstring*
     return canonical;
 }
 
-// 按族名在系统字体集合中 O(1)/轻量直查，避免冷启动时触发全量字体文件扫描。
+// Resolves a requested family name against collection via fast FindFamilyName, then linear localized fallback.
 std::wstring resolveFamilyDirect(IDWriteFontCollection* collection, const std::wstring& requested) {
     if (!collection || requested.empty()) return {};
 
@@ -269,7 +294,6 @@ std::wstring resolveFamilyDirect(IDWriteFontCollection* collection, const std::w
         }
     }
 
-    // 仅在直查未命中时回退扫描族名元数据（不创建 FontFace、不查字形），兼容手动配置的别名/本地化名
     const UINT32 familyCount = collection->GetFontFamilyCount();
     for (UINT32 i = 0; i < familyCount; ++i) {
         LocalComPtr<IDWriteFontFamily> family;
@@ -285,7 +309,7 @@ std::wstring resolveFamilyDirect(IDWriteFontCollection* collection, const std::w
     return {};
 }
 
-// 检测字体是否内置 OpenType MATH 表，用于识别专业数学排版字体。
+// Win32: checks for an OpenType 'MATH' table and immediately releases the DirectWrite-pinned table context.
 bool detectOpenTypeMath(IDWriteFontFace* face) {
     if (!face) return false;
     const void* tableData = nullptr;
@@ -332,15 +356,15 @@ int rankInList(std::wstring_view name, std::initializer_list<const wchar_t*> pre
     return 10000;
 }
 
-// 中英文混排中归属依赖上下文的歧义标点（弯引号、破折号、省略号、间隔号）。
+// Punctuation shared between CJK and Latin typography (curly quotes, em-dash, ellipsis, middle dot).
 bool isAmbiguousCjkPunct(uint32_t cp) {
-    return cp == 0x2018 || cp == 0x2019 || // ‘ ’
-           cp == 0x201C || cp == 0x201D || // “ ”
-           cp == 0x2014 || cp == 0x2026 || // — …
-           cp == 0x00B7;                   // ·
+    return cp == 0x2018 || cp == 0x2019 ||
+           cp == 0x201C || cp == 0x201D ||
+           cp == 0x2014 || cp == 0x2026 ||
+           cp == 0x00B7;
 }
 
-// 从 UTF-16 序列解码单个 Unicode 码点，支持代理对（如 CJK Ext B..G），step 返回消耗的 wchar_t 数量。
+// Decodes one Unicode scalar value from UTF-16 text and sets step to 1 (BMP/unpaired) or 2 (surrogate pair).
 uint32_t decodeUtf16(std::wstring_view text, size_t idx, size_t& step) {
     const uint16_t w0 = static_cast<uint16_t>(text[idx]);
     if (w0 >= 0xD800 && w0 <= 0xDBFF && idx + 1 < text.size()) {
@@ -354,12 +378,17 @@ uint32_t decodeUtf16(std::wstring_view text, size_t idx, size_t& step) {
     return w0;
 }
 
-std::vector<InstalledFontInfo> g_fontCache;
+// ----------------------------------------------------------------------------
+// [SECTION:CACHE_STATE_AND_ENUMERATION] Process-wide cache state, registry/GDI probes, and DirectWrite enumeration
+// ----------------------------------------------------------------------------
+
+std::shared_ptr<const std::vector<InstalledFontInfo>> g_fontCache;
 bool g_fontCacheReady = false;
 std::mutex g_sysDefaultFontMutex;
 std::wstring g_cachedSysDefaultFont;
 bool g_sysDefaultFontCached = false;
 
+// Synchronization state for background catalog prewarming; g_catalogGen rejects stale scan results.
 std::mutex g_prewarmMutex;
 std::condition_variable g_prewarmCv;
 std::vector<InstalledFontInfo> g_prewarmedCatalog;
@@ -370,8 +399,7 @@ std::atomic<bool> g_prewarmRunning{false};
 std::atomic<bool> g_prewarmCancel{false};
 std::thread g_prewarmThread;
 
-// 字体回退链构建后不可变，按 (工厂, CJK 字体, 数学字体) LRU 缓存（固定 8 项），避免预览与数学排版交替时单槽颠簸。
-// 持有工厂与回退对象的引用，使指针比较安全；字体集合变化（WM_FONTCHANGE）时清空。
+// Invariant: caches AddRef'd (factory, fallback) pairs keyed by (factory, cjk, math); cleared on invalidation/shutdown.
 struct FallbackEntry {
     IDWriteFactory* factory = nullptr;
     IDWriteFontFallback* obj = nullptr;
@@ -399,6 +427,7 @@ void clearFallbackCacheLocked() {
     g_fallbackStamp = 0;
 }
 
+// Thread-safe copy of the cached OS default font (safe against concurrent refresh/invalidate).
 std::wstring systemDefaultFontFamilyCopy() {
     std::lock_guard<std::mutex> lock(g_sysDefaultFontMutex);
     if (!g_sysDefaultFontCached) {
@@ -408,6 +437,8 @@ std::wstring systemDefaultFontFamilyCopy() {
     return g_cachedSysDefaultFont;
 }
 
+// Perf: probes HKLM/HKCU Windows Fonts registry first to avoid DirectWrite startup cost,
+// falling back to GDI EnumFontFamiliesExW for non-standard registry value names.
 bool hasInstalledFontViaRegistryOrGdi(const wchar_t* regValueName, const wchar_t* gdiFaceName) {
     auto checkRegHive = [regValueName](HKEY root) -> bool {
         HKEY hKey = nullptr;
@@ -439,7 +470,11 @@ bool hasInstalledFontViaRegistryOrGdi(const wchar_t* regValueName, const wchar_t
     return found;
 }
 
-std::vector<InstalledFontInfo> enumerateSystemFontsInternal(const std::atomic<bool>* cancelFlag) {
+// Scans the DirectWrite system font collection and probes script, monospace, and math capabilities.
+// Honors cancelFlag per family so background prewarming aborts promptly on shutdown.
+std::vector<InstalledFontInfo> enumerateSystemFontsInternal(
+    const std::atomic<bool>* cancelFlag,
+    bool checkForUpdates = false) {
     std::vector<InstalledFontInfo> result;
     LocalComPtr<IDWriteFactory> factory;
     if (FAILED(createDWriteFactoryDynamic(
@@ -450,7 +485,7 @@ std::vector<InstalledFontInfo> enumerateSystemFontsInternal(const std::atomic<bo
     }
 
     LocalComPtr<IDWriteFontCollection> collection;
-    if (FAILED(factory->GetSystemFontCollection(collection.put(), FALSE)) || !collection) {
+    if (FAILED(factory->GetSystemFontCollection(collection.put(), checkForUpdates ? TRUE : FALSE)) || !collection) {
         factory.reset();
         return result;
     }
@@ -500,14 +535,15 @@ std::vector<InstalledFontInfo> enumerateSystemFontsInternal(const std::atomic<bo
         if (FAILED(font->QueryInterface(__uuidof(IDWriteFont1), reinterpret_cast<void**>(font1.put())))) {
             font1.reset();
         }
+        // Fallback: use DirectWrite 1 Unicode range table when available; else per-codepoint HasCharacter.
         const bool hasRanges = readUnicodeRanges(font1.get(), unicodeRanges);
         auto checkChar = [&](uint32_t cp) -> bool {
             return hasRanges ? rangesContainChar(unicodeRanges, cp) : hasChar(font.get(), cp);
         };
 
-        // Check actual Unicode coverage directly via DirectWrite (preferring IDWriteFont1::GetUnicodeRanges)
+        // Probe basic Latin (A, g, 0) and three high-frequency Han ideographs (U+4E2D, U+6587, U+6C38).
         info.supportsLatin = checkChar('A') && checkChar('g') && checkChar('0');
-        info.supportsCjk = checkChar(0x4E2D) && checkChar(0x6587) && checkChar(0x6C38); // 中文永
+        info.supportsCjk = checkChar(0x4E2D) && checkChar(0x6587) && checkChar(0x6C38);
 
         LocalComPtr<IDWriteFontFace> face;
         if (info.supportsLatin && checkChar('{') && checkChar('_')) {
@@ -515,17 +551,17 @@ std::vector<InstalledFontInfo> enumerateSystemFontsInternal(const std::atomic<bo
             info.isDedicatedCode = info.isMonospace && isDedicatedCodeFamily(info.familyName);
         }
 
-        // Math symbol coverage check (Greek + standard operators); only open FontFace for MATH table on math-candidate families
+        // Probe Greek alpha/pi and core mathematical operators (sum, integral, radical, infinity, <=, approx, minus).
         static constexpr uint32_t kMathProbes[] = {
-            0x03B1, // α
-            0x03C0, // π
-            0x2211, // ∑
-            0x222B, // ∫
-            0x221A, // √
-            0x221E, // ∞
-            0x2264, // ≤
-            0x2248, // ≈
-            0x2212, // −
+            0x03B1,
+            0x03C0,
+            0x2211,
+            0x222B,
+            0x221A,
+            0x221E,
+            0x2264,
+            0x2248,
+            0x2212,
         };
         int mathHits = 0;
         for (uint32_t cp : kMathProbes) {
@@ -542,6 +578,7 @@ std::vector<InstalledFontInfo> enumerateSystemFontsInternal(const std::atomic<bo
         result.push_back(std::move(info));
     }
 
+    // Win32: release DirectWrite COM interfaces before sorting to free font-collection locks promptly.
     collection.reset();
     factory.reset();
 
@@ -560,7 +597,11 @@ std::string wideToUtf8Local(std::wstring_view w) {
     return out;
 }
 
-} // namespace
+}
+
+// ----------------------------------------------------------------------------
+// [SECTION:PUBLIC_CATALOG_AND_PREWARM] Preset/category labels, cached catalog access, async prewarming, and filtering
+// ----------------------------------------------------------------------------
 
 const std::array<FontPresetInfo, kFontPresetCount>& fontPresetInfos() {
     static const std::array<FontPresetInfo, kFontPresetCount> kPresets = {{
@@ -586,40 +627,53 @@ const wchar_t* fontCategoryLabel(FontCategory category, bool englishUi) {
     return englishUi ? L"Chinese" : L"\u4E2D\u6587";
 }
 
-// 通过 DirectWrite 枚举已安装系统字体：提取中英文族名、排除 '@' 竖排与纯符号字体，
-// 并按需惰性探测拉丁/CJK 字形覆盖、等宽特性、OpenType MATH 表与常用数学符号支持情况。
 std::vector<InstalledFontInfo> enumerateSystemFonts() {
-    return enumerateSystemFontsInternal(nullptr);
+    uint64_t gen = 1;
+    {
+        std::lock_guard<std::mutex> lock(g_prewarmMutex);
+        gen = g_catalogGen;
+    }
+    return enumerateSystemFontsInternal(nullptr, gen > 1);
 }
 
-// 进程级系统字体目录懒加载缓存：若后台预热正在进行则等待并直接复用，绝不触发并发双扫。
-const std::vector<InstalledFontInfo>& cachedSystemFonts() {
-    if (!g_fontCacheReady) {
-        bool adopted = false;
-        {
-            std::unique_lock<std::mutex> lock(g_prewarmMutex);
-            if (g_prewarmRunning.load(std::memory_order_acquire)) {
-                g_prewarmCv.wait(lock, []() {
-                    return !g_prewarmRunning.load(std::memory_order_acquire);
-                });
-            }
-            if (g_prewarmReady && g_prewarmGen == g_catalogGen) {
-                g_fontCache = std::move(g_prewarmedCatalog);
-                std::vector<InstalledFontInfo>().swap(g_prewarmedCatalog);
-                g_prewarmReady = false;
-                g_fontCacheReady = true;
-                adopted = true;
-            }
+std::shared_ptr<const std::vector<InstalledFontInfo>> cachedSystemFonts() {
+    uint64_t targetGen = 1;
+    {
+        std::unique_lock<std::mutex> lock(g_prewarmMutex);
+        if (g_fontCacheReady && g_fontCache) {
+            return g_fontCache;
         }
-        if (!adopted) {
-            g_fontCache = enumerateSystemFontsInternal(nullptr);
-            std::lock_guard<std::mutex> lock(g_prewarmMutex);
-            g_fontCacheReady = true;
+        if (g_prewarmRunning.load(std::memory_order_acquire)) {
+            g_prewarmCv.wait(lock, []() {
+                return !g_prewarmRunning.load(std::memory_order_acquire);
+            });
+        }
+        if (g_fontCacheReady && g_fontCache) {
+            return g_fontCache;
+        }
+        if (g_prewarmReady && g_prewarmGen == g_catalogGen) {
+            auto snap = std::make_shared<const std::vector<InstalledFontInfo>>(std::move(g_prewarmedCatalog));
             std::vector<InstalledFontInfo>().swap(g_prewarmedCatalog);
             g_prewarmReady = false;
+            g_fontCache = std::move(snap);
+            g_fontCacheReady = true;
+            return g_fontCache;
         }
+        targetGen = g_catalogGen;
     }
-    return g_fontCache;
+    auto scanned = enumerateSystemFontsInternal(nullptr, targetGen > 1);
+    auto snap = std::make_shared<const std::vector<InstalledFontInfo>>(std::move(scanned));
+    std::lock_guard<std::mutex> lock(g_prewarmMutex);
+    if (g_fontCacheReady && g_fontCache) {
+        return g_fontCache;
+    }
+    if (targetGen == g_catalogGen) {
+        g_fontCache = snap;
+        g_fontCacheReady = true;
+        std::vector<InstalledFontInfo>().swap(g_prewarmedCatalog);
+        g_prewarmReady = false;
+    }
+    return snap;
 }
 
 void invalidateSystemFontCache() {
@@ -627,14 +681,14 @@ void invalidateSystemFontCache() {
         std::lock_guard<std::mutex> fallbackLock(g_fallbackMutex);
         clearFallbackCacheLocked();
     }
-    std::lock_guard<std::mutex> lock(g_prewarmMutex);
-    g_fontCache.clear();
-    g_fontCacheReady = false;
     {
         std::lock_guard<std::mutex> sysLock(g_sysDefaultFontMutex);
         g_cachedSysDefaultFont.clear();
         g_sysDefaultFontCached = false;
     }
+    std::lock_guard<std::mutex> lock(g_prewarmMutex);
+    g_fontCache.reset();
+    g_fontCacheReady = false;
     ++g_catalogGen;
     g_prewarmedCatalog.clear();
     g_prewarmReady = false;
@@ -645,23 +699,20 @@ void trimSystemFontCache() {
         std::lock_guard<std::mutex> fallbackLock(g_fallbackMutex);
         clearFallbackCacheLocked();
     }
-    if (g_prewarmRunning.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(g_prewarmMutex);
-    std::vector<InstalledFontInfo>().swap(g_fontCache);
+    if (g_prewarmRunning.load(std::memory_order_acquire)) return;
+    g_fontCache.reset();
     g_fontCacheReady = false;
     std::vector<InstalledFontInfo>().swap(g_prewarmedCatalog);
     g_prewarmReady = false;
 }
 
 void prewarmSystemFontsAsync() {
+    std::lock_guard<std::mutex> lock(g_prewarmMutex);
     if (g_prewarmRunning.load(std::memory_order_acquire)) return;
-    uint64_t targetGen = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_prewarmMutex);
-        if (g_fontCacheReady) return;
-        if (g_prewarmReady && g_prewarmGen == g_catalogGen) return;
-        targetGen = g_catalogGen;
-    }
+    if (g_fontCacheReady) return;
+    if (g_prewarmReady && g_prewarmGen == g_catalogGen) return;
+    const uint64_t targetGen = g_catalogGen;
     if (g_prewarmThread.joinable()) {
         g_prewarmThread.join();
     }
@@ -669,13 +720,12 @@ void prewarmSystemFontsAsync() {
     g_prewarmRunning.store(true, std::memory_order_release);
     try {
         g_prewarmThread = std::thread([targetGen]() {
-            // 后台模式同时降低 CPU / I/O / 内存优先级，避免冷启动时字体扫描的磁盘读取与主线程争用
-            if (!SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)) {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            auto scanned = enumerateSystemFontsInternal(&g_prewarmCancel);
+            // Win32: lower worker CPU priority without THREAD_MODE_BACKGROUND_BEGIN to avoid I/O priority inversion.
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            auto scanned = enumerateSystemFontsInternal(&g_prewarmCancel, targetGen > 1);
             {
-                std::lock_guard<std::mutex> lock(g_prewarmMutex);
+                std::lock_guard<std::mutex> innerLock(g_prewarmMutex);
+                // Invariant: commit only if not canceled and catalog generation has not been invalidated.
                 if (!g_prewarmCancel.load(std::memory_order_acquire) &&
                     !scanned.empty() &&
                     targetGen == g_catalogGen &&
@@ -689,19 +739,21 @@ void prewarmSystemFontsAsync() {
             g_prewarmCv.notify_all();
         });
     } catch (...) {
-        {
-            std::lock_guard<std::mutex> lock(g_prewarmMutex);
-            g_prewarmRunning.store(false, std::memory_order_release);
-        }
+        g_prewarmRunning.store(false, std::memory_order_release);
         g_prewarmCv.notify_all();
     }
 }
 
 void shutdownSystemFontPrewarm() {
-    g_prewarmCancel.store(true, std::memory_order_release);
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lock(g_prewarmMutex);
+        g_prewarmCancel.store(true, std::memory_order_release);
+        toJoin = std::move(g_prewarmThread);
+    }
     g_prewarmCv.notify_all();
-    if (g_prewarmThread.joinable()) {
-        g_prewarmThread.join();
+    if (toJoin.joinable()) {
+        toJoin.join();
     }
     {
         std::lock_guard<std::mutex> lock(g_prewarmMutex);
@@ -714,8 +766,6 @@ void shutdownSystemFontPrewarm() {
     clearFallbackCacheLocked();
 }
 
-// 按用途类别（中文/英文/代码/数学）过滤可用字体并按内置推荐表排序：
-// 英文类别将纯拉丁字体排在 CJK 字体前，数学类别强制将 OpenType MATH 字体排在最前。
 std::vector<const InstalledFontInfo*> fontsForCategory(
     const std::vector<InstalledFontInfo>& catalog, FontCategory category) {
     std::vector<const InstalledFontInfo*> out;
@@ -769,7 +819,6 @@ std::vector<const InstalledFontInfo*> fontsForCategory(
             const int ra = rankInList(a->familyName, kEnPref);
             const int rb = rankInList(b->familyName, kEnPref);
             if (ra != rb) return ra < rb;
-            // List pure Latin fonts ahead of CJK-primary fonts for fast browsing
             if (a->supportsCjk != b->supportsCjk) return !a->supportsCjk;
             return iless(a->familyName, b->familyName);
         });
@@ -782,7 +831,6 @@ std::vector<const InstalledFontInfo*> fontsForCategory(
             L"Hack", L"Iosevka", L"DejaVu Sans Mono", L"Ubuntu Mono", L"Courier New", L"Lucida Console",
         };
         std::sort(out.begin(), out.end(), [](const InstalledFontInfo* a, const InstalledFontInfo* b) {
-            // Dedicated coding fonts ALWAYS appear ahead of general/CJK monospace fonts
             if (a->isDedicatedCode != b->isDedicatedCode) return a->isDedicatedCode;
             const int ra = rankInList(a->familyName, kCodePref);
             const int rb = rankInList(b->familyName, kCodePref);
@@ -799,7 +847,6 @@ std::vector<const InstalledFontInfo*> fontsForCategory(
             L"DejaVu Serif", L"Segoe UI Symbol",
         };
         std::sort(out.begin(), out.end(), [](const InstalledFontInfo* a, const InstalledFontInfo* b) {
-            // True OpenType MATH fonts ALWAYS appear first
             if (a->isOpenTypeMath != b->isOpenTypeMath) return a->isOpenTypeMath;
             const int ra = rankInList(a->familyName, kMathPref);
             const int rb = rankInList(b->familyName, kMathPref);
@@ -827,13 +874,16 @@ std::wstring fontDisplayName(
     return std::wstring(familyName);
 }
 
-// 根据预设风格按优先级挑选当前系统已安装的首个可用字体，实现跨环境自适应字体组合。
+// ----------------------------------------------------------------------------
+// [SECTION:PRESETS_AND_RESOLUTION] Preset builders, matching, default family probes, and config resolution
+// ----------------------------------------------------------------------------
+
 FontConfig buildFontPresetConfig(size_t presetIndex, const std::vector<InstalledFontInfo>& catalog) {
     FontConfig cfg{};
     switch (presetIndex) {
-    case 0: // System Default
+    case 0:
         return cfg;
-    case 1: // Modern Sans
+    case 1:
         cfg.zh = pickFirstInstalled(catalog, {
             L"Noto Sans SC", L"Source Han Sans SC", L"HarmonyOS Sans SC", L"MiSans",
             L"PingFang SC", L"Microsoft YaHei UI", L"Microsoft YaHei", L"SimHei"});
@@ -845,7 +895,7 @@ FontConfig buildFontPresetConfig(size_t presetIndex, const std::vector<Installed
         cfg.math = pickFirstInstalled(catalog, {
             L"Cambria Math", L"Fira Math", L"STIX Two Math", L"Latin Modern Math", L"Segoe UI Symbol"});
         return cfg;
-    case 2: // Academic Serif
+    case 2:
         cfg.zh = pickFirstInstalled(catalog, {
             L"Noto Serif SC", L"Source Han Serif SC", L"STSong", L"SimSun", L"FangSong"});
         cfg.en = pickFirstInstalled(catalog, {
@@ -856,7 +906,7 @@ FontConfig buildFontPresetConfig(size_t presetIndex, const std::vector<Installed
             L"Latin Modern Math", L"STIX Two Math", L"Libertinus Math", L"XITS Math",
             L"Cambria Math", L"Segoe UI Symbol"});
         return cfg;
-    case 3: // Literary
+    case 3:
         cfg.zh = pickFirstInstalled(catalog, {
             L"LXGW WenKai", L"LXGW WenKai Screen", L"STKaiti", L"KaiTi",
             L"FangSong", L"STFangsong", L"Noto Serif SC", L"Microsoft YaHei"});
@@ -889,13 +939,8 @@ int matchFontPreset(const FontConfig& config, const std::vector<InstalledFontInf
     return -1;
 }
 
-const std::wstring& systemDefaultFontFamilyCached() {
-    std::lock_guard<std::mutex> lock(g_sysDefaultFontMutex);
-    if (!g_sysDefaultFontCached) {
-        g_cachedSysDefaultFont = readSystemDefaultFontFamily();
-        g_sysDefaultFontCached = true;
-    }
-    return g_cachedSysDefaultFont;
+std::wstring systemDefaultFontFamilyCached() {
+    return systemDefaultFontFamilyCopy();
 }
 
 void refreshSystemDefaultFontCache() {
@@ -904,7 +949,6 @@ void refreshSystemDefaultFontCache() {
     g_sysDefaultFontCached = true;
 }
 
-// 探测系统默认代码字体：优先通过轻量只读注册表探测 Consolas，仅在注册表键缺失时回退 GDI 枚举，未安装时回退至 Courier New。
 const wchar_t* defaultCodeFontFamily() {
     static const wchar_t* kDefaultCode = []() -> const wchar_t* {
         return hasInstalledFontViaRegistryOrGdi(L"Consolas (TrueType)", L"Consolas")
@@ -914,7 +958,6 @@ const wchar_t* defaultCodeFontFamily() {
     return kDefaultCode;
 }
 
-// 探测系统默认数学字体：优先探测 Cambria Math（注册表/GDI），未安装时按序回退 Cambria / Times New Roman，最后兜底 Segoe UI Symbol。
 const wchar_t* defaultMathFontFamily() {
     static const wchar_t* kDefaultMath = []() -> const wchar_t* {
         if (hasInstalledFontViaRegistryOrGdi(L"Cambria & Cambria Math (TrueType)", L"Cambria Math")) {
@@ -931,7 +974,6 @@ const wchar_t* defaultMathFontFamily() {
     return kDefaultMath;
 }
 
-// 将用户字体配置解析为最终生效字体族；空配置或本机缺失的字体均安全回退到系统默认字体。
 ResolvedFonts resolveFontConfig(const FontConfig& config, const std::vector<InstalledFontInfo>& catalog) {
     const std::wstring sysDefault = systemDefaultFontFamilyCopy();
     auto resolveOne = [&](const std::wstring& requested, const std::wstring& fallback) -> std::wstring {
@@ -950,8 +992,6 @@ ResolvedFonts resolveFontConfig(const FontConfig& config, const std::vector<Inst
     return out;
 }
 
-// 严格校验未缓存字体配置：全默认时零扫描；有自定义字体时优先走 GDI EnumFontFamiliesExW 校验，
-// 仅在 GDI 未命中（如 OpenType 别名/本地化名）时才动态创建 ISOLATED DirectWrite 工厂校验。
 ResolvedFonts resolveFontConfig(const FontConfig& config) {
     const std::wstring sysDefault = systemDefaultFontFamilyCopy();
     const wchar_t* defCode = defaultCodeFontFamily();
@@ -960,10 +1000,21 @@ ResolvedFonts resolveFontConfig(const FontConfig& config) {
     if (config.isAllDefault()) {
         return ResolvedFonts{sysDefault, sysDefault, defCode, defMath};
     }
-    if (g_fontCacheReady) {
-        return resolveFontConfig(config, g_fontCache);
+    std::shared_ptr<const std::vector<InstalledFontInfo>> cacheSnapshot;
+    bool checkForUpdates = false;
+    {
+        std::lock_guard<std::mutex> lock(g_prewarmMutex);
+        if (g_fontCacheReady && g_fontCache) {
+            cacheSnapshot = g_fontCache;
+        }
+        checkForUpdates = (g_catalogGen > 1);
+    }
+    if (cacheSnapshot) {
+        return resolveFontConfig(config, *cacheSnapshot);
     }
 
+    // Perf: when the full catalog is not yet cached, validate requested names via lightweight GDI
+    // lookup first and initialize DirectWrite lazily only when GDI does not match (e.g. localized names).
     auto resolveViaGdi = [](const std::wstring& requested) -> std::wstring {
         if (requested.empty()) return {};
         std::wstring matched;
@@ -1003,7 +1054,7 @@ ResolvedFonts resolveFontConfig(const FontConfig& config) {
                     DWRITE_FACTORY_TYPE_SHARED,
                     __uuidof(IDWriteFactory),
                     reinterpret_cast<IUnknown**>(factory.put()))) && factory) {
-                factory->GetSystemFontCollection(collection.put(), FALSE);
+                factory->GetSystemFontCollection(collection.put(), checkForUpdates ? TRUE : FALSE);
             }
         }
         if (!collection) return fallback;
@@ -1019,9 +1070,8 @@ ResolvedFonts resolveFontConfig(const FontConfig& config) {
     return out;
 }
 
-// 冷启动乐观解析：空槽位填系统默认字体，非空持久化字体名直接信任，零 DirectWrite / EnumFontFamiliesExW。
 ResolvedFonts resolveFontConfigFast(const FontConfig& config) {
-    const std::wstring& sysDefault = systemDefaultFontFamilyCached();
+    const std::wstring sysDefault = systemDefaultFontFamilyCached();
     const wchar_t* defCode = defaultCodeFontFamily();
     const wchar_t* defMath = defaultMathFontFamily();
 
@@ -1033,7 +1083,10 @@ ResolvedFonts resolveFontConfigFast(const FontConfig& config) {
     return out;
 }
 
-// 生成 Scintilla 复合字体规格（"primary|cjk"），当主字体与中文字体相同时去重。
+// ----------------------------------------------------------------------------
+// [SECTION:SCRIPT_RUNS_AND_FALLBACK] Scintilla font spec, mixed-script CJK run splitting, and DirectWrite fallback chain
+// ----------------------------------------------------------------------------
+
 std::string formatScintillaFontSpec(std::wstring_view primaryFamily, std::wstring_view cjkFamily) {
     if (primaryFamily.empty()) return wideToUtf8Local(cjkFamily);
     if (cjkFamily.empty() || iequals(primaryFamily, cjkFamily)) {
@@ -1047,23 +1100,20 @@ std::string formatScintillaFontSpec(std::wstring_view primaryFamily, std::wstrin
     return wideToUtf8Local(combined);
 }
 
-// 判断 Unicode 码点是否属于 CJK 汉字、日韩假名/谚文或全角标点区间（含 Ext B..G 扩展区）。
 bool isCjkCodePoint(uint32_t cp) {
-    return (cp >= 0x2E80u && cp <= 0x2FFFu) ||   // CJK Radicals, Kangxi, Ideographic Description
-           (cp >= 0x3000u && cp <= 0x303Fu) ||   // CJK Symbols & Punctuation (、。〈〉《》「」【】)
-           (cp >= 0x3040u && cp <= 0x33FFu) ||   // Kana, Bopomofo, Hangul Compat, Enclosed/Compat CJK
-           (cp >= 0x3400u && cp <= 0x4DBFu) ||   // CJK Unified Ideographs Ext A
-           (cp >= 0x4E00u && cp <= 0x9FFFu) ||   // CJK Unified Ideographs
-           (cp >= 0xF900u && cp <= 0xFAFFu) ||   // CJK Compatibility Ideographs
-           (cp >= 0xFE10u && cp <= 0xFE1Fu) ||   // Vertical Forms
-           (cp >= 0xFE30u && cp <= 0xFE4Fu) ||   // CJK Compatibility Forms
-           (cp >= 0xFF00u && cp <= 0xFF60u) ||   // Fullwidth ASCII & Punctuation (，：；（）！？)
-           (cp >= 0xFFE0u && cp <= 0xFFE6u) ||   // Fullwidth Currency/Signs
-           (cp >= 0x20000u && cp <= 0x3FFFFu);   // CJK Unified Ideographs Ext B..G
+    return (cp >= 0x2E80u && cp <= 0x2FFFu) ||
+           (cp >= 0x3000u && cp <= 0x303Fu) ||
+           (cp >= 0x3040u && cp <= 0x33FFu) ||
+           (cp >= 0x3400u && cp <= 0x4DBFu) ||
+           (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+           (cp >= 0xF900u && cp <= 0xFAFFu) ||
+           (cp >= 0xFE10u && cp <= 0xFE1Fu) ||
+           (cp >= 0xFE30u && cp <= 0xFE4Fu) ||
+           (cp >= 0xFF00u && cp <= 0xFF60u) ||
+           (cp >= 0xFFE0u && cp <= 0xFFE6u) ||
+           (cp >= 0x20000u && cp <= 0x3FFFFu);
 }
 
-// 将混排文本切分为连续的 CJK / 非 CJK 片段：歧义标点优先继承前一个强脚本归属，
-// 若位于句首无前置上下文则前瞻下一个强脚本，避免引号/破折号字体突兀跳变。
 std::vector<ScriptFontRun> splitScriptFontRuns(std::wstring_view text) {
     std::vector<ScriptFontRun> runs;
     if (text.empty()) return runs;
@@ -1071,6 +1121,8 @@ std::vector<ScriptFontRun> splitScriptFontRuns(std::wstring_view text) {
     const size_t n = text.size();
     bool lastStrongCjk = false;
     bool hasLastStrong = false;
+    bool hasLeadingStrongCjk = false;
+    bool leadingStrongCjk = false;
 
     auto peekNextStrongCjk = [&](size_t fromIdx) -> bool {
         size_t j = fromIdx;
@@ -1086,6 +1138,8 @@ std::vector<ScriptFontRun> splitScriptFontRuns(std::wstring_view text) {
         return false;
     };
 
+    // Invariant: ambiguous punctuation inherits the last strong script (or peeks ahead once to the next
+    // strong script at text start); ASCII whitespace remains non-CJK without clobbering lastStrongCjk.
     size_t i = 0;
     while (i < n) {
         size_t step = 1;
@@ -1096,7 +1150,15 @@ std::vector<ScriptFontRun> splitScriptFontRuns(std::wstring_view text) {
             lastStrongCjk = true;
             hasLastStrong = true;
         } else if (isAmbiguousCjkPunct(cp)) {
-            cjk = hasLastStrong ? lastStrongCjk : peekNextStrongCjk(i + step);
+            if (hasLastStrong) {
+                cjk = lastStrongCjk;
+            } else {
+                if (!hasLeadingStrongCjk) {
+                    leadingStrongCjk = peekNextStrongCjk(i + step);
+                    hasLeadingStrongCjk = true;
+                }
+                cjk = leadingStrongCjk;
+            }
         } else {
             cjk = false;
             if (cp != ' ' && cp != '\t' && cp != '\r' && cp != '\n') {
@@ -1116,7 +1178,6 @@ std::vector<ScriptFontRun> splitScriptFontRuns(std::wstring_view text) {
     return runs;
 }
 
-// 在已有 DirectWrite 文本布局上仅对 CJK 片段覆写中文字体族，实现中英文混排独立选字。
 void applyMixedScriptFonts(
     IDWriteTextLayout* layout,
     std::wstring_view text,
@@ -1125,6 +1186,7 @@ void applyMixedScriptFonts(
     std::wstring_view cjkFamily) {
     if (!layout || text.empty() || cjkFamily.empty() || iequals(primaryFamily, cjkFamily)) return;
 
+    // Perf: skip run splitting and layout mutation for pure ASCII/Latin-1 text (below U+00B7 middle dot).
     bool allSimple = true;
     for (wchar_t ch : text) {
         if (ch >= 0x00B7) {
@@ -1143,8 +1205,6 @@ void applyMixedScriptFonts(
     }
 }
 
-// 构建 DirectWrite 自定义字体回退链：按顺序挂载 CJK 区间（目标中文字体）、
-// 希腊/数学符号区间（目标数学字体 + Segoe UI Symbol 兜底），末级串联系统默认回退链。
 void applyFontFallback(
     IDWriteFactory* dwriteFactory,
     IDWriteTextFormat* format,
@@ -1153,6 +1213,7 @@ void applyFontFallback(
     if (!dwriteFactory || !format) return;
     if (cjkFamily.empty() && mathFallbackFamily.empty()) return;
 
+    // Fallback: custom font fallback requires DirectWrite 2 (Windows 8.1+); no-op on older systems.
     LocalComPtr<IDWriteFactory2> factory2;
     if (FAILED(dwriteFactory->QueryInterface(__uuidof(IDWriteFactory2), reinterpret_cast<void**>(factory2.put()))) ||
         !factory2) {
@@ -1164,6 +1225,7 @@ void applyFontFallback(
         return;
     }
 
+    // Perf: reuse cached IDWriteFontFallback from 8-slot LRU table before allocating a new builder.
     {
         LocalComPtr<IDWriteFontFallback> cachedHit;
         {
@@ -1190,6 +1252,7 @@ void applyFontFallback(
         return;
     }
 
+    // Invariant: register custom CJK/math mappings BEFORE appending the system fallback chain so user choices win.
     if (!cjkFamily.empty()) {
         static constexpr DWRITE_UNICODE_RANGE kCjkRanges[] = {
             {0x2E80, 0x33FF},
@@ -1213,11 +1276,12 @@ void applyFontFallback(
             1.0f);
     }
 
+    // Map Greek, mathematical/symbol BMP ranges, and Mathematical Alphanumeric Symbols (U+1D400..1D7FF).
     if (!mathFallbackFamily.empty()) {
         static constexpr DWRITE_UNICODE_RANGE kMathRanges[] = {
-            {0x0370, 0x03FF},   // Greek & Coptic
-            {0x2000, 0x2BFF},   // Operators, Arrows, Math Symbols, Misc Technical
-            {0x1D400, 0x1D7FF}, // Mathematical Alphanumeric Symbols
+            {0x0370, 0x03FF},
+            {0x2000, 0x2BFF},
+            {0x1D400, 0x1D7FF},
         };
         const std::wstring mathNull(mathFallbackFamily);
         const WCHAR* families[2] = {mathNull.c_str(), L"Segoe UI Symbol"};
@@ -1278,4 +1342,4 @@ void applyFontFallback(
     }
 }
 
-} // namespace moying
+}

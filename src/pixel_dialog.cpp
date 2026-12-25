@@ -1,16 +1,39 @@
-// 自绘弹窗与弹出菜单模块：提供无边框模态确认弹窗与自定义上下文菜单，
-// 支持 Win11 DWM 原生圆角边框、Win10 回退描边、按父窗口 DPI 缩放及键盘导航。
+// ============================================================================
+// @file    src/pixel_dialog.cpp
+// @module  ui.pixel_dialog
+// @layer   UI
+// @brief   Implementation of custom frameless Material You modal dialogs and popup context menus.
+// @deps    pixel_dialog.h, pixel_draw.h, apple_corners.h, theme.h, Win32 User32/GDI/DWM (dwmapi.h)
+// @exports showPixelDialog, showPixelMenu (plus internal Win32 popup window classes)
+// @index
+//   [SECTION:DIALOG_STATE_AND_WNDPROC] Frameless Modal Dialog State, Layout, and Window Procedure
+//   [SECTION:MODAL_DIALOG_ENTRY] Modal Dialog Creation, DWM Framing, and Message Loop
+//   [SECTION:MENU_STATE_AND_WNDPROC] Custom Popup Menu State, Hit-Testing, and Window Procedure
+//   [SECTION:POPUP_MENU_ENTRY] Popup Menu Layout, Monitor Clamping, and Message Loop
+// @invariants
+//   - DialogState and MenuState live on the caller's stack and are bound to GWLP_USERDATA across WM_NCCREATE..WM_NCDESTROY.
+//   - Win11 DWM rounded corners + themed border are preferred via DwmSetWindowAttribute; Win10 falls back to a crisp 1px painted square border.
+//   - Modal loops capture and repost WM_QUIT after teardown so application shutdown is never swallowed.
+// ============================================================================
+
 #include "pixel_dialog.h"
 #include <algorithm>
+#include <cstring>
 #include <dwmapi.h>
 #include <vector>
 #include <windowsx.h>
 
 namespace moying {
+
+// ----------------------------------------------------------------------------
+// [SECTION:DIALOG_STATE_AND_WNDPROC] Frameless Modal Dialog State, Layout, and Window Procedure
+// ----------------------------------------------------------------------------
+
 namespace {
 
 constexpr wchar_t kDialogClass[] = L"MoyingPixelDialog";
-// Win11 DWM 扩展属性常量，显式定义以兼容较旧版本的 Windows SDK 头文件。
+// Win32: DWMWA constants hardcoded for compatibility with older Windows SDK headers
+// (DWMWA_WINDOW_CORNER_PREFERENCE=33, DWMWA_BORDER_COLOR=34, DWMWCP_ROUND=2, DWMWA_USE_IMMERSIVE_DARK_MODE=20).
 constexpr DWORD kDwmWindowCornerPreference = 33;
 constexpr DWORD kDwmBorderColor = 34;
 constexpr DWORD kDwmCornerRound = 2;
@@ -23,7 +46,6 @@ struct DialogButton {
     DialogChoice choice;
 };
 
-// 模态确认弹窗的运行时状态与交互布局上下文。
 struct DialogState {
     const MaterialPalette* palette = nullptr;
     const PixelDialogSpec* spec = nullptr;
@@ -33,12 +55,23 @@ struct DialogState {
     std::vector<DialogButton> buttons;
     int hovered = -1;
     int pressed = -1;
+    int focusedIndex = -1;
     DialogChoice result = DialogChoice::Cancel;
     bool finished = false;
     bool dwmRounded = false;
     int dpi = 96;
 
-    // 从右向左排布弹窗底部按钮（主操作 -> 次操作 -> 取消），按文本测量宽度并保持最小触控宽。
+    void createFonts(int targetDpi) {
+        if (titleFont) DeleteObject(titleFont);
+        if (bodyFont) DeleteObject(bodyFont);
+        if (btnFont) DeleteObject(btnFont);
+        const wchar_t* uiFace = px::uiEnFontFamily();
+        titleFont = px::createUiFont(px::dpiScale(20, targetDpi), FW_SEMIBOLD, uiFace);
+        bodyFont = px::createUiFont(px::dpiScale(14, targetDpi), FW_NORMAL, uiFace);
+        btnFont = px::createUiFont(px::dpiScale(14, targetDpi), FW_SEMIBOLD, uiFace);
+    }
+
+    // Lays out action buttons right-to-left along the bottom edge: [Cancel] [Secondary] [Primary].
     void layoutButtons(const RECT& client) {
         buttons.clear();
         const int padX = px::dpiScale(22, dpi);
@@ -73,6 +106,14 @@ struct DialogState {
                 px::ButtonVariant::Text, DialogChoice::Cancel});
         }
         if (dc) ReleaseDC(nullptr, dc);
+
+        if (buttons.empty()) {
+            focusedIndex = -1;
+        } else if (focusedIndex >= 0) {
+            focusedIndex = std::min(focusedIndex, static_cast<int>(buttons.size()) - 1);
+        } else if (!spec->primaryLabel.empty()) {
+            focusedIndex = 0;
+        }
     }
 
     int hitButton(int x, int y) const {
@@ -84,8 +125,8 @@ struct DialogState {
     }
 };
 
-// 模态确认弹窗窗口过程：负责双缓冲绘制、鼠标悬停/捕获点击校验及 Esc/Enter 快捷键响应。
 LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // Win32: Bind stack-owned DialogState* on WM_NCCREATE and clear on WM_NCDESTROY.
     auto* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
         state = static_cast<DialogState*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
@@ -108,8 +149,7 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             const int dpi = state->dpi;
 
             px::fillSolid(dc, rc, p.surfaceContainerHigh);
-            // On Win11, DWMWCP_ROUND + DWMWA_BORDER_COLOR renders native smooth 8dp rounded border & shadow.
-            // Only draw a fallback client border on Win10 where DWMWCP_ROUND is unavailable.
+            // Fallback: On Win10 where DWM corner preference is unsupported, paint a crisp 1px square border.
             if (!state->dwmRounded) {
                 px::strokeRoundRect(dc, rc, 0.0f, p.outlineVariant, 1.0f);
             }
@@ -117,7 +157,6 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             const int padX = px::dpiScale(22, dpi);
             int y = px::dpiScale(22, dpi);
 
-            // Leading macOS continuous-squircle icon badge (40x40, 10dp continuous corner)
             const int badgeD = px::dpiScale(40, dpi);
             const COLORREF badgeBg = state->spec->dangerPrimary ? p.errorContainer : p.secondaryContainer;
             const COLORREF badgeFg = state->spec->dangerPrimary ? p.onErrorContainer : p.onSecondaryContainer;
@@ -142,7 +181,7 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 px::drawPillButton(dc, b.rect, b.label, px::Icon::None, b.variant,
                     state->hovered == static_cast<int>(i),
                     state->pressed == static_cast<int>(i),
-                    false, p, state->btnFont, dpi);
+                    state->focusedIndex == static_cast<int>(i), p, state->btnFont, dpi);
             }
         }
         EndPaint(hwnd, &ps);
@@ -159,13 +198,45 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         TrackMouseEvent(&tme);
         return 0;
     }
-    case WM_MOUSELEAVE:
-        if (state->hovered != -1 || state->pressed != -1) {
+    case WM_MOUSELEAVE: {
+        const bool clearPressed = (GetCapture() != hwnd);
+        if (state->hovered != -1 || (clearPressed && state->pressed != -1)) {
             state->hovered = -1;
+            if (clearPressed) state->pressed = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lParam) != hwnd && state->pressed != -1) {
             state->pressed = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
+    case WM_CANCELMODE:
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (state->pressed != -1) {
+            state->pressed = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_DPICHANGED: {
+        const int newDpi = std::max(96, static_cast<int>(HIWORD(wParam)));
+        if (newDpi != state->dpi) {
+            state->dpi = newDpi;
+            state->createFonts(newDpi);
+        }
+        if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                suggested->right - suggested->left, suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        state->layoutButtons(client);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
     case WM_LBUTTONDOWN: {
         const int hit = state->hitButton(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         if (hit >= 0) {
@@ -184,28 +255,47 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         if (hit >= 0 && hit == wasPressed) {
             state->result = state->buttons[static_cast<size_t>(hit)].choice;
             state->finished = true;
-            DestroyWindow(hwnd);
         }
         return 0;
     }
-    case WM_KEYDOWN:
+    case WM_KEYDOWN: {
         if (wParam == VK_ESCAPE) {
             state->result = DialogChoice::Cancel;
             state->finished = true;
-            DestroyWindow(hwnd);
             return 0;
         }
-        if (wParam == VK_RETURN) {
-            state->result = DialogChoice::Primary;
+        const int n = static_cast<int>(state->buttons.size());
+        if (wParam == VK_TAB && n > 0) {
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (state->focusedIndex < 0) {
+                state->focusedIndex = shift ? (n - 1) : 0;
+            } else {
+                state->focusedIndex = (state->focusedIndex + (shift ? n - 1 : 1)) % n;
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == VK_LEFT && n > 0) {
+            state->focusedIndex = (state->focusedIndex < 0) ? 0 : (state->focusedIndex + 1) % n;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == VK_RIGHT && n > 0) {
+            state->focusedIndex = (state->focusedIndex < 0) ? (n - 1) : (state->focusedIndex + n - 1) % n;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if ((wParam == VK_RETURN || wParam == VK_SPACE) &&
+            state->focusedIndex >= 0 && state->focusedIndex < n) {
+            state->result = state->buttons[static_cast<size_t>(state->focusedIndex)].choice;
             state->finished = true;
-            DestroyWindow(hwnd);
             return 0;
         }
         return 0;
+    }
     case WM_CLOSE:
         state->result = DialogChoice::Cancel;
         state->finished = true;
-        DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         state->finished = true;
@@ -218,10 +308,30 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
 }
 
-} // namespace
+int monitorDpiForPoint(POINT pt, HWND fallbackOwner) {
+    if (HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)) {
+        HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (shcore) {
+            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            FARPROC raw = GetProcAddress(shcore, "GetDpiForMonitor");
+            GetDpiForMonitorFn fn = nullptr;
+            if (raw) std::memcpy(&fn, &raw, sizeof(fn));
+            UINT dpiX = 96;
+            UINT dpiY = 96;
+            const bool ok = fn && SUCCEEDED(fn(mon, 0, &dpiX, &dpiY)) && dpiX > 0;
+            FreeLibrary(shcore);
+            if (ok) return std::max(96, static_cast<int>(dpiX));
+        }
+    }
+    return px::windowDpi(fallbackOwner);
+}
 
-// 显示自绘模态确认弹窗：按父窗口 DPI 创建字体、协商 Win11 DWM 原生圆角与边框色，
-// 通过禁用父窗口并运行独立模态消息循环阻塞等待用户选择，退出时恢复父窗口焦点。
+}
+
+// ----------------------------------------------------------------------------
+// [SECTION:MODAL_DIALOG_ENTRY] Modal Dialog Creation, DWM Framing, and Message Loop
+// ----------------------------------------------------------------------------
+
 DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalette& palette, const PixelDialogSpec& spec) {
     static bool registered = false;
     if (!registered) {
@@ -235,26 +345,87 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
         registered = true;
     }
 
+    const HWND prevFocus = GetFocus();
+    const bool validOwner = owner && IsWindow(owner);
+    const bool wasOwnerEnabled = validOwner && IsWindowEnabled(owner);
+
+    RECT workArea{0, 0, 1920, 1080};
+    RECT ownerRect{};
+    bool hasOwnerRect = false;
+    HMONITOR mon = nullptr;
+    if (validOwner && !IsIconic(owner) && GetWindowRect(owner, &ownerRect)) {
+        hasOwnerRect = true;
+        mon = MonitorFromRect(&ownerRect, MONITOR_DEFAULTTONEAREST);
+    } else if (validOwner) {
+        mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    } else {
+        POINT pt{};
+        GetCursorPos(&pt);
+        mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    }
+    if (mon) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) workArea = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    }
+
     DialogState state{};
     state.palette = &palette;
     state.spec = &spec;
-    state.dpi = px::windowDpi(owner);
-    const wchar_t* uiFace = px::uiEnFontFamily();
-    state.titleFont = px::createUiFont(px::dpiScale(20, state.dpi), FW_SEMIBOLD, uiFace);
-    state.bodyFont = px::createUiFont(px::dpiScale(14, state.dpi), FW_NORMAL, uiFace);
-    state.btnFont = px::createUiFont(px::dpiScale(14, state.dpi), FW_SEMIBOLD, uiFace);
+    state.dpi = px::windowDpi(validOwner ? owner : nullptr);
+    state.createFonts(state.dpi);
 
-    const int dlgW = px::dpiScale(420, state.dpi);
-    const int dlgH = px::dpiScale(208, state.dpi);
+    const int waW = std::max(1, static_cast<int>(workArea.right - workArea.left));
+    const int waH = std::max(1, static_cast<int>(workArea.bottom - workArea.top));
+    const int maxW = std::max(px::dpiScale(260, state.dpi), (waW * 9) / 10);
+    const int maxH = std::max(px::dpiScale(160, state.dpi), (waH * 9) / 10);
 
-    RECT ownerRect{};
-    if (owner && GetWindowRect(owner, &ownerRect)) {
-        // Center on owner window
-    } else {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &ownerRect, 0);
+    const int padX = px::dpiScale(22, state.dpi);
+    const int gap = px::dpiScale(10, state.dpi);
+    int minBtnRowW = padX * 2;
+    int btnCount = 0;
+    HDC measureDc = GetDC(nullptr);
+    auto addBtnWidth = [&](std::wstring_view lbl) {
+        if (lbl.empty()) return;
+        const int tw = measureDc ? px::measureTextWidth(measureDc, lbl, state.btnFont) : px::dpiScale(48, state.dpi);
+        const int bw = std::max(px::dpiScale(76, state.dpi), tw + px::dpiScale(36, state.dpi));
+        if (btnCount > 0) minBtnRowW += gap;
+        minBtnRowW += bw;
+        ++btnCount;
+    };
+    addBtnWidth(spec.primaryLabel);
+    addBtnWidth(spec.secondaryLabel);
+    addBtnWidth(spec.cancelLabel);
+
+    const int baseW = px::dpiScale(420, state.dpi);
+    const int dlgW = std::min(maxW, std::max(baseW, minBtnRowW));
+
+    const int bodyW = std::max(px::dpiScale(120, state.dpi), dlgW - padX * 2);
+    int bodyH = px::dpiScale(40, state.dpi);
+    if (measureDc && !spec.body.empty()) {
+        const HGDIOBJ oldF = SelectObject(measureDc, state.bodyFont);
+        RECT calcRc{0, 0, bodyW, 0};
+        DrawTextW(measureDc, spec.body.data(), static_cast<int>(spec.body.size()), &calcRc,
+            DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+        SelectObject(measureDc, oldF);
+        bodyH = std::max(bodyH, static_cast<int>(calcRc.bottom - calcRc.top) + px::dpiScale(4, state.dpi));
     }
-    const int x = ownerRect.left + ((ownerRect.right - ownerRect.left) - dlgW) / 2;
-    const int y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - dlgH) / 2;
+    if (measureDc) ReleaseDC(nullptr, measureDc);
+
+    const int headerH = px::dpiScale(22 + 40 + 14, state.dpi);
+    const int footerH = px::dpiScale(76, state.dpi);
+    const int minDlgH = px::dpiScale(208, state.dpi);
+    const int dlgH = std::min(maxH, std::max(minDlgH, headerH + bodyH + footerH));
+
+    const RECT& anchorRect = hasOwnerRect ? ownerRect : workArea;
+    int x = anchorRect.left + ((anchorRect.right - anchorRect.left) - dlgW) / 2;
+    int y = anchorRect.top + ((anchorRect.bottom - anchorRect.top) - dlgH) / 2;
+    x = std::clamp(x, static_cast<int>(workArea.left),
+        std::max(static_cast<int>(workArea.left), static_cast<int>(workArea.right) - dlgW));
+    y = std::clamp(y, static_cast<int>(workArea.top),
+        std::max(static_cast<int>(workArea.top), static_cast<int>(workArea.bottom) - dlgH));
 
     const std::wstring titleText(spec.title);
     HWND dlg = CreateWindowExW(0, kDialogClass, titleText.c_str(),
@@ -266,6 +437,7 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
         return DialogChoice::Cancel;
     }
 
+    // Win32: Request Win11 DWM rounded corners and themed 1px border; failure on Win10 enables WM_PAINT fallback border.
     const BOOL darkAttr = palette.dark ? TRUE : FALSE;
     DwmSetWindowAttribute(dlg, kDwmUseImmersiveDarkMode, &darkAttr, sizeof(darkAttr));
     const DWORD corner = kDwmCornerRound;
@@ -280,7 +452,8 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
     GetClientRect(dlg, &client);
     state.layoutButtons(client);
 
-    if (owner) EnableWindow(owner, FALSE);
+    // Win32: Disable owner window to enforce modality; re-enable owner before DestroyWindow on teardown.
+    if (wasOwnerEnabled) EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);
     SetFocus(dlg);
@@ -300,16 +473,22 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
         DispatchMessageW(&msg);
     }
 
+    if (wasOwnerEnabled && IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+    }
     if (IsWindow(dlg)) {
         DestroyWindow(dlg);
     }
-    if (owner && IsWindow(owner)) {
-        EnableWindow(owner, TRUE);
-        if (!gotQuit) {
-            SetForegroundWindow(owner);
-            SetActiveWindow(owner);
+    if (validOwner && IsWindow(owner) && !gotQuit) {
+        SetForegroundWindow(owner);
+        SetActiveWindow(owner);
+        if (prevFocus && IsWindow(prevFocus) && (prevFocus == owner || IsChild(owner, prevFocus))) {
+            SetFocus(prevFocus);
         }
+    } else if (!gotQuit && prevFocus && IsWindow(prevFocus)) {
+        SetFocus(prevFocus);
     }
+    // Invariant: Re-post WM_QUIT after modal teardown so the outer application loop terminates cleanly.
     if (gotQuit) {
         PostQuitMessage(quitCode);
     }
@@ -320,6 +499,10 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
     return state.result;
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:MENU_STATE_AND_WNDPROC] Custom Popup Menu State, Hit-Testing, and Window Procedure
+// ----------------------------------------------------------------------------
+
 namespace {
 
 constexpr wchar_t kMenuClass[] = L"MoyingPixelMenu";
@@ -329,7 +512,6 @@ struct MenuRow {
     RECT rect{};
 };
 
-// 自定义弹出菜单的运行时状态，维护行布局、悬停/按下索引及键盘导航。
 struct MenuState {
     const MaterialPalette* palette = nullptr;
     HFONT itemFont = nullptr;
@@ -343,6 +525,50 @@ struct MenuState {
     bool hasIcons = false;
     int dpi = 96;
 
+    void createFonts(int targetDpi) {
+        if (itemFont) DeleteObject(itemFont);
+        if (shortcutFont) DeleteObject(shortcutFont);
+        const wchar_t* uiFace = px::uiEnFontFamily();
+        itemFont = px::createUiFont(px::dpiScale(13, targetDpi), FW_NORMAL, uiFace);
+        shortcutFont = px::createUiFont(px::dpiScale(12, targetDpi), FW_NORMAL, uiFace);
+    }
+
+    SIZE layoutRows(HWND refWnd) {
+        const int pad = px::dpiScale(5, dpi);
+        const int rowH = px::dpiScale(hasIcons ? 34 : 30, dpi);
+        const int sepH = px::dpiScale(9, dpi);
+        const int textPadX = px::dpiScale(10, dpi);
+        const int iconColW = hasIcons ? (px::dpiScale(16, dpi) + px::dpiScale(10, dpi)) : 0;
+        const int scGap = px::dpiScale(22, dpi);
+
+        int maxRowW = px::dpiScale(164, dpi);
+        int totalH = pad * 2;
+        HDC dc = GetDC(refWnd);
+        for (const auto& row : rows) {
+            const auto& it = row.item;
+            if (it.id == 0) {
+                totalH += sepH;
+            } else {
+                const int lw = dc ? px::measureTextWidth(dc, it.label, itemFont) : px::dpiScale(80, dpi);
+                const int sw = (!it.shortcut.empty() && dc)
+                    ? (scGap + px::measureTextWidth(dc, it.shortcut, shortcutFont))
+                    : 0;
+                maxRowW = std::max(maxRowW, iconColW + lw + sw + textPadX * 2);
+                totalH += rowH;
+            }
+        }
+        if (dc) ReleaseDC(refWnd, dc);
+
+        const int menuW = maxRowW + pad * 2;
+        int y = pad;
+        for (auto& row : rows) {
+            const int h = (row.item.id == 0) ? sepH : rowH;
+            row.rect = RECT{pad, y, menuW - pad, y + h};
+            y += h;
+        }
+        return SIZE{menuW, totalH};
+    }
+
     int hitRow(int x, int y) const {
         POINT pt{x, y};
         for (size_t i = 0; i < rows.size(); ++i) {
@@ -354,7 +580,7 @@ struct MenuState {
         return -1;
     }
 
-    // 键盘上下键循环步进选中项，自动跳过分割线（id == 0）与禁用项。
+    // Cycles keyboard hover selection forward (+1) or backward (-1), skipping separators and disabled rows.
     int stepSelection(int delta) const {
         const int n = static_cast<int>(rows.size());
         if (n == 0) return -1;
@@ -373,8 +599,6 @@ struct MenuState {
     }
 };
 
-// 弹出菜单窗口过程：双缓冲绘制菜单行/分割线/高亮态与右对齐快捷键，
-// 支持键盘上下导航与 Enter/Esc，并在窗口失焦（WA_INACTIVE）时自动关闭。
 LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<MenuState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
@@ -398,6 +622,7 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             const int dpi = state->dpi;
             const COLORREF bg = p.dark ? p.surfaceContainerHigh : p.cardBg;
             px::fillSolid(dc, rc, bg);
+            // Fallback: Paint a crisp 1px outer border on Win10 when DWM rounded framing is unavailable.
             if (!state->dwmRounded) {
                 px::strokeRoundRect(dc, rc, 0.0f, p.outlineVariant, 1.0f);
             }
@@ -467,12 +692,45 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         TrackMouseEvent(&tme);
         return 0;
     }
-    case WM_MOUSELEAVE:
-        if (state->hovered != -1) {
+    case WM_MOUSELEAVE: {
+        const bool clearPressed = (GetCapture() != hwnd);
+        if (state->hovered != -1 || (clearPressed && state->pressed != -1)) {
             state->hovered = -1;
+            if (clearPressed) state->pressed = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(lParam) != hwnd && state->pressed != -1) {
+            state->pressed = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_CANCELMODE:
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (state->pressed != -1) {
+            state->pressed = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_DPICHANGED: {
+        const int newDpi = std::max(96, static_cast<int>(HIWORD(wParam)));
+        if (newDpi != state->dpi) {
+            state->dpi = newDpi;
+            state->createFonts(newDpi);
+            const SIZE sz = state->layoutRows(hwnd);
+            if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, sz.cx, sz.cy,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                SetWindowPos(hwnd, nullptr, 0, 0, sz.cx, sz.cy,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        return 0;
+    }
     case WM_LBUTTONDOWN: {
         const int hit = state->hitRow(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         if (hit >= 0) {
@@ -525,6 +783,7 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         return 0;
     case WM_ACTIVATE:
+        // Win32: Dismiss popup menu automatically when activation moves to another window.
         if (LOWORD(wParam) == WA_INACTIVE && !state->finished) {
             state->finished = true;
             DestroyWindow(hwnd);
@@ -545,10 +804,12 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
 }
 
-} // namespace
+}
 
-// 在指定屏幕坐标显示自绘上下文菜单：根据各菜单项及快捷键文本动态定宽，
-// 结合目标显示器工作区边界自动翻转防截断；点击菜单外区域时先关闭菜单再透传原消息。
+// ----------------------------------------------------------------------------
+// [SECTION:POPUP_MENU_ENTRY] Popup Menu Layout, Monitor Clamping, and Message Loop
+// ----------------------------------------------------------------------------
+
 UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palette,
     int screenX, int screenY, const std::vector<PixelMenuItem>& items) {
     if (items.empty()) return 0;
@@ -561,55 +822,26 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
         registered = true;
     }
 
+    POINT pt{screenX, screenY};
     MenuState state{};
     state.palette = &palette;
-    state.dpi = px::windowDpi(owner);
-    const wchar_t* uiFace = px::uiEnFontFamily();
-    state.itemFont = px::createUiFont(px::dpiScale(13, state.dpi), FW_NORMAL, uiFace);
-    state.shortcutFont = px::createUiFont(px::dpiScale(12, state.dpi), FW_NORMAL, uiFace);
+    state.dpi = monitorDpiForPoint(pt, owner);
+    state.createFonts(state.dpi);
 
+    state.rows.reserve(items.size());
     for (const auto& it : items) {
         if (it.id != 0 && it.icon != px::Icon::None) {
             state.hasIcons = true;
-            break;
         }
+        state.rows.push_back({it, RECT{}});
     }
 
-    const int pad = px::dpiScale(5, state.dpi);
-    const int rowH = px::dpiScale(state.hasIcons ? 34 : 30, state.dpi);
-    const int sepH = px::dpiScale(9, state.dpi);
-    const int textPadX = px::dpiScale(10, state.dpi);
-    const int iconColW = state.hasIcons ? (px::dpiScale(16, state.dpi) + px::dpiScale(10, state.dpi)) : 0;
-    const int scGap = px::dpiScale(22, state.dpi);
+    const SIZE menuSize = state.layoutRows(owner);
+    const int menuW = menuSize.cx;
+    const int menuH = menuSize.cy;
 
-    int maxRowW = px::dpiScale(164, state.dpi);
-    int totalH = pad * 2;
-    HDC dc = GetDC(owner);
-    for (const auto& it : items) {
-        if (it.id == 0) {
-            totalH += sepH;
-        } else {
-            const int lw = dc ? px::measureTextWidth(dc, it.label, state.itemFont) : px::dpiScale(80, state.dpi);
-            const int sw = (!it.shortcut.empty() && dc) ? (scGap + px::measureTextWidth(dc, it.shortcut, state.shortcutFont)) : 0;
-            maxRowW = std::max(maxRowW, iconColW + lw + sw + textPadX * 2);
-            totalH += rowH;
-        }
-    }
-    if (dc) ReleaseDC(owner, dc);
-
-    const int menuW = maxRowW + pad * 2;
-    const int menuH = totalH;
-
-    int y = pad;
-    state.rows.reserve(items.size());
-    for (const auto& it : items) {
-        const int h = (it.id == 0) ? sepH : rowH;
-        state.rows.push_back({it, RECT{pad, y, menuW - pad, y + h}});
-        y += h;
-    }
-
+    // Clamp popup position to the nearest monitor's work area on all 4 edges, flipping left/up if overflowing.
     RECT workArea{0, 0, 1920, 1080};
-    POINT pt{screenX, screenY};
     if (HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)) {
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
@@ -617,10 +849,16 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
     } else {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     }
+    const int waLeft = static_cast<int>(workArea.left);
+    const int waTop = static_cast<int>(workArea.top);
+    const int waRight = static_cast<int>(workArea.right);
+    const int waBottom = static_cast<int>(workArea.bottom);
     int x = screenX;
     int py = screenY;
-    if (x + menuW > workArea.right) x = std::max(static_cast<int>(workArea.left), screenX - menuW);
-    if (py + menuH > workArea.bottom) py = std::max(static_cast<int>(workArea.top), screenY - menuH);
+    if (x + menuW > waRight) x = screenX - menuW;
+    if (py + menuH > waBottom) py = screenY - menuH;
+    x = std::clamp(x, waLeft, std::max(waLeft, waRight - menuW));
+    py = std::clamp(py, waTop, std::max(waTop, waBottom - menuH));
 
     HWND menu = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kMenuClass, nullptr,
         WS_POPUP | WS_CLIPCHILDREN, x, py, menuW, menuH, owner, nullptr, instance, &state);
@@ -658,9 +896,17 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
             break;
         }
         if (gm < 0) break;
+        // Win32: Intercept clicks/wheel targeting outside windows so the menu closes immediately
+        // and the original input event is replayed after DestroyWindow without requiring a second click.
         if (msg.hwnd != menu && (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN ||
-            msg.message == WM_MBUTTONDOWN || msg.message == WM_NCLBUTTONDOWN ||
-            msg.message == WM_NCRBUTTONDOWN || msg.message == WM_MOUSEWHEEL)) {
+            msg.message == WM_MBUTTONDOWN || msg.message == WM_XBUTTONDOWN ||
+            msg.message == WM_LBUTTONDBLCLK || msg.message == WM_RBUTTONDBLCLK ||
+            msg.message == WM_MBUTTONDBLCLK || msg.message == WM_XBUTTONDBLCLK ||
+            msg.message == WM_NCLBUTTONDOWN || msg.message == WM_NCRBUTTONDOWN ||
+            msg.message == WM_NCMBUTTONDOWN || msg.message == WM_NCXBUTTONDOWN ||
+            msg.message == WM_NCLBUTTONDBLCLK || msg.message == WM_NCRBUTTONDBLCLK ||
+            msg.message == WM_NCMBUTTONDBLCLK || msg.message == WM_NCXBUTTONDBLCLK ||
+            msg.message == WM_MOUSEWHEEL || msg.message == WM_SYSKEYDOWN)) {
             state.finished = true;
             replayMsg = msg;
             hasReplayMsg = true;
@@ -685,4 +931,4 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
     return state.result;
 }
 
-} // namespace moying
+}

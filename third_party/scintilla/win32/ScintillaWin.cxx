@@ -481,6 +481,7 @@ class ScintillaWin :
 	HRGN hRgnUpdate;
 
 	bool hasOKText;
+	bool hasDropFiles = false;
 
 	CLIPFORMAT cfColumnSelect;
 	CLIPFORMAT cfBorlandIDEBlockType;
@@ -555,6 +556,7 @@ class ScintillaWin :
 		    HWND hWnd, UINT iMessage, WPARAM wParam, LPARAM lParam);
 
 	enum : UINT_PTR { invalidTimerID, standardTimerID, idleTimerID, fineTimerStart };
+	static constexpr UINT_PTR paintRetryTimerID = 100;
 
 	void DisplayCursor(Window::Cursor c) override;
 	bool DragThreshold(Point ptStart, Point ptNow) override;
@@ -639,8 +641,8 @@ class ScintillaWin :
 	void CopyToClipboard(const SelectionText &selectedText) override;
 	void ScrollMessage(WPARAM wParam);
 	void HorizontalScrollMessage(WPARAM wParam);
-	void FullPaint();
-	void FullPaintDC(HDC hdc);
+	bool FullPaint();
+	bool FullPaintDC(HDC hdc);
 	bool IsCompatibleDC(HDC hOtherDC) noexcept;
 	DWORD EffectFromState(DWORD grfKeyState) const noexcept;
 
@@ -701,6 +703,7 @@ private:
 	HBITMAP sysCaretBitmap;
 	int sysCaretWidth;
 	int sysCaretHeight;
+	int paintRetryCount = 0;
 	bool styleIdleInQueue;
 };
 
@@ -728,6 +731,7 @@ ScintillaWin::ScintillaWin(HWND hwnd) {
 	hRgnUpdate = {};
 
 	hasOKText = false;
+	hasDropFiles = false;
 
 	// There does not seem to be a real standard for indicating that the clipboard
 	// contains a rectangular selection, so copy Developer Studio and Borland Delphi.
@@ -787,6 +791,9 @@ void ScintillaWin::Finalise() {
 		FineTickerCancel(tr);
 	}
 	SetIdle(false);
+	if (MainHWND()) {
+		::KillTimer(MainHWND(), paintRetryTimerID);
+	}
 	DropRenderTarget();
 	ReleaseOpaqueDib();
 	if (dragDropRegistered && MainHWND()) {
@@ -1451,7 +1458,7 @@ sptr_t ScintillaWin::WndPaint() {
 		EnsureOpaqueDib(ps.hdc, clientW, clientH)) {
 		if (!PaintDC(opaqueMemDc)) {
 			paintState = PaintState::abandoned;
-		} else {
+		} else if (paintState != PaintState::abandoned) {
 			const int x0 = std::clamp(static_cast<int>(ps.rcPaint.left), 0, clientW);
 			const int y0 = std::clamp(static_cast<int>(ps.rcPaint.top), 0, clientH);
 			const int x1 = std::clamp(static_cast<int>(ps.rcPaint.right), 0, clientW);
@@ -1472,45 +1479,69 @@ sptr_t ScintillaWin::WndPaint() {
 	::EndPaint(MainHWND(), &ps);
 	if (paintState == PaintState::abandoned) {
 		// Painting area was insufficient to cover new styling or brace highlight positions
-		FullPaint();
-		if (requireOpaqueAlpha) {
-			if (HDC fallbackDc = ::GetDC(MainHWND())) {
-				const RECT fbClientRc = GetClientRect(MainHWND());
-				const int fbW = static_cast<int>(fbClientRc.right - fbClientRc.left);
-				const int fbH = static_cast<int>(fbClientRc.bottom - fbClientRc.top);
-				if (fbW > 0 && fbH > 0 && EnsureOpaqueDib(fallbackDc, fbW, fbH)) {
-					const COLORREF bg = vs.styles[StyleDefault].back.OpaqueRGB();
-					const uint32_t bgPx = 0xFF000000u |
-						(static_cast<uint32_t>(GetRValue(bg)) << 16) |
-						(static_cast<uint32_t>(GetGValue(bg)) << 8) |
-						static_cast<uint32_t>(GetBValue(bg));
-					::GdiFlush();
-					for (int y = 0; y < fbH; ++y) {
-						uint32_t *row = opaqueBits + static_cast<size_t>(y) * static_cast<size_t>(opaqueW);
-						std::fill(row, row + fbW, bgPx);
-					}
-					::BitBlt(fallbackDc, 0, 0, fbW, fbH, opaqueMemDc, 0, 0, SRCCOPY);
-				}
-				::ReleaseDC(MainHWND(), fallbackDc);
-			}
-		}
+		const bool fullPainted = FullPaint();
+		bool d2dMissingTarget = false;
 #if defined(USE_D2D)
-		else if ((technology != Technology::Default) && !targets.RenderTarget()) {
-			if (HDC fallbackDc = ::GetDC(MainHWND())) {
-				const RECT fbClientRc = GetClientRect(MainHWND());
-				if (fbClientRc.right > fbClientRc.left && fbClientRc.bottom > fbClientRc.top) {
-					const COLORREF bg = vs.styles[StyleDefault].back.OpaqueRGB();
-					const COLORREF prevBg = ::SetBkColor(fallbackDc, bg);
-					if (prevBg != CLR_INVALID) {
-						::ExtTextOutW(fallbackDc, 0, 0, ETO_OPAQUE, &fbClientRc, nullptr, 0, nullptr);
-						::SetBkColor(fallbackDc, prevBg);
-					}
-				}
-				::ReleaseDC(MainHWND(), fallbackDc);
-			}
-		}
+		d2dMissingTarget = (technology != Technology::Default) && !targets.RenderTarget();
 #endif
-		::ValidateRect(MainHWND(), nullptr);
+		if (!fullPainted || d2dMissingTarget) {
+			if (requireOpaqueAlpha) {
+				if (HDC fallbackDc = ::GetDC(MainHWND())) {
+					const RECT fbClientRc = GetClientRect(MainHWND());
+					const int fbW = static_cast<int>(fbClientRc.right - fbClientRc.left);
+					const int fbH = static_cast<int>(fbClientRc.bottom - fbClientRc.top);
+					if (fbW > 0 && fbH > 0 && EnsureOpaqueDib(fallbackDc, fbW, fbH)) {
+						const COLORREF bg = vs.styles[StyleDefault].back.OpaqueRGB();
+						const uint32_t bgPx = 0xFF000000u |
+							(static_cast<uint32_t>(GetRValue(bg)) << 16) |
+							(static_cast<uint32_t>(GetGValue(bg)) << 8) |
+							static_cast<uint32_t>(GetBValue(bg));
+						::GdiFlush();
+						for (int y = 0; y < fbH; ++y) {
+							uint32_t *row = opaqueBits + static_cast<size_t>(y) * static_cast<size_t>(opaqueW);
+							std::fill(row, row + fbW, bgPx);
+						}
+						::BitBlt(fallbackDc, 0, 0, fbW, fbH, opaqueMemDc, 0, 0, SRCCOPY);
+					}
+					::ReleaseDC(MainHWND(), fallbackDc);
+				}
+			}
+#if defined(USE_D2D)
+			else if (d2dMissingTarget) {
+				if (HDC fallbackDc = ::GetDC(MainHWND())) {
+					const RECT fbClientRc = GetClientRect(MainHWND());
+					if (fbClientRc.right > fbClientRc.left && fbClientRc.bottom > fbClientRc.top) {
+						const COLORREF bg = vs.styles[StyleDefault].back.OpaqueRGB();
+						const COLORREF prevBg = ::SetBkColor(fallbackDc, bg);
+						if (prevBg != CLR_INVALID) {
+							::ExtTextOutW(fallbackDc, 0, 0, ETO_OPAQUE, &fbClientRc, nullptr, 0, nullptr);
+							::SetBkColor(fallbackDc, prevBg);
+						}
+					}
+					::ReleaseDC(MainHWND(), fallbackDc);
+				}
+			}
+#endif
+			if (paintRetryCount < 4) {
+				++paintRetryCount;
+				::SetTimer(MainHWND(), paintRetryTimerID, 16, nullptr);
+			} else if (technology != Technology::Default) {
+				paintRetryCount = 0;
+				::KillTimer(MainHWND(), paintRetryTimerID);
+				bidirectional = Bidirectional::Disabled;
+				DropRenderTarget();
+				technology = Technology::Default;
+				view.bufferedDraw = true;
+				DropGraphics();
+				InvalidateStyleRedraw();
+			}
+		} else if (paintRetryCount != 0) {
+			paintRetryCount = 0;
+			::KillTimer(MainHWND(), paintRetryTimerID);
+		}
+	} else if (paintRetryCount != 0) {
+		paintRetryCount = 0;
+		::KillTimer(MainHWND(), paintRetryTimerID);
 	}
 	paintState = PaintState::notPainting;
 
@@ -2570,7 +2601,10 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			break;
 
 		case WM_TIMER:
-			if (wParam == idleTimerID && idler.state) {
+			if (wParam == paintRetryTimerID) {
+				::KillTimer(MainHWND(), paintRetryTimerID);
+				::InvalidateRect(MainHWND(), nullptr, FALSE);
+			} else if (wParam == idleTimerID && idler.state) {
 				SendMessage(MainHWND(), SC_WIN_IDLE, 0, 1);
 			} else {
 				TickFor(static_cast<TickReason>(wParam - fineTimerStart));
@@ -4042,13 +4076,14 @@ void ScintillaWin::HorizontalScrollMessage(WPARAM wParam) {
  * Redraw all of text area.
  * This paint will not be abandoned.
  */
-void ScintillaWin::FullPaint() {
+bool ScintillaWin::FullPaint() {
 	if ((technology == Technology::Default) || (technology == Technology::DirectWriteDC)) {
 		HDC hdc = ::GetDC(MainHWND());
-		FullPaintDC(hdc);
+		const bool painted = FullPaintDC(hdc);
 		::ReleaseDC(MainHWND(), hdc);
+		return painted;
 	} else {
-		FullPaintDC({});
+		return FullPaintDC({});
 	}
 }
 
@@ -4056,12 +4091,29 @@ void ScintillaWin::FullPaint() {
  * Redraw all of text area on the specified DC.
  * This paint will not be abandoned.
  */
-void ScintillaWin::FullPaintDC(HDC hdc) {
+bool ScintillaWin::FullPaintDC(HDC hdc) {
 	paintState = PaintState::painting;
 	rcPaint = GetClientRectangle();
 	paintingAllText = true;
-	PaintDC(hdc);
+	bool painted = false;
+	if (requireOpaqueAlpha && hdc) {
+		const RECT clientRc = GetClientRect(MainHWND());
+		const int clientW = static_cast<int>(clientRc.right - clientRc.left);
+		const int clientH = static_cast<int>(clientRc.bottom - clientRc.top);
+		if (clientW > 0 && clientH > 0 && EnsureOpaqueDib(hdc, clientW, clientH)) {
+			painted = PaintDC(opaqueMemDc) && (paintState != PaintState::abandoned);
+			if (painted) {
+				MakeOpaqueRect(0, 0, clientW, clientH);
+				::BitBlt(hdc, 0, 0, clientW, clientH, opaqueMemDc, 0, 0, SRCCOPY);
+			}
+		} else {
+			painted = PaintDC(hdc) && (paintState != PaintState::abandoned);
+		}
+	} else {
+		painted = PaintDC(hdc) && (paintState != PaintState::abandoned);
+	}
 	paintState = PaintState::notPainting;
+	return painted;
 }
 
 namespace {
@@ -4126,12 +4178,16 @@ STDMETHODIMP_(ULONG) ScintillaWin::Release() {
 /// Implement IDropTarget
 STDMETHODIMP ScintillaWin::DragEnter(LPDATAOBJECT pIDataSource, DWORD grfKeyState,
                                      POINTL, PDWORD pdwEffect) {
-	if (!pIDataSource )
+	if (!pIDataSource)
 		return E_POINTER;
+	FORMATETC fmth = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+	hasDropFiles = (pIDataSource->QueryGetData(&fmth) == S_OK);
 	FORMATETC fmtu = {CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-	const HRESULT hrHasUText = pIDataSource->QueryGetData(&fmtu);
+	const HRESULT hrHasUText = hasDropFiles ? E_FAIL : pIDataSource->QueryGetData(&fmtu);
 	hasOKText = (hrHasUText == S_OK);
-	if (hasOKText) {
+	if (hasDropFiles) {
+		*pdwEffect = DROPEFFECT_COPY;
+	} else if (hasOKText) {
 		*pdwEffect = EffectFromState(grfKeyState);
 	} else {
 		*pdwEffect = DROPEFFECT_NONE;
@@ -4142,6 +4198,10 @@ STDMETHODIMP ScintillaWin::DragEnter(LPDATAOBJECT pIDataSource, DWORD grfKeyStat
 
 STDMETHODIMP ScintillaWin::DragOver(DWORD grfKeyState, POINTL pt, PDWORD pdwEffect) {
 	try {
+		if (hasDropFiles) {
+			*pdwEffect = DROPEFFECT_COPY;
+			return S_OK;
+		}
 		if (!hasOKText || pdoc->IsReadOnly()) {
 			*pdwEffect = DROPEFFECT_NONE;
 			return S_OK;
@@ -4163,6 +4223,8 @@ STDMETHODIMP ScintillaWin::DragOver(DWORD grfKeyState, POINTL pt, PDWORD pdwEffe
 
 STDMETHODIMP ScintillaWin::DragLeave() {
 	try {
+		hasDropFiles = false;
+		hasOKText = false;
 		SetDragPosition(SelectionPosition(Sci::invalidPosition));
 		return S_OK;
 	} catch (...) {
@@ -4174,12 +4236,49 @@ STDMETHODIMP ScintillaWin::DragLeave() {
 STDMETHODIMP ScintillaWin::Drop(LPDATAOBJECT pIDataSource, DWORD grfKeyState,
                                 POINTL pt, PDWORD pdwEffect) {
 	try {
-		*pdwEffect = EffectFromState(grfKeyState);
-
 		if (!pIDataSource)
 			return E_POINTER;
 
+		const bool dropFiles = hasDropFiles;
+		hasDropFiles = false;
+		hasOKText = false;
 		SetDragPosition(SelectionPosition(Sci::invalidPosition));
+
+		if (dropFiles) {
+			FORMATETC fmth = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+			STGMEDIUM medium{};
+			const HRESULT hr = pIDataSource->GetData(&fmth, &medium);
+			if (SUCCEEDED(hr) && medium.hGlobal) {
+				*pdwEffect = DROPEFFECT_COPY;
+				const SIZE_T bytes = ::GlobalSize(medium.hGlobal);
+				if (bytes > 0) {
+					if (const void *src = ::GlobalLock(medium.hGlobal)) {
+						if (HGLOBAL hDropCopy = ::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes)) {
+							if (void *dst = ::GlobalLock(hDropCopy)) {
+								memcpy(dst, src, bytes);
+								::GlobalUnlock(hDropCopy);
+								const HWND parent = ::GetParent(MainHWND());
+								if (!parent || !::PostMessageW(parent, WM_DROPFILES, reinterpret_cast<WPARAM>(hDropCopy), 0)) {
+									::GlobalFree(hDropCopy);
+								}
+							} else {
+								::GlobalFree(hDropCopy);
+							}
+						}
+						::GlobalUnlock(medium.hGlobal);
+					}
+				}
+				::ReleaseStgMedium(&medium);
+				return S_OK;
+			}
+			if (SUCCEEDED(hr)) {
+				::ReleaseStgMedium(&medium);
+			}
+			*pdwEffect = DROPEFFECT_NONE;
+			return S_OK;
+		}
+
+		*pdwEffect = EffectFromState(grfKeyState);
 
 		std::string putf;
 		FORMATETC fmtu = {CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};

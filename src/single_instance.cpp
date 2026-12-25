@@ -1,4 +1,22 @@
-// 单实例协调与外部打开文件 IPC 模块实现。
+// ============================================================================
+// @file    src/single_instance.cpp
+// @module  platform.single_instance
+// @layer   Platform
+// @brief   Win32 implementation of launch argument parsing, binary IPC framing, mutex guard, and window handoff.
+// @deps    single_instance.h, Win32 (EnumWindows, SendMessageTimeoutW, CreateMutexW), STL (<algorithm>, <cstring>, <cwchar>).
+// @exports Implements single_instance.h and internal framing/window-enumeration helpers.
+// @index
+//   [SECTION:INTERNAL_HELPERS] ASCII Flag Matching, Little-Endian I/O & Window Enumeration
+//   [SECTION:LAUNCH_ARGS] Path Canonicalization & Command-Line Parsing
+//   [SECTION:IPC_CODEC] WM_COPYDATA Payload Encoding & Strict Decoding
+//   [SECTION:INSTANCE_LOCK] SingleInstanceLock RAII Mutex Guard
+//   [SECTION:WINDOW_FORWARDING] Cross-Process WM_COPYDATA Delivery & Discovery
+// @invariants
+//   - All payload bounds checks use subtraction/division against remaining size to avoid size_t overflow.
+//   - Decoders reject frames with trailing unconsumed bytes (offset != size).
+//   - Window enumeration excludes windows owned by the current process to prevent self-forwarding loops.
+// ============================================================================
+
 #include "single_instance.h"
 #include <algorithm>
 #include <cstring>
@@ -7,6 +25,11 @@
 namespace moying {
 namespace {
 
+// ----------------------------------------------------------------------------
+// [SECTION:INTERNAL_HELPERS] ASCII Flag Matching, Little-Endian I/O & Window Enumeration
+// ----------------------------------------------------------------------------
+
+// Locale-independent ASCII case-insensitive match for CLI option flags.
 bool equalsIgnoreCaseAscii(std::wstring_view a, std::wstring_view b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -42,6 +65,7 @@ struct EnumTargetContext {
     std::vector<HWND> windows;
 };
 
+// EnumWindows callback collecting top-level windows of className owned by other processes.
 BOOL CALLBACK enumPrimaryWindowsProc(HWND hwnd, LPARAM lParam) {
     auto* ctx = reinterpret_cast<EnumTargetContext*>(lParam);
     if (!ctx || !ctx->className || !IsWindow(hwnd)) return TRUE;
@@ -50,7 +74,7 @@ BOOL CALLBACK enumPrimaryWindowsProc(HWND hwnd, LPARAM lParam) {
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == 0 || pid == ctx->selfPid) return TRUE;
 
-    wchar_t cls[128] = {};
+    wchar_t cls[257] = {};
     const int len = GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
     if (len > 0 && wcscmp(cls, ctx->className) == 0) {
         ctx->windows.push_back(hwnd);
@@ -58,7 +82,11 @@ BOOL CALLBACK enumPrimaryWindowsProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-} // namespace
+}
+
+// ----------------------------------------------------------------------------
+// [SECTION:LAUNCH_ARGS] Path Canonicalization & Command-Line Parsing
+// ----------------------------------------------------------------------------
 
 std::wstring resolveLaunchFilePath(std::wstring_view rawPath, bool expandLongPath) {
     if (rawPath.empty()) return {};
@@ -76,6 +104,7 @@ std::wstring resolveLaunchFilePath(std::wstring_view rawPath, bool expandLongPat
         }
     }
 
+    // Fallback: GetLongPathNameW fails on non-existent files (e.g. new path on CLI); keep GetFullPathNameW result.
     if (expandLongPath) {
         const DWORD longNeeded = GetLongPathNameW(full.c_str(), nullptr, 0);
         if (longNeeded > 0) {
@@ -124,13 +153,18 @@ LaunchRequest parseLaunchArguments(
     return req;
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:IPC_CODEC] WM_COPYDATA Payload Encoding & Strict Decoding
+// ----------------------------------------------------------------------------
+
 std::vector<uint8_t> encodeOpenFilesPayload(const std::vector<std::wstring>& files) {
     std::vector<const std::wstring*> included;
     included.reserve(std::min<size_t>(files.size(), kMaxSingleInstanceFileCount));
 
-    size_t totalBytes = sizeof(uint32_t) * 2u; // version + fileCount
+    // Invariant: Reserve 8-byte header (version + count) and guard each entry against payload byte cap.
+    size_t totalBytes = sizeof(uint32_t) * 2u;
     for (const auto& path : files) {
-        if (path.empty()) continue;
+        if (path.empty() || path.find(L'\0') != std::wstring::npos) continue;
         if (included.size() >= kMaxSingleInstanceFileCount) break;
         if (path.size() > (kMaxSingleInstancePayloadBytes / sizeof(wchar_t))) continue;
         const size_t entryBytes = sizeof(uint32_t) + path.size() * sizeof(wchar_t);
@@ -174,24 +208,25 @@ bool decodeOpenFilesPayload(const void* data, size_t size, std::vector<std::wstr
 
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t charCount = 0;
-        if (!readU32Le(bytes, size, offset, charCount)) {
+        if (!readU32Le(bytes, size, offset, charCount) || charCount == 0) {
             return false;
         }
         const size_t remainingBytes = size - offset;
+        // Invariant: Divide remainingBytes instead of multiplying charCount to prevent integer overflow.
         if (charCount > remainingBytes / sizeof(wchar_t)) {
             return false;
         }
         const size_t byteLen = static_cast<size_t>(charCount) * sizeof(wchar_t);
         std::wstring path(charCount, L'\0');
-        if (byteLen > 0) {
-            std::memcpy(path.data(), bytes + offset, byteLen);
-            offset += byteLen;
+        std::memcpy(path.data(), bytes + offset, byteLen);
+        offset += byteLen;
+        if (path.find(L'\0') != std::wstring::npos) {
+            return false;
         }
-        if (!path.empty()) {
-            parsed.push_back(std::move(path));
-        }
+        parsed.push_back(std::move(path));
     }
 
+    // Invariant: Require exact byte consumption to reject truncated or trailing-garbage frames.
     if (offset != size) {
         return false;
     }
@@ -199,6 +234,10 @@ bool decodeOpenFilesPayload(const void* data, size_t size, std::vector<std::wstr
     outFiles = std::move(parsed);
     return true;
 }
+
+// ----------------------------------------------------------------------------
+// [SECTION:INSTANCE_LOCK] SingleInstanceLock RAII Mutex Guard
+// ----------------------------------------------------------------------------
 
 SingleInstanceLock::~SingleInstanceLock() {
     release();
@@ -225,10 +264,50 @@ bool SingleInstanceLock::acquire(const wchar_t* mutexName, DWORD timeoutMs) {
     release();
     if (!mutexName || mutexName[0] == L'\0') return false;
 
-    HANDLE handle = CreateMutexW(nullptr, FALSE, mutexName);
+    SECURITY_ATTRIBUTES sa{};
+    SECURITY_DESCRIPTOR sd{};
+    std::vector<uint8_t> aclStorage;
+    std::vector<uint8_t> tokenUserStorage;
+    bool hasSecurityAttrs = false;
+
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        DWORD needed = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+        if (needed > 0) {
+            tokenUserStorage.resize(needed);
+            if (GetTokenInformation(token, TokenUser, tokenUserStorage.data(), needed, &needed)) {
+                auto* tokenUser = reinterpret_cast<const TOKEN_USER*>(tokenUserStorage.data());
+                PSID userSid = tokenUser->User.Sid;
+                if (IsValidSid(userSid)) {
+                    const DWORD aclSize = static_cast<DWORD>(
+                        sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + GetLengthSid(userSid));
+                    aclStorage.resize(aclSize);
+                    auto* acl = reinterpret_cast<PACL>(aclStorage.data());
+                    if (InitializeAcl(acl, aclSize, ACL_REVISION) &&
+                        AddAccessAllowedAce(acl, ACL_REVISION, MUTEX_ALL_ACCESS, userSid) &&
+                        InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+                        SetSecurityDescriptorOwner(&sd, userSid, FALSE) &&
+                        SetSecurityDescriptorDacl(&sd, TRUE, acl, FALSE)) {
+                        sa.nLength = sizeof(sa);
+                        sa.lpSecurityDescriptor = &sd;
+                        sa.bInheritHandle = FALSE;
+                        hasSecurityAttrs = true;
+                    }
+                }
+            }
+        }
+        CloseHandle(token);
+    }
+
+    HANDLE handle = CreateMutexW(hasSecurityAttrs ? &sa : nullptr, FALSE, mutexName);
+    if (!handle && GetLastError() == ERROR_ACCESS_DENIED) {
+        handle = OpenMutexW(SYNCHRONIZE, FALSE, mutexName);
+    }
     if (!handle) return false;
 
     const DWORD wait = WaitForSingleObject(handle, timeoutMs);
+    // Win32: WAIT_ABANDONED occurs if a prior instance crashed while holding the mutex; ownership is still granted.
     if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
         mutex_ = handle;
         owned_ = true;
@@ -250,9 +329,14 @@ void SingleInstanceLock::release() {
     }
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:WINDOW_FORWARDING] Cross-Process WM_COPYDATA Delivery & Discovery
+// ----------------------------------------------------------------------------
+
 bool sendOpenFilesToWindow(HWND targetWindow, const std::vector<std::wstring>& files, DWORD timeoutMs) {
     if (!targetWindow || !IsWindow(targetWindow)) return false;
 
+    // Win32: Grant foreground permission before WM_COPYDATA so the existing window can activate itself.
     DWORD targetPid = 0;
     GetWindowThreadProcessId(targetWindow, &targetPid);
     if (targetPid != 0 && targetPid != GetCurrentProcessId()) {
@@ -267,6 +351,7 @@ bool sendOpenFilesToWindow(HWND targetWindow, const std::vector<std::wstring>& f
     cds.cbData = static_cast<DWORD>(payload.size());
     cds.lpData = payload.data();
 
+    // Win32: SMTO_ABORTIFHUNG | SMTO_BLOCK bounds wait time when a target window is unresponsive.
     DWORD_PTR result = 0;
     const LRESULT sent = SendMessageTimeoutW(
         targetWindow,
@@ -285,7 +370,7 @@ bool forwardLaunchToExistingInstance(
     DWORD timeoutMs) {
     if (!targetWindowClass || targetWindowClass[0] == L'\0') return false;
 
-    // 冷启动快路径：若系统中尚无任何同类名顶层窗口，跳过 EnumWindows 全桌面遍历
+    // Perf: Fast-path FindWindowW avoids full desktop EnumWindows when no instance is running yet.
     if (!FindWindowW(targetWindowClass, nullptr)) {
         return false;
     }
@@ -298,12 +383,12 @@ bool forwardLaunchToExistingInstance(
         return false;
     }
 
-    // 确认存在可转发的目标实例后，再按需展开 8.3 长路径，避免无已有实例时的冷启动建窗前磁盘元数据 I/O
+    // Invariant: Expand paths to long canonical form prior to IPC so the target deduplicates tabs accurately.
     std::vector<std::wstring> canonicalFiles;
     canonicalFiles.reserve(files.size());
     for (const auto& f : files) {
         if (!f.empty()) {
-            canonicalFiles.push_back(resolveLaunchFilePath(f, /*expandLongPath=*/true));
+            canonicalFiles.push_back(resolveLaunchFilePath(f, true));
         }
     }
 
@@ -315,4 +400,4 @@ bool forwardLaunchToExistingInstance(
     return false;
 }
 
-} // namespace moying
+}

@@ -1,5 +1,22 @@
-// 主题与配置模块：基于 OKLCH 感知色彩空间生成 Material You 动态色板，
-// 读取 Windows 系统外观/语言/默认字体，并负责应用设置的注册表持久化与旧版迁移。
+// ============================================================================
+// @file    src/theme.cpp
+// @module  core.theme
+// @layer   Core
+// @brief   OKLCH tonal palette synthesis, Windows theme/locale/font probes, and HKCU settings persistence.
+// @deps    theme.h, Win32 Registry & SystemParametersInfo (<windows.h>), STL (<algorithm>, <cmath>).
+// @exports Implements theme.h plus internal OKLCH color-space conversion and registry helpers.
+// @index
+//   [SECTION:OKLCH_COLOR_MATH] sRGB Transfer, OKLCH Conversion & Gamut-Clamped Tone Sampling
+//   [SECTION:REGISTRY_IO] HKCU DWORD & UTF-16 String Registry Helpers
+//   [SECTION:PRESETS_AND_SYSTEM] Accent Presets & Windows DWM/Theme/Locale/Font Probes
+//   [SECTION:PALETTE_GENERATION] sRGB Blending, Contrast & Material 3 Palette Synthesis
+//   [SECTION:SETTINGS_PERSISTENCE] Settings Load, Legacy Migration & Save
+// @invariants
+//   - toneColor preserves requested lightness L and hue H while binary-searching chroma into sRGB gamut.
+//   - Dark-mode neutral surfaces use zero chroma (pure gray) to prevent tinted casts on dark displays.
+//   - loadSettings clamps every persisted enum/number and migrates once from legacy HKCU\Software\Moying.
+// ============================================================================
+
 #include "theme.h"
 #include <algorithm>
 #include <cmath>
@@ -7,32 +24,36 @@
 namespace moying {
 namespace {
 
-// 当前注册表配置路径与历史旧版路径（用于在首次加载时平滑迁移旧配置）。
 constexpr wchar_t kSettingsRegKey[] = L"Software\\Edit Markdown";
 constexpr wchar_t kLegacySettingsRegKey[] = L"Software\\Moying";
+
+// ----------------------------------------------------------------------------
+// [SECTION:OKLCH_COLOR_MATH] sRGB Transfer, OKLCH Conversion & Gamut-Clamped Tone Sampling
+// ----------------------------------------------------------------------------
 
 float clamp01(float v) {
     return std::clamp(v, 0.0f, 1.0f);
 }
 
-// sRGB 与线性光空间之间的标准伽马编解码（IEC 61966-2-1 分段曲线）。
+// IEC 61966-2-1 sRGB to linear light transfer function.
 float srgbToLinear(float c) {
     return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
 }
 
+// IEC 61966-2-1 linear light to sRGB transfer function (clamped to [0, 1]).
 float linearToSrgb(float c) {
     c = clamp01(c);
     return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
 }
 
-// OKLCH 感知均匀色彩空间坐标：L 为亮度 [0,1]，C 为彩度，H 为色相角（弧度）。
+// Perceptual polar color in Bjorn Ottosson's OKLCH space (L in [0,1], C >= 0, H in radians).
 struct Oklch {
     float L;
     float C;
-    float H; // radians
+    float H;
 };
 
-// 将 sRGB COLORREF 经线性 RGB 与 LMS 锥体响应矩阵转换到 OKLCH 空间。
+// Converts sRGB COLORREF to OKLCH via linear sRGB -> LMS cube root -> OKLab -> polar (C, H).
 Oklch rgbToOklch(COLORREF color) {
     const float r = srgbToLinear(GetRValue(color) / 255.0f);
     const float g = srgbToLinear(GetGValue(color) / 255.0f);
@@ -51,7 +72,7 @@ Oklch rgbToOklch(COLORREF color) {
     return {L, C, H};
 }
 
-// 将 OKLCH 逆变换到线性 sRGB，并以微小浮点容差判断该色点是否落在 sRGB 可显示色域内。
+// Converts OKLCH to linear sRGB and checks whether all channels fall within [0, 1] (with 0.0005 tolerance).
 bool oklchInGamut(float L, float C, float H, float& outR, float& outG, float& outB) {
     const float a = C * std::cos(H);
     const float b = C * std::sin(H);
@@ -73,12 +94,12 @@ bool oklchInGamut(float L, float C, float H, float& outR, float& outG, float& ou
     return outR >= eps && outR <= hi && outG >= eps && outG <= hi && outB >= eps && outB <= hi;
 }
 
-// Convert Material tone (0..100) + OKLCH chroma & hue into sRGB COLORREF with smooth gamut clamping.
-// 在保持亮度 L 与色相 H 不变的前提下生成 sRGB 颜色；若目标彩度越界，则通过 14 次二分查找平滑收敛到色域边界，避免硬截断偏色。
+// Samples an OKLCH tone at lightness `tone01` and `hueRad`, binary-searching chroma down to fit sRGB gamut.
 COLORREF toneColor(float tone01, float targetC, float hueRad) {
     const float L = clamp01(tone01);
     float r = 0.0f, g = 0.0f, b = 0.0f;
     if (!oklchInGamut(L, targetC, hueRad, r, g, b)) {
+        // Invariant: Preserve L and H while halving chroma 14 times (~1/16384 precision) into sRGB gamut.
         float lo = 0.0f;
         float hi = targetC;
         for (int iter = 0; iter < 14; ++iter) {
@@ -101,7 +122,10 @@ COLORREF toneColor(float tone01, float targetC, float hueRad) {
     return RGB(toByte(r), toByte(g), toByte(b));
 }
 
-// 注册表 DWORD 与字符串安全读写辅助（读取字符串时自动剔除末尾多余的 NUL 终止符）。
+// ----------------------------------------------------------------------------
+// [SECTION:REGISTRY_IO] HKCU DWORD & UTF-16 String Registry Helpers
+// ----------------------------------------------------------------------------
+
 DWORD readRegDword(HKEY key, const wchar_t* name, DWORD fallback) {
     DWORD value = fallback;
     DWORD size = sizeof(value);
@@ -124,14 +148,29 @@ std::wstring readRegString(HKEY key, const wchar_t* name) {
         (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t)) {
         return {};
     }
-    std::wstring buf(bytes / sizeof(wchar_t), L'\0');
-    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(buf.data()), &bytes) != ERROR_SUCCESS) {
+    const size_t capChars = (bytes + sizeof(wchar_t) - 1) / sizeof(wchar_t);
+    std::wstring buf(capChars, L'\0');
+    DWORD bufBytes = static_cast<DWORD>(capChars * sizeof(wchar_t));
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(buf.data()), &bufBytes) != ERROR_SUCCESS) {
         return {};
     }
+    buf.resize(std::min<size_t>(capChars, bufBytes / sizeof(wchar_t)));
     while (!buf.empty() && buf.back() == L'\0') {
         buf.pop_back();
     }
     return buf;
+}
+
+bool hasPersistedSettingsValues(HKEY key) {
+    static constexpr const wchar_t* kProbeNames[] = {
+        L"ThemeMode", L"FontSizePt", L"WordWrap", L"AccentIndex", L"LanguageMode", L"ViewMode"
+    };
+    for (const wchar_t* name : kProbeNames) {
+        if (RegQueryValueExW(key, name, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void writeRegString(HKEY key, const wchar_t* name, const std::wstring& value) {
@@ -139,7 +178,11 @@ void writeRegString(HKEY key, const wchar_t* name, const std::wstring& value) {
     RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()), bytes);
 }
 
-} // namespace
+}
+
+// ----------------------------------------------------------------------------
+// [SECTION:PRESETS_AND_SYSTEM] Accent Presets & Windows DWM/Theme/Locale/Font Probes
+// ----------------------------------------------------------------------------
 
 const std::array<AccentPreset, kAccentPresetCount>& accentPresets() {
     static const std::array<AccentPreset, kAccentPresetCount> kPresets = {{
@@ -160,7 +203,6 @@ const wchar_t* accentPresetName(const AccentPreset& preset, UiLanguage lang) {
         : preset.name;
 }
 
-// 读取 Windows DWM 系统主题强调色，忽略无效值以及纯黑/纯白并回退至默认经典蓝。
 COLORREF readSystemAccent() {
     DWORD value = 0;
     DWORD size = sizeof(value);
@@ -169,11 +211,12 @@ COLORREF readSystemAccent() {
         RegQueryValueExW(key, L"AccentColor", nullptr, nullptr, reinterpret_cast<BYTE*>(&value), &size);
         RegCloseKey(key);
     }
+    // Win32: DWM AccentColor is stored as 0xAABBGGRR; GetR/G/BValue extracts RGB and drops the alpha byte.
+    // Fallback: Reject missing, pure black, or pure white system accents so palette synthesis retains hue.
     const COLORREF raw = value ? RGB(GetRValue(value), GetGValue(value), GetBValue(value)) : RGB(26, 115, 232);
     return (raw == RGB(0, 0, 0) || raw == RGB(255, 255, 255)) ? RGB(26, 115, 232) : raw;
 }
 
-// 从 Windows 个性化注册表 AppsUseLightTheme 读取应用深色模式状态（0 表示深色）。
 bool readSystemDarkMode() {
     DWORD value = 1;
     DWORD size = sizeof(value);
@@ -186,7 +229,6 @@ bool readSystemDarkMode() {
     return value == 0;
 }
 
-// 检测系统界面语言（优先查 UI 语言 ID，回退检查区域名 "zh" 前缀），用于自动切换中英文 UI。
 UiLanguage readSystemLanguage() {
     const LANGID uiLang = GetUserDefaultUILanguage();
     if (uiLang != 0) {
@@ -207,8 +249,6 @@ UiLanguage resolveUiLanguage(LanguageMode mode) {
     return readSystemLanguage();
 }
 
-// 获取系统默认 UI 字体族：优先取非客户区消息字体，其次回退 DEFAULT_GUI_FONT，
-// 并追踪注册表 FontSubstitutes 最多两跳（剥离 ",charset" 后缀），使 DirectWrite/Scintilla 与 GDI 保持一致。
 std::wstring readSystemDefaultFontFamily() {
     std::wstring face;
     NONCLIENTMETRICSW ncm{};
@@ -226,7 +266,7 @@ std::wstring readSystemDefaultFontFamily() {
         }
     }
     if (!face.empty()) {
-        // Resolve Windows FontSubstitutes so DirectWrite/Scintilla match GDI when system fonts are substituted.
+        // Win32: Follow up to 2 FontSubstitutes aliases (e.g. "MS Shell Dlg 2") and strip any ",charset" suffix.
         HKEY key = nullptr;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                 L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
@@ -264,7 +304,10 @@ std::wstring readSystemDefaultLocaleName() {
     return L"en-US";
 }
 
-// 在 sRGB 空间对基色与覆盖色按不透明度 alpha 做线性混合。
+// ----------------------------------------------------------------------------
+// [SECTION:PALETTE_GENERATION] sRGB Blending, Contrast & Material 3 Palette Synthesis
+// ----------------------------------------------------------------------------
+
 COLORREF blendColor(COLORREF base, COLORREF overlay, float alpha) {
     const float a = clamp01(alpha);
     const auto mix = [a](BYTE b, BYTE o) -> BYTE {
@@ -275,25 +318,24 @@ COLORREF blendColor(COLORREF base, COLORREF overlay, float alpha) {
         mix(GetBValue(base), GetBValue(overlay)));
 }
 
-// 按 BT.601 感知亮度挑选可读前景色（亮背景返回深灰，暗背景返回纯白）。
 COLORREF contrastTextOn(COLORREF bg) {
     const float luma = (0.299f * GetRValue(bg) + 0.587f * GetGValue(bg) + 0.114f * GetBValue(bg)) / 255.0f;
     return luma > 0.58f ? RGB(26, 28, 30) : RGB(255, 255, 255);
 }
 
-// 基于 Material You TonalSpot 算法从单一主题种子色推导完整明暗调色板：
-// 低彩度灰色种子自动回退默认蓝色相；由主色相派生低彩度次色、+60° 和谐三色及微染主色的中性阶梯。
 MaterialPalette buildMaterialPalette(COLORREF seed, bool dark) {
     MaterialPalette p{};
     p.dark = dark;
     p.seed = seed;
 
     const Oklch base = rgbToOklch(seed);
+    // Invariant: Near-achromatic seeds (C < 0.025) fall back to a default blue hue (4.46 rad);
+    // tertiary hue rotates +60 degrees (pi/3 rad) from primary.
     const bool nearGray = base.C < 0.025f;
-    const float primaryHue = nearGray ? 4.46f : base.H; // fallback to Pixel Blue hue (~255 deg)
+    const float primaryHue = nearGray ? 4.46f : base.H;
     const float primaryC = nearGray ? 0.14f : std::clamp(base.C, 0.11f, 0.19f);
     const float secondaryC = std::clamp(primaryC * 0.34f, 0.032f, 0.052f);
-    const float tertiaryHue = primaryHue + 1.04719755f; // +60 deg harmonious TonalSpot shift
+    const float tertiaryHue = primaryHue + 1.04719755f;
     const float tertiaryC = std::clamp(primaryC * 0.72f, 0.08f, 0.145f);
     const float neutralC = nearGray ? 0.006f : 0.011f;
     const float neutralVarC = nearGray ? 0.012f : 0.022f;
@@ -335,12 +377,10 @@ MaterialPalette buildMaterialPalette(COLORREF seed, bool dark) {
         p.errorContainer = RGB(249, 222, 220);
         p.onErrorContainer = RGB(65, 14, 11);
 
-        // Editorial workspace surface layering (Light)
         p.canvasBg = p.surfaceContainer;
         p.cardBg = p.surfaceContainerLowest;
         p.railBg = p.surfaceContainer;
         p.toolbarBg = p.surfaceContainerLow;
-        // Browser-style top tab strip: noticeably tinted darker than pure-white workspace card so active tab pops cleanly
         p.tabBarBg = toneColor(0.895f, neutralVarC * 1.15f, primaryHue);
         p.tabActiveBg = p.cardBg;
         p.tabHoverBg = blendColor(p.tabBarBg, p.cardBg, 0.42f);
@@ -373,7 +413,7 @@ MaterialPalette buildMaterialPalette(COLORREF seed, bool dark) {
         p.tertiaryContainer = toneColor(0.35f, tertiaryC * 0.72f, tertiaryHue);
         p.onTertiaryContainer = toneColor(0.93f, tertiaryC * 0.35f, tertiaryHue);
 
-        // Dark mode: pure neutral achromatic gray surfaces (zero theme hue tint) while keeping chromatic accents
+        // Invariant: Dark-mode surfaces intentionally use zero chroma (pure gray) to avoid color casts.
         p.surface = toneColor(0.165f, 0.0f, 0.0f);
         p.surfaceContainerLowest = toneColor(0.135f, 0.0f, 0.0f);
         p.surfaceContainerLow = toneColor(0.205f, 0.0f, 0.0f);
@@ -395,12 +435,10 @@ MaterialPalette buildMaterialPalette(COLORREF seed, bool dark) {
         p.errorContainer = RGB(140, 29, 24);
         p.onErrorContainer = RGB(249, 222, 220);
 
-        // Editorial workspace surface layering (Dark)
         p.canvasBg = p.surface;
         p.cardBg = p.surfaceContainerLow;
         p.railBg = p.surface;
         p.toolbarBg = p.surfaceContainer;
-        // Browser-style top tab strip: deep pure-neutral obsidian strip darker than dark workspace card
         p.tabBarBg = toneColor(0.115f, 0.0f, 0.0f);
         p.tabActiveBg = p.cardBg;
         p.tabHoverBg = blendColor(p.tabBarBg, p.onSurface, 0.085f);
@@ -435,17 +473,25 @@ MaterialPalette buildPaletteForSettings(const AppSettings& settings) {
     return buildMaterialPalette(seed, dark);
 }
 
-// 从注册表加载应用设置：优先读取新键 Software\Edit Markdown；若尚不存在则回退读取
-// 旧版遗留键 Software\Moying 并在加载后立即写回新键完成自动迁移，同时钳制各字段合法范围。
+// ----------------------------------------------------------------------------
+// [SECTION:SETTINGS_PERSISTENCE] Settings Load, Legacy Migration & Save
+// ----------------------------------------------------------------------------
+
 AppSettings loadSettings() {
     AppSettings s{};
     HKEY key = nullptr;
     bool migratedFromLegacy = false;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsRegKey, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, kLegacySettingsRegKey, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+    // Fallback: Migrate from legacy HKCU\Software\Moying if HKCU\Software\Edit Markdown has no actual setting values yet.
+    const bool hasNewKey = (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsRegKey, 0, KEY_READ, &key) == ERROR_SUCCESS);
+    if (!hasNewKey || !hasPersistedSettingsValues(key)) {
+        HKEY legacyKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kLegacySettingsRegKey, 0, KEY_READ, &legacyKey) == ERROR_SUCCESS) {
+            if (key) RegCloseKey(key);
+            key = legacyKey;
+            migratedFromLegacy = true;
+        } else if (!hasNewKey) {
             return s;
         }
-        migratedFromLegacy = true;
     }
     s.wordWrap = readRegDword(key, L"WordWrap", 1) != 0;
     s.syncScroll = readRegDword(key, L"SyncScroll", 1) != 0;
@@ -481,7 +527,6 @@ AppSettings loadSettings() {
     return s;
 }
 
-// 将当前应用设置（视图、主题、字号、分栏比例及四类字体配置）持久化到当前用户注册表。
 void saveSettings(const AppSettings& settings) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsRegKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) !=
@@ -508,4 +553,4 @@ void saveSettings(const AppSettings& settings) {
     RegCloseKey(key);
 }
 
-} // namespace moying
+}

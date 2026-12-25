@@ -1,15 +1,25 @@
-// ===========================================================================
-// 多语言代码语法高亮词法引擎与调色板
-//
-// 职责：
-// 1. 语言画像与别名归一化（LangProfile / normalizeCodeLang / displayCodeLang）：
-//    覆盖 30+ 常见编程语言、标记语言、配置文件与图表 DSL，集中描述注释语法、
-//    字符串形态、变量/预处理特性与词表。
-// 2. 分语族词法状态机：提供通用编程语族、Diff、LaTeX、HTML/XML、CSS、
-//    YAML/TOML/INI 以及 Mindmap/Flowchart 专用分词器，并自动合并相邻同类片段。
-// 3. 编码偏移转换与主题配色：提供 UTF-8 字节偏移到 UTF-16 码元偏移的线性映射
-//    （供 DirectWrite 渲染），以及 VS Code Dark+/Light+ 调色板定义。
-// ===========================================================================
+// ============================================================================
+// @file    src/syntax.cpp
+// @module  parser.syntax
+// @layer   Parser
+// @brief   Implements multi-language code tokenization, language normalization, VS Code palettes, and UTF-8-to-UTF-16 span mapping.
+// @deps    syntax.h, document.h (toWide), Win32 RGB macro, STL (<algorithm>, <array>, <cctype>, <cstring>)
+// @exports vscodeCodePalette, normalizeCodeLang, displayCodeLang, isMathFenceLang, tokenizeCode, tokenizeCodeForUtf16
+// @index
+//   [SECTION:CORE_TYPES_AND_UTF8_UTILS] Core Profile Types, WordList, and UTF-8 Helpers
+//   [SECTION:LANGUAGE_PROFILES] Language Profiles and Sorted Word Tables
+//   [SECTION:TOKEN_BUILDER_AND_LITERAL_SCANNERS] Token Coalescer, String Escape/Interpolation, and Number Scanners
+//   [SECTION:LEXER_DIFF_AND_LATEX] Diff and LaTeX Lexers
+//   [SECTION:LEXER_MARKUP_AND_CSS] HTML/XML Markup and CSS Lexers
+//   [SECTION:LEXER_YAML_TOML_INI] YAML, TOML, and INI Config Lexer
+//   [SECTION:LEXER_GENERAL] General C-Like, Script, JSX, and Shell Lexer
+//   [SECTION:LEXER_MARKDOWN_AND_DIAGRAM] Markdown Snippet and Diagram/Mindmap Lexers
+//   [SECTION:PUBLIC_API_AND_UTF16_MAPPING] VS Code Palettes, Language Registry, Dispatch, and UTF-16 Offset Mapping
+// @invariants
+//   - Every WordList backing array MUST be strictly lexicographically sorted (enforced via static_assert(isStrictlySorted(...))) for std::binary_search.
+//   - All internal lexers operate strictly in UTF-8 byte offsets and emit non-decreasing, coalesced spans via TokenBuilder; invalid UTF-8 bytes advance by 1 byte so loops always terminate.
+//   - tokenizeCodeForUtf16 assumes monotonic UTF-8 byte spans from tokenizeCode and converts them in one O(N) pass (1-3 byte UTF-8 -> 1 UTF-16 unit; 4-byte UTF-8 -> 2 surrogate units).
+// ============================================================================
 
 #include "syntax.h"
 #include "document.h"
@@ -21,32 +31,32 @@
 namespace moying {
 namespace {
 
-// ---------------------------------------------------------------------------
-// 语言家族定义、语言画像（LangProfile）与词表辅助
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:CORE_TYPES_AND_UTF8_UTILS] Core Profile Types, WordList, and UTF-8 Helpers
+// ----------------------------------------------------------------------------
 
-// 词法分发语族：决定选用哪一套专用分词器或通用状态机
 enum class LangFamily {
     PlainText,
-    CLike,       // C, C++, Objective-C, Java, C#, Kotlin, Swift, Scala, Dart, Zig, PHP, Protobuf
+    CLike,
     Python,
-    JsTs,        // JS, TS, JSX, TSX
+    JsTs,
     Rust,
     Go,
     Json,
-    Markup,      // HTML, XML, SVG, Vue, Svelte
-    Css,         // CSS, SCSS, Less
-    Shell,       // Bash, sh, zsh, PowerShell, Batch, Ruby, Perl
+    Markup,
+    Css,
+    Shell,
     Sql,
     YamlTomlIni,
-    CMakeMake,   // CMake, Makefile, Dockerfile
+    CMakeMake,
     Diff,
     Latex,
     Markdown,
     Mindmap,
-    Generic,     // Lua, R, GraphQL, fallback
+    Generic,
 };
 
+// Non-owning sorted view over a static keyword table; requires strictly sorted entries for binary_search.
 struct WordList {
     const std::string_view* data = nullptr;
     size_t size = 0;
@@ -74,7 +84,7 @@ constexpr bool isStrictlySorted(const std::array<std::string_view, N>& a) {
     return true;
 }
 
-// 单种语言的词法特性开关与关键字/控制流/类型/常量词表
+// Declarative lexical feature flags and keyword tables consumed by tokenizeGeneral and tokenizeYamlTomlIni.
 struct LangProfile {
     LangFamily family = LangFamily::Generic;
     bool caseInsensitive = false;
@@ -140,6 +150,8 @@ size_t utf8CharLenAt(std::string_view s, size_t i) {
     return 1;
 }
 
+// Decodes one UTF-8 code point at s[i], rejecting overlong encodings, UTF-16 surrogates,
+// and values > U+10FFFF (returning U+FFFD with outLen=1 so callers always make forward progress).
 uint32_t decodeUtf8At(std::string_view s, size_t i, size_t& outLen) {
     if (i >= s.size()) {
         outLen = 0;
@@ -182,17 +194,17 @@ bool isUnicodeIdentStart(uint32_t cp) {
     if ((cp >= 0x00C0u && cp <= 0x02AFu) && cp != 0x00D7u && cp != 0x00F7u) return true;
     if (cp >= 0x0370u && cp <= 0x052Fu && cp != 0x037Eu && cp != 0x0387u) return true;
     if (cp >= 0x0590u && cp <= 0x1EFFu) return true;
-    if (cp >= 0x3041u && cp <= 0x3096u) return true; // Hiragana
-    if (cp >= 0x30A1u && cp <= 0x30FAu) return true; // Katakana
-    if (cp >= 0x30FCu && cp <= 0x31BFu) return true; // Katakana/Bopomofo/Hangul compat
+    if (cp >= 0x3041u && cp <= 0x3096u) return true;
+    if (cp >= 0x30A1u && cp <= 0x30FAu) return true;
+    if (cp >= 0x30FCu && cp <= 0x31BFu) return true;
     if (cp >= 0x31F0u && cp <= 0x31FFu) return true;
-    if (cp >= 0x3400u && cp <= 0x4DBFu) return true; // CJK Ext A
-    if (cp >= 0x4E00u && cp <= 0x9FFFu) return true; // CJK Unified
-    if (cp >= 0xAC00u && cp <= 0xD7AFu) return true; // Hangul Syllables
-    if (cp >= 0xF900u && cp <= 0xFAFFu) return true; // CJK Compat
+    if (cp >= 0x3400u && cp <= 0x4DBFu) return true;
+    if (cp >= 0x4E00u && cp <= 0x9FFFu) return true;
+    if (cp >= 0xAC00u && cp <= 0xD7AFu) return true;
+    if (cp >= 0xF900u && cp <= 0xFAFFu) return true;
     if ((cp >= 0xFF21u && cp <= 0xFF3Au) || (cp >= 0xFF41u && cp <= 0xFF5Au) ||
-        (cp >= 0xFF66u && cp <= 0xFF9Fu)) return true; // Fullwidth ASCII letters / halfwidth katakana
-    if (cp >= 0x20000u && cp <= 0x2FA1Fu) return true; // CJK Ext B+
+        (cp >= 0xFF66u && cp <= 0xFF9Fu)) return true;
+    if (cp >= 0x20000u && cp <= 0x2FA1Fu) return true;
     return false;
 }
 
@@ -228,7 +240,6 @@ size_t identContLen(std::string_view s, size_t i) {
     return isUnicodeIdentCont(cp) ? len : 0;
 }
 
-// 启发式判定全大写宏/常量名（至少 2 字符且包含大写字母，仅由大写、数字与下划线组成）
 bool isAllCapsConstant(std::string_view s) {
     if (s.size() < 2) return false;
     bool hasUpper = false;
@@ -240,7 +251,6 @@ bool isAllCapsConstant(std::string_view s) {
     return hasUpper;
 }
 
-// 启发式判定大驼峰类型名（首字母大写且后续至少含一个小写字母）
 bool isPascalCaseType(std::string_view s) {
     if (s.size() < 2) return false;
     if (!(s[0] >= 'A' && s[0] <= 'Z')) return false;
@@ -256,7 +266,7 @@ bool endsWith(std::string_view s, std::string_view suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-// 词表查询：在不区分大小写模式下使用栈缓冲转小写，避免词法热路径堆分配
+// Case-insensitive lookups lowercase into a 64-byte stack buffer (words > 64 bytes cannot match).
 bool lookupWord(WordList list, std::string_view word, bool ci) {
     if (list.empty()) return false;
     if (!ci) return list.contains(word);
@@ -266,7 +276,12 @@ bool lookupWord(WordList list, std::string_view word, bool ci) {
     return list.contains(std::string_view(buf, word.size()));
 }
 
-// 根据归一化语言标识返回对应的静态只读 LangProfile（零堆分配词表）
+// ----------------------------------------------------------------------------
+// [SECTION:LANGUAGE_PROFILES] Language Profiles and Sorted Word Tables
+// ----------------------------------------------------------------------------
+
+// Returns the process-lifetime LangProfile for a canonical language ID from normalizeCodeLang.
+// Unknown IDs fall back to kGeneric so unrecognized fences still receive baseline highlighting.
 const LangProfile& getProfile(const std::string& lang) {
     static const LangProfile kPlain = [] {
         LangProfile p;
@@ -1123,11 +1138,12 @@ const LangProfile& getProfile(const std::string& lang) {
     return kGeneric;
 }
 
-// ---------------------------------------------------------------------------
-// 词法片段构建器与通用字面量（转义字符串、数值）扫描辅助
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:TOKEN_BUILDER_AND_LITERAL_SCANNERS] Token Coalescer, String Escape/Interpolation, and Number Scanners
+// ----------------------------------------------------------------------------
 
-// 紧凑型 Token 收集器：自动合并类型相同且字节区间首尾相接的连续片段，减少渲染段数
+// Accumulates UTF-8 byte spans, coalescing adjacent identical CodeTokens and shifting all
+// emitted spans by baseOffset_ so embedded sub-lexers (HTML script/style, JSX) relocate cleanly.
 class TokenBuilder {
 public:
     explicit TokenBuilder(size_t baseOffset = 0) : baseOffset_(baseOffset) {}
@@ -1159,8 +1175,8 @@ private:
     std::vector<CodeTokenSpan> spans_;
 };
 
-// Scans forward past a balanced `${...}` or Python `{...}` expression, respecting nested
-// braces, single/double quotes (with escapes), nested backticks, and // /* */ comments.
+// Finds the matching '}' for a template/format interpolation starting at openBracePos,
+// skipping quoted strings, optional comments, and nested backtick templates (capped at depthGuard < 16).
 size_t findMatchingInterpBrace(
     std::string_view code,
     size_t openBracePos,
@@ -1223,8 +1239,8 @@ size_t findMatchingInterpBrace(
     return std::string_view::npos;
 }
 
-// Emits string literal content with VS Code Escape highlighting for \n, \uXXXX, etc.
-// 细粒度输出字符串内容：拆分反斜杠/反引号/双引号转义、JS/Shell ${...} 模板插值及 Python/C# {...}
+// Splits a pre-delimited string literal [start, end) into String, Escape, and interpolation
+// spans (handling backslash escapes, ${...}, {...}, PowerShell backticks, and SQL/PS doubled quotes).
 void emitStringWithEscapes(
     TokenBuilder& out,
     std::string_view code,
@@ -1334,7 +1350,7 @@ void emitStringWithEscapes(
     if (seg < end) out.push(seg, end - seg, CodeToken::String);
 }
 
-// 扫描数值字面量：支持 0x/0b/0o 进制、下划线/单引号分隔符、小数、科学计数法及语言后缀或 CSS 单位
+// Scans hex/binary/octal/decimal/scientific numeric literals with optional type or CSS unit suffix.
 size_t scanNumber(std::string_view code, size_t pos, bool allowCssUnits) {
     const size_t n = code.size();
     size_t i = pos;
@@ -1371,7 +1387,6 @@ size_t scanNumber(std::string_view code, size_t pos, bool allowCssUnits) {
             if (u > i && u - i <= 4) i = u;
         }
     } else {
-        // Language numeric suffixes: u, l, ll, ull, f, d, i32, u64, f64, n, j
         size_t u = i;
         while (u < n && (isAlpha(code[u]) || isDigit(code[u]))) ++u;
         if (u > i && u - i <= 5) i = u;
@@ -1379,11 +1394,11 @@ size_t scanNumber(std::string_view code, size_t pos, bool allowCssUnits) {
     return i;
 }
 
-// ---------------------------------------------------------------------------
-// 专用语族分词器（Diff / LaTeX / Markup / CSS / YAML-TOML-INI）
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:LEXER_DIFF_AND_LATEX] Diff and LaTeX Lexers
+// ----------------------------------------------------------------------------
 
-// Diff/Patch 按行前缀分类（@@ 区块头、+++/--- 文件头、+/- 增删行）
+// Line-oriented unified diff lexer mapping @@ hunks, file headers, and +/- lines to CodeTokens.
 void tokenizeDiff(std::string_view code, TokenBuilder& out) {
     const size_t n = code.size();
     for (size_t i = 0; i < n;) {
@@ -1402,8 +1417,8 @@ void tokenizeDiff(std::string_view code, TokenBuilder& out) {
     }
 }
 
-// LaTeX 源码分词：识别 % 注释、\begin/\end 环境名、结构/样式指令、普通 \命令、转义/换行符、
-// 分组括号、数学运算符、纯数字字面量及 \text{...} 文本块（避免把 2x 误吃成带后缀数字）
+// LaTeX lexer shared by latex/math fences and markdown.cpp math spans: distinguishes control vs
+// general commands, types {arg} after \begin/\end/\color/\textcolor, and keeps \text/\mbox bodies Plain.
 void tokenizeLatex(std::string_view code, TokenBuilder& out) {
     static constexpr auto kCtrlCmdSorted = makeWordArray(
         "Big", "Bigg", "Biggl", "Biggm", "Biggr", "Bigl", "Bigm", "Bigr",
@@ -1452,7 +1467,6 @@ void tokenizeLatex(std::string_view code, TokenBuilder& out) {
                 out.push(i, j - i, isCtrl ? CodeToken::Control : CodeToken::Keyword);
                 i = j;
 
-                // Highlight `{envName}` after \begin / \end and `{colorName}` after \color / \textcolor as Type
                 if (cmd == "begin" || cmd == "end" || cmd == "color" || cmd == "textcolor") {
                     size_t ws = i;
                     while (ws < n && (code[ws] == ' ' || code[ws] == '\t')) ++ws;
@@ -1477,7 +1491,6 @@ void tokenizeLatex(std::string_view code, TokenBuilder& out) {
                     continue;
                 }
 
-                // Keep literal prose inside \text{...} / \textrm{...} / \mbox{...} cleanly Plain
                 if (kRawTextCmds.contains(cmd)) {
                     size_t ws = i;
                     while (ws < n && (code[ws] == ' ' || code[ws] == '\t')) ++ws;
@@ -1490,8 +1503,9 @@ void tokenizeLatex(std::string_view code, TokenBuilder& out) {
                         while (k < n && braceDepth > 0) {
                             if (code[k] == '\\' && k + 1 < n) {
                                 if (k > segStart) out.push(segStart, k - segStart, CodeToken::Plain);
-                                out.push(k, 2, CodeToken::Escape);
-                                k += 2;
+                                const size_t escEnd = stepEscapedChar(code, k, n);
+                                out.push(k, escEnd - k, CodeToken::Escape);
+                                k = escEnd;
                                 segStart = k;
                                 continue;
                             }
@@ -1508,7 +1522,7 @@ void tokenizeLatex(std::string_view code, TokenBuilder& out) {
                                 }
                                 ++k;
                             } else {
-                                ++k;
+                                k += utf8CharLenAt(code, k);
                             }
                         }
                         if (braceDepth > 0 && k > segStart) {
@@ -1521,8 +1535,9 @@ void tokenizeLatex(std::string_view code, TokenBuilder& out) {
                 continue;
             }
             if (i + 1 < n) {
-                out.push(i, 2, CodeToken::Escape);
-                i += 2;
+                const size_t escEnd = stepEscapedChar(code, i, n);
+                out.push(i, escEnd - i, CodeToken::Escape);
+                i = escEnd;
                 continue;
             }
             out.push(i, 1, CodeToken::Escape);
@@ -1552,14 +1567,18 @@ void tokenizeLatex(std::string_view code, TokenBuilder& out) {
             i = j;
             continue;
         }
-        out.push(i, 1, CodeToken::Plain);
-        ++i;
+        const size_t step = utf8CharLenAt(code, i);
+        out.push(i, step, CodeToken::Plain);
+        i += step;
     }
 }
 
-// HTML/XML/SVG 分词：识别注释、CDATA、开闭标签名、属性名/属性值与 &entity; 实体
+// ----------------------------------------------------------------------------
+// [SECTION:LEXER_MARKUP_AND_CSS] HTML/XML Markup and CSS Lexers
+// ----------------------------------------------------------------------------
+
 void tokenizeCss(std::string_view code, TokenBuilder& out);
-void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBuilder& out);
+void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBuilder& out, int recursionDepth = 0);
 
 bool asciiEqualsIgnoreCase(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
@@ -1583,6 +1602,8 @@ size_t findClosingRawHtmlTag(std::string_view code, size_t from, std::string_vie
     return std::string_view::npos;
 }
 
+// Scans HTML/XML/Vue/Svelte tags, attributes, comments, CDATA, and entities; delegates non-empty
+// <script> and <style> raw bodies to tokenizeGeneral("javascript") and tokenizeCss with base offsets.
 void tokenizeMarkup(std::string_view code, TokenBuilder& out) {
     const size_t n = code.size();
     for (size_t i = 0; i < n;) {
@@ -1616,7 +1637,6 @@ void tokenizeMarkup(std::string_view code, TokenBuilder& out) {
             const std::string_view tagName = code.substr(tagStart, j - tagStart);
             if (!tagName.empty()) out.push(tagStart, tagName.size(), CodeToken::Tag);
 
-            // Scan tag attributes until '>'
             bool selfClosing = false;
             bool closedTag = false;
             while (j < n) {
@@ -1695,7 +1715,10 @@ void tokenizeMarkup(std::string_view code, TokenBuilder& out) {
     }
 }
 
-bool cssSelectorPrecedesBrace(std::string_view code, size_t start) {
+// Lookahead distinguishing nested CSS/SCSS selectors ("foo {") from property declarations ("k: v;")
+// inside a block by scanning until '{' while rejecting ';' / '}' or ':' followed by whitespace.
+// Also outputs the statement boundary offset so tokenizeCss can cache the decision until ';', '{', or '}'.
+bool cssSelectorPrecedesBrace(std::string_view code, size_t start, size_t& outBoundary) {
     const size_t n = code.size();
     bool sawColonSpace = false;
     for (size_t k = start; k < n; ++k) {
@@ -1704,38 +1727,55 @@ bool cssSelectorPrecedesBrace(std::string_view code, size_t start) {
             const char q = ch;
             ++k;
             while (k < n && code[k] != q) {
-                if (code[k] == '\\' && k + 1 < n) k = stepEscapedChar(code, k, n) - 1;
-                else k += utf8CharLenAt(code, k) - 1;
+                if (code[k] == '\\' && k + 1 < n) k = stepEscapedChar(code, k, n);
+                else k += utf8CharLenAt(code, k);
             }
             continue;
         }
         if (ch == '/' && k + 1 < n && code[k + 1] == '*') {
             size_t end = code.find("*/", k + 2);
-            if (end == std::string_view::npos) return false;
+            if (end == std::string_view::npos) {
+                outBoundary = n;
+                return false;
+            }
             k = end + 1;
             continue;
         }
         if (ch == '/' && k + 1 < n && code[k + 1] == '/') {
             size_t eol = code.find('\n', k + 2);
-            if (eol == std::string_view::npos) return false;
+            if (eol == std::string_view::npos) {
+                outBoundary = n;
+                return false;
+            }
             k = eol;
             continue;
         }
-        if (ch == ';' || ch == '}') return false;
-        if (ch == '{') return !sawColonSpace;
+        if (ch == ';' || ch == '}') {
+            outBoundary = k;
+            return false;
+        }
+        if (ch == '{') {
+            outBoundary = k;
+            return !sawColonSpace;
+        }
         if (ch == ':' && k + 1 < n && (code[k + 1] == ' ' || code[k + 1] == '\t')) {
             sawColonSpace = true;
         }
     }
+    outBoundary = n;
     return false;
 }
 
-// CSS/SCSS/Less 分词：通过 braceDepth 区分声明块外的选择器（Tag/伪类）与块内的属性/色值/自定义变量
+// CSS/SCSS/LESS lexer tracking block braces, parens, and url(...) nesting (urlParenDepth prevents
+// "http://" inside url(...) from being treated as a // line comment).
 void tokenizeCss(std::string_view code, TokenBuilder& out) {
     const size_t n = code.size();
     int braceDepth = 0;
     int parenDepth = 0;
     int urlParenDepth = 0;
+    bool hasCachedSelector = false;
+    bool cachedSelectorVal = false;
+    size_t cachedSelectorEnd = 0;
     for (size_t i = 0; i < n;) {
         const char c = code[i];
         if (c == '/' && i + 1 < n && code[i + 1] == '*') {
@@ -1781,12 +1821,14 @@ void tokenizeCss(std::string_view code, TokenBuilder& out) {
         }
         if (c == '{') {
             ++braceDepth;
+            hasCachedSelector = false;
             out.push(i, 1, CodeToken::Operator);
             ++i;
             continue;
         }
         if (c == '}') {
             if (braceDepth > 0) --braceDepth;
+            hasCachedSelector = false;
             out.push(i, 1, CodeToken::Operator);
             ++i;
             continue;
@@ -1809,8 +1851,18 @@ void tokenizeCss(std::string_view code, TokenBuilder& out) {
             i = j;
             continue;
         }
-        const bool isSelectorHere =
-            (parenDepth == 0) && (braceDepth == 0 || cssSelectorPrecedesBrace(code, i));
+        bool isSelectorHere = false;
+        if (parenDepth == 0) {
+            if (braceDepth == 0) {
+                isSelectorHere = true;
+            } else {
+                if (!hasCachedSelector || i >= cachedSelectorEnd) {
+                    cachedSelectorVal = cssSelectorPrecedesBrace(code, i, cachedSelectorEnd);
+                    hasCachedSelector = true;
+                }
+                isSelectorHere = cachedSelectorVal;
+            }
+        }
         if (c == '#' && i + 1 < n && isHexDigit(code[i + 1]) && braceDepth > 0 && !isSelectorHere) {
             size_t j = i + 1;
             while (j < n && isHexDigit(code[j])) ++j;
@@ -1891,6 +1943,11 @@ void tokenizeCss(std::string_view code, TokenBuilder& out) {
     }
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:LEXER_YAML_TOML_INI] YAML, TOML, and INI Config Lexer
+// ----------------------------------------------------------------------------
+
+// Returns true if the rest of a YAML line starts a literal/folded block scalar ('|' or '>').
 bool yamlRemainderIsBlockScalar(std::string_view code, size_t from, size_t lineEnd) {
     size_t p = from;
     while (p < lineEnd && (code[p] == ' ' || code[p] == '\t')) ++p;
@@ -1901,7 +1958,8 @@ bool yamlRemainderIsBlockScalar(std::string_view code, size_t from, size_t lineE
     return p == lineEnd || code[p] == '#';
 }
 
-// YAML / TOML / INI 逐行分词：识别节头 [section]、文档分隔线、列表短横线、键值分隔符及值侧标量
+// Line-aware config lexer for YAML (block scalars, flow-mapping keys, ---/... markers),
+// TOML (table headers and multi-line triple-quoted strings), and INI ([section] and ';' comments).
 void tokenizeYamlTomlIni(std::string_view code, const LangProfile& profile, TokenBuilder& out) {
     const size_t n = code.size();
     bool inYamlBlockScalar = false;
@@ -2001,7 +2059,6 @@ void tokenizeYamlTomlIni(std::string_view code, const LangProfile& profile, Toke
                         yamlBlockFromRoot = (keyAnchorIndent == 0 && !hadDash);
                     }
                 }
-                // Detect key before ':' (YAML) or '=' (TOML/INI)
                 const char sep = profile.isYaml ? ':' : '=';
                 size_t sepPos = std::string_view::npos;
                 bool inQ = false;
@@ -2036,7 +2093,6 @@ void tokenizeYamlTomlIni(std::string_view code, const LangProfile& profile, Toke
             }
         }
 
-        // Tokenize value remainder on line
         while (i < lineEnd) {
             const char c = code[i];
             if ((profile.hashLineComment && c == '#' && (i == lineStart || code[i - 1] == ' ' || code[i - 1] == '\t')) ||
@@ -2152,9 +2208,9 @@ void tokenizeYamlTomlIni(std::string_view code, const LangProfile& profile, Toke
     }
 }
 
-// ---------------------------------------------------------------------------
-// 通用编程语言词法状态机与图表 DSL 分词器
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:LEXER_GENERAL] General C-Like, Script, JSX, and Shell Lexer
+// ----------------------------------------------------------------------------
 
 bool isValidCppRawDelimChar(char ch) {
     return ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\v' && ch != '\f' &&
@@ -2216,6 +2272,8 @@ size_t scanJsTemplateLiteral(std::string_view code, size_t openPos, size_t limit
     return limit;
 }
 
+// Speculatively validates a complete JSX/TSX opening tag (<Tag<T> attr="v" {expr} />) before
+// emitting tag tokens, preventing comparison operators like "a < b" from being misparsed as JSX.
 bool matchJsxOpenTag(std::string_view code, size_t ltPos, size_t& outTagStart, size_t& outTagEnd,
                      size_t& outGenericEnd, size_t& outCloseGtPos, bool& outSelfClose) {
     const size_t n = code.size();
@@ -2320,9 +2378,6 @@ bool matchJsxOpenTag(std::string_view code, size_t ltPos, size_t& outTagStart, s
     return false;
 }
 
-// 通用编程语族单遍词法状态机：
-// 维护行首状态、成员访问（./->）、类型/函数声明后继上下文及正则字面量允许标志，
-// 统一覆盖 C/C++、Java/C#、Python、JS/TS/JSX、Rust、Go、JSON、Shell/PowerShell/Batch、SQL、CMake 等语言。
 bool matchLuaLongBracket(std::string_view code, size_t pos, size_t& outEnd) {
     const size_t n = code.size();
     if (pos >= n || code[pos] != '[') return false;
@@ -2338,7 +2393,11 @@ bool matchLuaLongBracket(std::string_view code, size_t pos, size_t& outEnd) {
     return true;
 }
 
-void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBuilder& out) {
+// Profile-driven lexer serving C-like, Python, JS/TS/JSX, Rust, Go, JSON, Shell, SQL, CMake/Make,
+// Lua/R/GraphQL, and Generic families. Tracks expression state (regexCanFollow) and declaration
+// context (prevWasTypeDecl/prevWasFuncDecl/prevWasStmtBoundary) for accurate disambiguation.
+void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBuilder& out, int recursionDepth) {
+    constexpr int kMaxJsxRecursionDepth = 32;
     const size_t n = code.size();
     bool atLineStart = true;
     bool lineIndentedTab = false;
@@ -2370,7 +2429,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // Batch REM / :: comments
         if (profile.isBatch && atLineStart) {
             if (c == ':' && i + 1 < n && code[i + 1] == ':') {
                 size_t eol = code.find('\n', i);
@@ -2389,7 +2447,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Block comments /* ... */ (also PowerShell <# ... #> and Lua --[[ ... ]])
         if (profile.blockCommentSlashStar && c == '/' && i + 1 < n && code[i + 1] == '*') {
             size_t end = code.find("*/", i + 2);
             end = (end == std::string_view::npos) ? n : end + 2;
@@ -2416,7 +2473,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Line comments
         if ((profile.slashLineComment && c == '/' && i + 1 < n && code[i + 1] == '/') ||
             (profile.hashLineComment && c == '#') ||
             (profile.dashLineComment && c == '-' && i + 1 < n && code[i + 1] == '-') ||
@@ -2429,7 +2485,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // Lua long bracket strings [[ ... ]] / [=[ ... ]=]
         if (profile.isLua && c == '[') {
             size_t end = 0;
             if (matchLuaLongBracket(code, i, end)) {
@@ -2441,7 +2496,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Makefile target rules (`target: deps`, skipping indented recipe lines and `:=` assignments)
         if (profile.isMakefile && atLineStart && !lineIndentedTab && c != '.') {
             size_t tEnd = i;
             while (tEnd < n && (isIdentChar(code[tEnd]) || std::strchr("./-%", code[tEnd]) != nullptr)) ++tEnd;
@@ -2478,7 +2532,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Rust attributes #[...] or #![...]
         if (profile.family == LangFamily::Rust && c == '#' && i + 1 < n &&
             (code[i + 1] == '[' || (code[i + 1] == '!' && i + 2 < n && code[i + 2] == '['))) {
             size_t j = i + (code[i + 1] == '!' ? 3 : 2);
@@ -2495,7 +2548,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // C/C++/C# preprocessor directives (#include, #define, #pragma, etc.)
         if (profile.preprocessorHash && c == '#' && atLineStart) {
             size_t j = i + 1;
             while (j < n && (code[j] == ' ' || code[j] == '\t')) ++j;
@@ -2523,7 +2575,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // C# raw/verbatim/interpolated strings (@"...", $"...", $@"...", @$"...", $"""...""", """...""")
         if (profile.csharpStrings) {
             size_t pfxEnd = i;
             bool isDollar = false;
@@ -2592,7 +2643,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Java/C# triple-double-quoted strings ("""...""")
         if (profile.tripleDoubleQuoteString && c == '"' && i + 2 < n && code[i + 1] == '"' && code[i + 2] == '"') {
             size_t qCount = 3;
             while (i + qCount < n && code[i + qCount] == '"') ++qCount;
@@ -2620,7 +2670,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // Objective-C @"..." NSString literal
         if (profile.objcAtString && c == '@' && i + 1 < n && code[i + 1] == '"') {
             size_t j = i + 2;
             while (j < n && code[j] != '\n') {
@@ -2638,7 +2687,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // Decorators / Annotations (@decorator, @Override)
         if (profile.decoratorAt && c == '@') {
             if (const size_t slen = identStartLen(code, i + 1); slen > 0) {
                 size_t j = i + 1 + slen;
@@ -2655,7 +2703,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // C++ raw string literals R"delim(...)delim" (with optional u8/u/U/L prefix)
         if (profile.cppRawString) {
             size_t rPos = std::string_view::npos;
             if (c == 'R' && i + 1 < n && code[i + 1] == '"') rPos = i;
@@ -2688,7 +2735,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
                 }
             }
 
-            // C++ encoding-prefixed normal strings/chars: u8"...", u"...", U"...", L"...", u8'...'
             size_t quotePos = std::string_view::npos;
             if (code.compare(i, 2, "u8") == 0 && i + 2 < n && (code[i + 2] == '"' || code[i + 2] == '\'')) {
                 quotePos = i + 2;
@@ -2714,7 +2760,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Rust raw/byte strings: r"...", r#"..."#, br"...", br#"..."#, b"...", b'...', cr"...", c"..."
         if (profile.family == LangFamily::Rust) {
             size_t pfxEnd = std::string_view::npos;
             if (c == 'r') pfxEnd = i + 1;
@@ -2755,7 +2800,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Python string prefixes (r"...", f"...", b"...", u"...", fr"...")
         if (profile.family == LangFamily::Python &&
             (c == 'r' || c == 'R' || c == 'f' || c == 'F' || c == 'b' || c == 'B' || c == 'u' || c == 'U')) {
             size_t pfxEnd = i + 1;
@@ -2780,7 +2824,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Triple-quoted strings (Python)
         if (profile.tripleQuoteString && (c == '"' || c == '\'') &&
             i + 2 < n && code[i + 1] == c && code[i + 2] == c) {
             size_t j = i + 3;
@@ -2801,7 +2844,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // Backtick strings / nested JS template literals
         if (profile.backtickString && c == '`') {
             size_t j = i + 1;
             if (profile.family == LangFamily::JsTs) {
@@ -2826,7 +2868,8 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // Double/single-quoted strings (note: Rust lifetimes vs UTF-8 char literals, Shell/PowerShell/Batch quoting)
+        // Rust single-quote disambiguation: escaped char literal, single-codepoint char literal,
+        // or fallback to 'lifetime annotation (highlighted as Type).
         if (c == '"' || (c == '\'' && profile.singleQuoteString)) {
             if (c == '\'' && profile.family == LangFamily::Rust) {
                 if (i + 1 < n && code[i + 1] == '\\') {
@@ -2902,7 +2945,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
                 j += utf8CharLenAt(code, j);
             }
 
-            // JSON property keys: `"key" :`
             if (profile.family == LangFamily::Json && q == '"') {
                 size_t k = j;
                 while (k < n && (code[k] == ' ' || code[k] == '\t' || code[k] == '\r' || code[k] == '\n')) ++k;
@@ -2934,7 +2976,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // JS/TS regex literal `/pattern/flags`
         if (profile.regexSlash && regexCanFollow && c == '/' && i + 1 < n && code[i + 1] != '/' && code[i + 1] != '*') {
             size_t j = i + 1;
             bool inBracket = false;
@@ -2961,7 +3002,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Shell / CMake / PowerShell / Makefile variables ($var, ${var}, $(VAR), $1, %VAR%)
         if (profile.dollarVariables && c == '$') {
             if (profile.isMakefile && i + 1 < n && (code[i + 1] == '(' || code[i + 1] == '{')) {
                 const char openBr = code[i + 1];
@@ -3022,7 +3062,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Shell CLI flags (--flag, -f)
         if (profile.family == LangFamily::Shell && c == '-' && i + 1 < n &&
             (isAlpha(code[i + 1]) || code[i + 1] == '-') &&
             (i == 0 || code[i - 1] == ' ' || code[i - 1] == '\t')) {
@@ -3039,8 +3078,7 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // JSX tag opener (<Component<T> attr=...> or <div> or </div>)
-        if (profile.isJsx && c == '<' && i + 1 < n) {
+        if (profile.isJsx && recursionDepth < kMaxJsxRecursionDepth && c == '<' && i + 1 < n) {
             if (code[i + 1] == '/' && i + 2 < n && isAlpha(code[i + 2])) {
                 size_t tagEnd = i + 3;
                 while (tagEnd < n) {
@@ -3070,7 +3108,7 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
                     out.push(tagEnd, 1, CodeToken::Operator);
                     if (genEnd - 1 > tagEnd + 1) {
                         TokenBuilder sub(tagEnd + 1);
-                        tokenizeGeneral(code.substr(tagEnd + 1, (genEnd - 1) - (tagEnd + 1)), profile, sub);
+                        tokenizeGeneral(code.substr(tagEnd + 1, (genEnd - 1) - (tagEnd + 1)), profile, sub, recursionDepth + 1);
                         out.appendFrom(sub.take());
                     }
                     out.push(genEnd - 1, 1, CodeToken::Operator);
@@ -3089,7 +3127,7 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
                         if (closeBrace != std::string_view::npos) {
                             if (closeBrace > p + 1) {
                                 TokenBuilder sub(p + 1);
-                                tokenizeGeneral(code.substr(p + 1, closeBrace - (p + 1)), profile, sub);
+                                tokenizeGeneral(code.substr(p + 1, closeBrace - (p + 1)), profile, sub, recursionDepth + 1);
                                 out.appendFrom(sub.take());
                             }
                             out.push(closeBrace, 1, CodeToken::Operator);
@@ -3148,7 +3186,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
         }
 
-        // Numbers
         if (isDigit(c) || (c == '.' && i + 1 < n && isDigit(code[i + 1]))) {
             size_t j = scanNumber(code, i, false);
             out.push(i, j - i, CodeToken::Number);
@@ -3163,7 +3200,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // Identifiers, keywords, types, functions, constants
         if (const size_t idStartLen = identStartLen(code, i); idStartLen > 0) {
             size_t j = i + idStartLen;
             while (j < n) {
@@ -3173,15 +3209,12 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             }
             const std::string_view word = code.substr(i, j - i);
 
-            // Lookahead past spaces for '(' or '::' or '!' (Rust macro)
             size_t k = j;
             while (k < n && (code[k] == ' ' || code[k] == '\t')) ++k;
             const bool followedByParen = (k < n && code[k] == '(');
             const bool followedByScope = (j + 1 < n && code[j] == ':' && code[j + 1] == ':');
             const bool isRustMacro = (profile.family == LangFamily::Rust && j < n && code[j] == '!');
 
-            // 按优先级与上下文启发式归类标识符：
-            // Rust 宏 -> 控制流/关键字/常量/内置类型 -> 声明后继或函数调用 -> 作用域/大驼峰/_t 类型 -> 全大写常量 -> 变量
             CodeToken tok = CodeToken::Plain;
             if (isRustMacro) {
                 tok = CodeToken::Function;
@@ -3205,12 +3238,14 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             } else if (prevWasDotOrArrow) {
                 tok = CodeToken::Variable;
             } else if (profile.isPowerShell && word.find('-') != std::string_view::npos) {
-                tok = CodeToken::Function; // PowerShell Verb-Noun cmdlets
+                tok = CodeToken::Function;
             } else {
                 tok = CodeToken::Variable;
             }
 
             out.push(i, j - i, tok);
+            // Scope TypeScript's contextual "type" keyword to statement/export boundaries so
+            // property or variable identifiers named "type" do not trigger Type styling on the next word.
             const bool allowJsTsTypeKeyword =
                 (profile.family != LangFamily::JsTs) || prevWasStmtBoundary || prevWasExportOrDeclare;
             prevWasDotOrArrow = false;
@@ -3227,7 +3262,6 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
             continue;
         }
 
-        // Operators and punctuation
         atLineStart = false;
         prevWasExportOrDeclare = false;
         if (c == '.' || (c == '-' && i + 1 < n && code[i + 1] == '>')) {
@@ -3281,8 +3315,11 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
     }
 }
 
-// 思维导图与流程图代码块分词（mindmap / markmap / mermaid / flowchart）：
-// 高亮 %% 注释、Markdown 标题/列表/任务复选框、图结构关键字、箭头、|标签| 及形状定界符
+// ----------------------------------------------------------------------------
+// [SECTION:LEXER_MARKDOWN_AND_DIAGRAM] Markdown Snippet and Diagram/Mindmap Lexers
+// ----------------------------------------------------------------------------
+
+// Lightweight highlighter for nested ```markdown fenced snippets (avoids recursing into markdown.cpp).
 void tokenizeMarkdownSnippet(std::string_view code, TokenBuilder& out) {
     const size_t n = code.size();
     for (size_t pos = 0; pos < n;) {
@@ -3372,6 +3409,8 @@ bool isMindmapKeyword(std::string_view word) {
     return WordList(kWords).contains(word);
 }
 
+// Highlights Mermaid, flowchart, mindmap, and markmap fences (comments, list bullets, tasks,
+// directed arrows, edge |labels|, diagram keywords, and node shape delimiters).
 void tokenizeMindmap(std::string_view code, TokenBuilder& out) {
     const size_t n = code.size();
     for (size_t pos = 0; pos < n;) {
@@ -3385,17 +3424,13 @@ void tokenizeMindmap(std::string_view code, TokenBuilder& out) {
             ++i;
         }
         if (i < lineEnd) {
-            // Mermaid comment `%% ...`
             if (i + 1 < lineEnd && code[i] == '%' && code[i + 1] == '%') {
                 out.push(i, lineEnd - i, CodeToken::Comment);
             } else if (code[i] == '#') {
-                // Markdown heading node inside mindmap/markmap
                 out.push(i, lineEnd - i, CodeToken::Keyword);
             } else if (i + 1 < lineEnd && code[i] == ':' && code[i + 1] == ':') {
-                // Mermaid directive `::icon(...)` or `:::class`
                 out.push(i, lineEnd - i, CodeToken::Attribute);
             } else {
-                // Check leading Mermaid header keyword or list bullet `-` / `*` / `+` / `1.`
                 size_t cur = i;
                 if ((code[cur] == '-' || code[cur] == '*' || code[cur] == '+') &&
                     cur + 1 < lineEnd && (code[cur + 1] == ' ' || code[cur + 1] == '\t')) {
@@ -3417,7 +3452,6 @@ void tokenizeMindmap(std::string_view code, TokenBuilder& out) {
                     }
                 }
 
-                // Highlight Mermaid comments, keywords, shape delimiters, flowchart arrows, pipe labels & quoted strings
                 while (cur < lineEnd) {
                     const char ch = code[cur];
                     if (ch == '%' && cur + 1 < lineEnd && code[cur + 1] == '%') {
@@ -3509,17 +3543,15 @@ void tokenizeMindmap(std::string_view code, TokenBuilder& out) {
     }
 }
 
-} // namespace
+}
 
-// ---------------------------------------------------------------------------
-// 对外接口：VS Code 配色表、语言归一化、分词入口与 UTF-16 偏移转换
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:PUBLIC_API_AND_UTF16_MAPPING] VS Code Palettes, Language Registry, Dispatch, and UTF-16 Offset Mapping
+// ----------------------------------------------------------------------------
 
-// 返回与 VS Code Dark+ / Light+ Modern 对齐的语法高亮调色板
 VsCodePalette vscodeCodePalette(bool dark) {
     VsCodePalette p{};
     if (dark) {
-        // VS Code Dark+ Modern
         p.bg = RGB(0x1E, 0x1E, 0x1E);
         p.headerBg = RGB(0x25, 0x25, 0x26);
         p.border = RGB(0x38, 0x38, 0x3C);
@@ -3541,7 +3573,6 @@ VsCodePalette vscodeCodePalette(bool dark) {
         p.tokens[static_cast<size_t>(CodeToken::Attribute)] = RGB(0x9C, 0xDC, 0xFE);
         p.tokens[static_cast<size_t>(CodeToken::Regex)] = RGB(0xD1, 0x69, 0x69);
     } else {
-        // VS Code Light+ Modern
         p.bg = RGB(0xF6, 0xF8, 0xFA);
         p.headerBg = RGB(0xED, 0xF1, 0xF5);
         p.border = RGB(0xD8, 0xDE, 0xE4);
@@ -3566,9 +3597,7 @@ VsCodePalette vscodeCodePalette(bool dark) {
     return p;
 }
 
-// 将围栏代码块的原始 info 字符串归一化为内部标准语言标识（用于词法分发与图表识别）
 std::string normalizeCodeLang(std::string_view lang) {
-    // Extract first whitespace-delimited token and lowercase
     size_t start = 0;
     while (start < lang.size() && (lang[start] == ' ' || lang[start] == '\t')) ++start;
     size_t end = start;
@@ -3632,7 +3661,6 @@ std::string normalizeCodeLang(std::string_view lang) {
     return l;
 }
 
-// 将语言标识映射为代码块标题栏展示名称
 std::wstring displayCodeLang(std::string_view lang) {
     const std::string norm = normalizeCodeLang(lang);
     if (norm.empty()) return L"Code";
@@ -3692,7 +3720,6 @@ bool isMathFenceLang(std::string_view lang) {
     return normalizeCodeLang(lang) == "math";
 }
 
-// 对 UTF-8 代码文本按语族执行词法高亮，返回 UTF-8 字节坐标的 token 区间列表
 std::vector<CodeTokenSpan> tokenizeCode(std::string_view code, std::string_view lang) {
     if (code.empty()) return {};
     const std::string norm = normalizeCodeLang(lang);
@@ -3731,7 +3758,8 @@ std::vector<CodeTokenSpan> tokenizeCode(std::string_view code, std::string_view 
     return out.take();
 }
 
-// 执行词法高亮并将 token 区间从 UTF-8 字节偏移精确转换为 UTF-16 码元偏移（流式 O(1) 额外内存）
+// Perf: single-pass O(N) monotonic byte-to-UTF-16 cursor over utf8Code, relying on tokenizeCode
+// emitting spans in non-decreasing UTF-8 byte order (4-byte UTF-8 -> 2 UTF-16 surrogate units).
 std::vector<CodeTokenSpan> tokenizeCodeForUtf16(std::string_view utf8Code, std::string_view lang) {
     auto byteSpans = tokenizeCode(utf8Code, lang);
     if (byteSpans.empty()) return {};
@@ -3741,26 +3769,11 @@ std::vector<CodeTokenSpan> tokenizeCodeForUtf16(std::string_view utf8Code, std::
     auto advanceTo = [&](size_t targetByte) {
         if (targetByte > utf8Code.size()) targetByte = utf8Code.size();
         while (bytePos < targetByte) {
-            const auto c = static_cast<unsigned char>(utf8Code[bytePos]);
-            size_t len = 1;
-            uint32_t units = 1;
-            if (c < 0x80) {
-                len = 1;
-                units = 1;
-            } else if ((c & 0xE0) == 0xC0) {
-                len = 2;
-                units = 1;
-            } else if ((c & 0xF0) == 0xE0) {
-                len = 3;
-                units = 1;
-            } else if ((c & 0xF8) == 0xF0) {
-                len = 4;
-                units = 2;
-            }
-            if (bytePos + len > utf8Code.size()) len = utf8Code.size() - bytePos;
-            if (bytePos + len > targetByte) break;
+            size_t len = 0;
+            const uint32_t cp = decodeUtf8At(utf8Code, bytePos, len);
+            if (len == 0 || bytePos + len > targetByte) break;
             bytePos += len;
-            u16Pos += units;
+            u16Pos += (cp >= 0x10000u) ? 2u : 1u;
         }
         return u16Pos;
     };
@@ -3779,4 +3792,4 @@ std::vector<CodeTokenSpan> tokenizeCodeForUtf16(std::string_view utf8Code, std::
     return out;
 }
 
-} // namespace moying
+}

@@ -1,5 +1,17 @@
+// ============================================================================
+// @file    src/pixel_dialog.h
+// @module  ui.pixel_dialog
+// @layer   UI
+// @brief   Public API for custom frameless Material You modal confirmation dialogs and popup context menus.
+// @deps    <windows.h>, pixel_draw.h, theme.h, C++ STL
+// @exports DialogChoice, PixelDialogSpec, showPixelDialog, PixelMenuItem, showPixelMenu
+// @invariants
+//   - Must be called on the UI thread with an active px::GraphicsSession; blocks in a nested Win32 message loop until dismissed.
+//   - All std::wstring_view labels/messages must remain valid until the blocking call returns.
+//   - PixelMenuItem with id == 0 denotes a horizontal separator; showPixelMenu returns 0 on cancellation or empty items.
+// ============================================================================
+
 #pragma once
-// Pixel 风格自绘模态弹窗与右键上下文菜单模块。
 #include <windows.h>
 #include <string_view>
 #include <vector>
@@ -8,40 +20,40 @@
 
 namespace moying {
 
-// 模态对话框按钮返回选择
+// Outcome returned by showPixelDialog() corresponding to the activated action button or dismissal.
 enum class DialogChoice {
     Primary,
     Secondary,
     Cancel,
 };
 
-// 模态对话框内容与按钮配置
+// Content and action button configuration for a frameless modal dialog (empty label omits that button).
 struct PixelDialogSpec {
     std::wstring_view title;
     std::wstring_view body;
     px::Icon icon = px::Icon::Info;
     std::wstring_view primaryLabel = L"\u786E\u5B9A";
-    std::wstring_view secondaryLabel = {}; // optional (e.g. "不保存")
-    std::wstring_view cancelLabel = {};    // optional (e.g. "取消")
-    bool dangerPrimary = false;
+    std::wstring_view secondaryLabel = {};
+    std::wstring_view cancelLabel = {};
+    bool dangerPrimary = false; // Uses errorContainer styling for badge and primary button when true.
 };
 
-// 显示居中的自绘模态对话框并阻塞等待用户选择
+// Displays a blocking frameless modal dialog centered over owner (or primary work area when owner is null).
+// Returns DialogChoice::Cancel on Escape, close, WM_QUIT, or window creation failure.
 DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalette& palette, const PixelDialogSpec& spec);
 
-// 弹出菜单条目定义（id 为 0 表示分隔线）
+// Entry in a custom themed popup menu; id == 0 renders a non-interactive horizontal separator row.
 struct PixelMenuItem {
-    UINT id = 0; // 0 = separator
+    UINT id = 0;                // Non-zero command ID returned on activation; 0 = separator sentinel.
     std::wstring_view label;
-    std::wstring_view shortcut;
+    std::wstring_view shortcut; // Optional right-aligned accelerator hint text.
     bool enabled = true;
     px::Icon icon = px::Icon::None;
 };
 
-// 在指定屏幕坐标处显示连续圆角上下文菜单，返回选中的条目 ID（取消则返回 0）
-// Displays a Material You / Apple continuous-corner popup context menu at screen coordinates.
-// Returns the selected item's id, or 0 if cancelled.
+// Displays a blocking themed popup menu anchored at physical screen coordinates (screenX, screenY),
+// clamped to the nearest monitor's work area. Returns chosen item id, or 0 if dismissed without selection.
 UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palette,
     int screenX, int screenY, const std::vector<PixelMenuItem>& items);
 
-} // namespace moying
+}

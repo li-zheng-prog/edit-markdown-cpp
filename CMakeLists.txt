@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(EditMarkdown VERSION 2.4.0 LANGUAGES C CXX RC)
+project(EditMarkdown VERSION 2.5.0 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Edit Markdown requires an x64 Windows toolchain.")
@@ -34,6 +34,7 @@ if(MSVC)
   target_compile_options(EditMarkdown PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;$<$<CONFIG:Release>:/Gw;/Gy;/GL>>)
   target_link_libraries(EditMarkdown PRIVATE delayimp.lib)
   target_link_options(EditMarkdown PRIVATE /MANIFEST:NO
+    /DEPENDENTLOADFLAG:0x800
     $<$<CONFIG:Release>:/OPT:REF;/OPT:ICF;/LTCG>
     /DELAYLOAD:gdiplus.dll /DELAYLOAD:windowscodecs.dll /DELAYLOAD:uxtheme.dll)
 elseif(MINGW)
@@ -52,7 +53,8 @@ elseif(MINGW)
   if(_gcc_specs MATCHES "\\*endfile:\r?\n([^\r\n]+)")
     string(REPLACE "%{!shared:%:if-exists(default-manifest.o%s)}" "" _endfile "${CMAKE_MATCH_1}")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/no-default-manifest.specs" "*endfile:\n${_endfile}\n\n")
-    target_link_options(EditMarkdown PRIVATE "-specs=no-default-manifest.specs")
+    file(RELATIVE_PATH _no_manifest_spec "${CMAKE_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/no-default-manifest.specs")
+    target_link_options(EditMarkdown PRIVATE "-specs=${_no_manifest_spec}")
   endif()
 endif()
 

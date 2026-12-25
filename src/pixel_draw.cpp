@@ -1,12 +1,25 @@
 // ============================================================================
-// pixel_draw.cpp —— UI 像素与矢量混合绘制基础库（GDI / GDI+）
-// ----------------------------------------------------------------------------
-// 职责概览：
-// 1. 管理 GDI+ 会话生命周期、临时双缓冲（DoubleBuffer）与可复用 32bpp 离屏
-//    DIB 缓冲（CachedBuffer，支持预乘 Alpha 以便与 Acrylic 亚克力窗口合成）。
-// 2. 封装连续曲率圆角（Apple Squircle）路径生成、卡片/浮层柔和投影与基础几何绘制。
-// 3. 提供全局中英混排 UI 字体管理、Alpha 感知文本光栅化与文本宽度测量。
-// 4. 提供应用内统一风格的矢量图标与自绘控件（按钮、FAB、开关、分段控制、色盘等）。
+// @file    src/pixel_draw.cpp
+// @module  ui.pixel_draw
+// @layer   UI
+// @brief   GDI/GDI+ rendering backend implementing offscreen 32bpp buffers, squircles, vector icons, mixed-script text, and Material You controls.
+// @deps    pixel_draw.h, apple_corners.h, fonts.h, theme.h, Win32 GDI/GDI+ (<gdiplus.h>), optional SSE2 (<emmintrin.h>)
+// @exports GraphicsSession, DoubleBuffer, CachedBuffer, ScopedClip, font/DPI helpers, shape/icon/text/control primitives
+// @index
+//   [SECTION:INTERNAL_PATH_AND_PIXEL] GDI+ Path Builders, Active Context State, and Premultiplied Pixel Math
+//   [SECTION:INTERNAL_SCRATCH_AND_FONTS] Alpha Text Scratch Surface, ScopedGraphics, and Mixed-Script Font Engine
+//   [SECTION:SESSION_AND_DOUBLE_BUFFER] GDI+ Session Lifecycle and Transient DoubleBuffer
+//   [SECTION:CACHED_BUFFER_LIFECYCLE] CachedBuffer Allocation, Context Stack, and Direct Buffer Ops
+//   [SECTION:CACHED_BUFFER_COMPOSITING] CachedBuffer SSE2 Alpha Compositing, Presentation, and ScopedClip
+//   [SECTION:FONTS_AND_DPI] Global UI Font Resolution and DPI Scaling Helpers
+//   [SECTION:SHAPE_AND_SURFACE_PRIMITIVES] Solid, Squircle, Tab, Card, and Elevated Surface Primitives
+//   [SECTION:VECTOR_ICONS] Procedural 24px Vector Icon Rasterizer
+//   [SECTION:TEXT_RENDERING] Alpha-Aware Text Rasterization and Mixed-Script Measurement
+//   [SECTION:MATERIAL_CONTROLS] Material You Buttons, FAB, Switch, Segmented Control, Swatch, and Snackbar
+// @invariants
+//   - Thread-local active CachedBuffer state (t_activeDc/t_activeGraphics/t_activeBuffer) is stack-managed by CachedBuffer::begin() and deactivateContext().
+//   - Direct CPU writes to CachedBuffer::bits_ require GdiFlush(), no arbitrary HRGN clip (fastPixelDirect_), and t_activeClipDepth == 0.
+//   - Alpha-aware surfaces store top-down 32bpp premultiplied BGRA; GDI text and solid fills are routed through alpha-preserving paths whenever t_activeAlphaAware is set.
 // ============================================================================
 
 #include "pixel_draw.h"
@@ -25,6 +38,7 @@
 #include <string>
 #include <unordered_map>
 
+// Win32: <gdiplus.h> relies on unqualified min/max even when NOMINMAX is defined.
 namespace Gdiplus {
 using std::max;
 using std::min;
@@ -32,13 +46,18 @@ using std::min;
 #include <gdiplus.h>
 
 namespace moying::px {
+
+// ----------------------------------------------------------------------------
+// [SECTION:INTERNAL_PATH_AND_PIXEL] GDI+ Path Builders, Active Context State, and Premultiplied Pixel Math
+// ----------------------------------------------------------------------------
+
 namespace {
 
 Gdiplus::Color toGdip(COLORREF c, BYTE alpha = 255) {
     return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
 }
 
-// 将连续曲率圆角矩形（Apple Squircle）的直线与三次贝塞尔段写入 GDI+ 路径
+// Appends a uniform-radius Apple continuous squircle contour into a GDI+ GraphicsPath.
 void buildRoundRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r,
                         bool roundTL = true, bool roundTR = true, bool roundBR = true, bool roundBL = true) {
     if (w <= 0.0f || h <= 0.0f) return;
@@ -67,7 +86,6 @@ void buildRoundRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, 
         });
 }
 
-// 支持独立四角半径的 Apple 连续曲率圆角矩形路径
 void buildRoundRectRadiiPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h,
                              float rTL, float rTR, float rBR, float rBL) {
     if (w <= 0.0f || h <= 0.0f) return;
@@ -95,8 +113,7 @@ void buildRoundRectRadiiPath(Gdiplus::GraphicsPath& path, float x, float y, floa
         });
 }
 
-// 仅生成单个连续曲率圆角对应的楔形填充区域，用于配合大卡片内部 GDI 快速十字填充，
-// 避免对整张卡片执行昂贵的 GDI+ 全区域扫描转换
+// Appends a closed corner wedge (curve + inner box overlap) used by drawCard's fast-cross decomposition.
 template <typename MapFn>
 void addCornerWedge(Gdiplus::GraphicsPath& path, const apple::CornerSpec& cs, float overlap, MapFn&& mapFn) {
     auto toPt = [&](apple::Point2F p) {
@@ -143,14 +160,16 @@ void setupQuality(Gdiplus::Graphics& g) {
     g.SetCompositingQuality(Gdiplus::CompositingQualityDefault);
 }
 
-// 线程局部活跃缓冲上下文：CachedBuffer::begin 期间记录当前绑定的 DC、复用 Graphics、预乘 Alpha 标志及缓冲指针
+// Invariant: Thread-local active CachedBuffer context lets stateless px::* draw functions reuse
+// the bound Gdiplus::Graphics and detect alphaAware/direct-DIB eligibility without API plumbing.
+// Nested ScopedClip increments t_activeClipDepth to inhibit unclipped direct pixel writes.
 thread_local HDC t_activeDc = nullptr;
 thread_local Gdiplus::Graphics* t_activeGraphics = nullptr;
 thread_local bool t_activeAlphaAware = false;
 thread_local CachedBuffer* t_activeBuffer = nullptr;
 thread_local int t_activeClipDepth = 0;
 
-// 精确 32bpp B8G8R8A8 预乘 Alpha 缩放与 Porter-Duff SRC_OVER 像素合成辅助（纯用户态 SWAR，零溢出）
+// Perf: Exact integer (c * a + 128) / 255 rounding via ((t + (t >> 8)) >> 8) for 8-bit premultiplied BGRA pixels.
 inline uint32_t scalePremulPixel(uint32_t px, uint32_t a) {
     uint32_t rb = (px & 0x00FF00FFu) * a + 0x00800080u;
     rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
@@ -180,7 +199,6 @@ inline uint32_t blendPremulOverPixel(uint32_t s, uint32_t d, uint32_t invSa) {
 }
 
 #if MOYING_HAS_SSE2
-// 16-bit 无符号精确 round(v * a / 255)，在 0..255 范围内无溢出：max = 255*255+128+254 = 65407 <= 65535
 inline __m128i sse2MulDiv255(__m128i v16, __m128i a16) {
     const __m128i bias = _mm_set1_epi16(128);
     const __m128i t = _mm_add_epi16(_mm_mullo_epi16(v16, a16), bias);
@@ -188,13 +206,17 @@ inline __m128i sse2MulDiv255(__m128i v16, __m128i a16) {
 }
 #endif
 
-// 线程局部 32bpp DIB 文字暂存区：
-// GDI DrawTextW 会清零像素高 8 位 Alpha，在亚克力等 Alpha 感知表面绘制文字时，
-// 先在此暂存区以纯黑/白底光栅化字形，再将灰度亮度转为预乘 Alpha 后用 GdiAlphaBlend 叠加
+// ----------------------------------------------------------------------------
+// [SECTION:INTERNAL_SCRATCH_AND_FONTS] Alpha Text Scratch Surface, ScopedGraphics, and Mixed-Script Font Engine
+// ----------------------------------------------------------------------------
+
+// Thread-local reusable 32bpp top-down DIB for rasterizing GDI ClearType text onto a contrasting solid backdrop
+// before extracting luminance-based premultiplied alpha coverage.
 class TextAlphaScratch {
 public:
     ~TextAlphaScratch() { reset(); }
 
+    // Perf: Quantizes backing surface to 64x32 multiples and shrinks only when usage falls below 1/4 of a large allocation.
     bool ensure(HDC refDc, int w, int h) {
         if (w <= 0 || h <= 0) return false;
         if (dc_ && bmp_ && bits_ && w <= capW_ && h <= capH_ &&
@@ -257,12 +279,14 @@ private:
 
 thread_local TextAlphaScratch t_textScratch;
 
-// RAII 封装：若传入 DC 与当前活跃 CachedBuffer 一致则直接复用其零拷贝 Graphics，
-// 否则按需创建并初始化临时的 Gdiplus::Graphics，析构时自动释放
+// Borrows t_activeGraphics when dc matches the active CachedBuffer; otherwise creates a transient GDI+ Graphics.
 class ScopedGraphics {
 public:
     explicit ScopedGraphics(HDC dc) {
         if (dc && dc == t_activeDc && t_activeGraphics) {
+            if (t_activeBuffer) {
+                t_activeBuffer->flushGdiIfNeeded();
+            }
             g_ = t_activeGraphics;
         } else {
             owned_ = new Gdiplus::Graphics(dc);
@@ -283,17 +307,12 @@ private:
     Gdiplus::Graphics* owned_ = nullptr;
 };
 
-// ----------------------------------------------------------------------------
-// 全局 UI 中英混排字体缓存与分段文本绘制辅助
-// ----------------------------------------------------------------------------
-
 wchar_t g_systemFontFace[LF_FACESIZE] = {};
 wchar_t g_systemLocale[LOCALE_NAME_MAX_LENGTH] = {};
 bool g_systemFontLoaded = false;
 std::wstring g_globalUiZhFace;
 std::wstring g_globalUiEnFace;
 
-// 配套中文字体缓存键（按字号、字重、斜体区分）
 struct CompanionFontKey {
     LONG height = 0;
     LONG weight = 0;
@@ -334,7 +353,7 @@ bool hasDistinctGlobalUiFonts() {
     return zh && en && zh[0] != L'\0' && !uiFaceEquals(zh, en);
 }
 
-// 基于基础英文字体属性派生并缓存同字号/字重的配套中文字体
+// Perf: Derives and caches a CJK companion HFONT matching baseFont's height/weight/italic metrics.
 HFONT getCompanionCjkFont(HFONT baseFont) {
     if (!baseFont) return nullptr;
     LOGFONTW lf{};
@@ -355,7 +374,7 @@ HFONT getCompanionCjkFont(HFONT baseFont) {
     return derived;
 }
 
-// 统一文本绘制核心：支持中英文字体混排、基线对齐及代理对安全的单行尾部省略号（DT_END_ELLIPSIS）
+// Renders UTF-16 text via GDI, splitting mixed CJK/Latin single-line runs across companion fonts with aligned baselines.
 void drawTextInternal(HDC dc, const RECT& r, std::wstring_view text, HFONT font, UINT format, bool useUiMixedFonts) {
     if (text.empty()) return;
     if (!useUiMixedFonts || !hasDistinctGlobalUiFonts()) {
@@ -378,8 +397,8 @@ void drawTextInternal(HDC dc, const RECT& r, std::wstring_view text, HFONT font,
         return;
     }
 
+    // Fallback: Multi-line wrapped text delegates layout to DrawTextW with the CJK font rather than manual run wrapping.
     if ((format & DT_SINGLELINE) == 0) {
-        // Multi-line wrapped text (e.g. dialog body): use the user's CJK font for clean wrapping.
         HFONT useFont = getCompanionCjkFont(font);
         const HGDIOBJ old = SelectObject(dc, useFont);
         RECT copy = r;
@@ -437,11 +456,11 @@ void drawTextInternal(HDC dc, const RECT& r, std::wstring_view text, HFONT font,
                 clipped.push_back(p);
                 usedW += p.width;
             } else {
-                // Fit longest prefix of this run within remaining budget (surrogate-pair safe)
                 const int rem = budget - usedW;
                 size_t bestLen = 0;
                 int bestW = 0;
                 size_t k = 0;
+                // Invariant: Step across UTF-16 surrogate pairs atomically so truncation never splits a code point.
                 while (k < p.seg.size()) {
                     const uint16_t w0 = static_cast<uint16_t>(p.seg[k]);
                     const size_t step = (w0 >= 0xD800u && w0 <= 0xDBFFu && k + 1 < p.seg.size()) ? 2 : 1;
@@ -492,36 +511,36 @@ void drawTextInternal(HDC dc, const RECT& r, std::wstring_view text, HFONT font,
 }
 
 void loadSystemFontInfo() {
-    const std::wstring& face = systemDefaultFontFamilyCached();
+    const std::wstring face = systemDefaultFontFamilyCached();
     wcsncpy_s(g_systemFontFace, LF_FACESIZE, face.c_str(), _TRUNCATE);
     const std::wstring locale = readSystemDefaultLocaleName();
     wcsncpy_s(g_systemLocale, LOCALE_NAME_MAX_LENGTH, locale.c_str(), _TRUNCATE);
     g_systemFontLoaded = true;
 }
 
-} // namespace
+}
 
 // ----------------------------------------------------------------------------
-// GDI+ 会话、双缓冲（DoubleBuffer / CachedBuffer）与嵌套裁剪（ScopedClip）
+// [SECTION:SESSION_AND_DOUBLE_BUFFER] GDI+ Session Lifecycle and Transient DoubleBuffer
 // ----------------------------------------------------------------------------
 
-// RAII 管理 GDI+ 初始化与退出，析构时同步回收全局配套中文字体缓存
 GraphicsSession::GraphicsSession() {
     Gdiplus::GdiplusStartupInput input{};
     initialized_ = (Gdiplus::GdiplusStartup(&token_, &input, nullptr) == Gdiplus::Ok);
 }
 
 GraphicsSession::~GraphicsSession() {
+    // Win32: Release cached GDI HFONTs before shutting down GDI+; all CachedBuffers must already be destroyed.
     clearCompanionCjkFonts();
     if (initialized_) {
         Gdiplus::GdiplusShutdown(token_);
     }
 }
 
-// 轻量一次性双缓冲：构造时创建与目标区域同尺寸的内存位图并平移视口原点，析构时自动 BitBlt 上屏
 DoubleBuffer::DoubleBuffer(HDC targetDc, const RECT& rect) : targetDc_(targetDc), rect_(rect) {
-    const int w = std::max(1, static_cast<int>(rect.right - rect.left));
-    const int h = std::max(1, static_cast<int>(rect.bottom - rect.top));
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    const int w = static_cast<int>(rect.right - rect.left);
+    const int h = static_cast<int>(rect.bottom - rect.top);
     memDc_ = CreateCompatibleDC(targetDc);
     if (memDc_) {
         bitmap_ = CreateCompatibleBitmap(targetDc, w, h);
@@ -529,6 +548,7 @@ DoubleBuffer::DoubleBuffer(HDC targetDc, const RECT& rect) : targetDc_(targetDc)
             oldBitmap_ = static_cast<HBITMAP>(SelectObject(memDc_, bitmap_));
             SetViewportOrgEx(memDc_, -rect.left, -rect.top, nullptr);
         } else {
+            // Fallback: Leave memDc_ null so dc() returns targetDc_ for direct painting.
             DeleteDC(memDc_);
             memDc_ = nullptr;
         }
@@ -538,17 +558,21 @@ DoubleBuffer::DoubleBuffer(HDC targetDc, const RECT& rect) : targetDc_(targetDc)
 DoubleBuffer::~DoubleBuffer() {
     if (memDc_ && bitmap_) {
         SetViewportOrgEx(memDc_, 0, 0, nullptr);
-        const int w = std::max(1, static_cast<int>(rect_.right - rect_.left));
-        const int h = std::max(1, static_cast<int>(rect_.bottom - rect_.top));
-        BitBlt(targetDc_, rect_.left, rect_.top, w, h, memDc_, 0, 0, SRCCOPY);
+        if (rect_.right > rect_.left && rect_.bottom > rect_.top) {
+            const int w = static_cast<int>(rect_.right - rect_.left);
+            const int h = static_cast<int>(rect_.bottom - rect_.top);
+            BitBlt(targetDc_, rect_.left, rect_.top, w, h, memDc_, 0, 0, SRCCOPY);
+        }
         SelectObject(memDc_, oldBitmap_);
         DeleteObject(bitmap_);
         DeleteDC(memDc_);
     }
 }
 
-// 可复用离屏帧缓冲：底层为 32bpp Top-Down DIB，零拷贝共享给 Gdiplus::Bitmap/Graphics，
-// 避免每帧重复分配位图；支持预乘 Alpha 模式用于半透明浮层与 Acrylic 窗口合成
+// ----------------------------------------------------------------------------
+// [SECTION:CACHED_BUFFER_LIFECYCLE] CachedBuffer Allocation, Context Stack, and Direct Buffer Ops
+// ----------------------------------------------------------------------------
+
 CachedBuffer::~CachedBuffer() {
     reset();
 }
@@ -581,6 +605,7 @@ void CachedBuffer::swap(CachedBuffer& other) noexcept {
     std::swap(originY_, other.originY_);
     std::swap(alphaAware_, other.alphaAware_);
     std::swap(fastPixelDirect_, other.fastPixelDirect_);
+    std::swap(gdiDirty_, other.gdiDirty_);
     std::swap(activeDirtyRect_, other.activeDirtyRect_);
 }
 
@@ -640,14 +665,27 @@ void CachedBuffer::reset() {
     originX_ = 0;
     originY_ = 0;
     alphaAware_ = false;
+    gdiDirty_ = false;
     activeDirtyRect_ = RECT{0, 0, 0, 0};
 }
 
-// 开始一帧离屏绘制：按 64px 步进按需扩容/缩容 DIB，并同步设置 GDI 与 GDI+ 的原点平移与脏区裁剪
 HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware,
     HRGN updateRgn, int originX, int originY) {
+    return beginImpl(targetDc, width, height, dirtyRect, alphaAware, updateRgn, originX, originY, true);
+}
+
+HDC CachedBuffer::beginOffscreen(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware,
+    HRGN updateRgn, int originX, int originY) {
+    return beginImpl(targetDc, width, height, dirtyRect, alphaAware, updateRgn, originX, originY, false);
+}
+
+HDC CachedBuffer::beginImpl(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware,
+    HRGN updateRgn, int originX, int originY, bool allowFallback) {
+    const HDC failDc = allowFallback ? targetDc : nullptr;
+    if (!targetDc && !allowFallback) return nullptr;
     const int reqW = std::max(1, width);
     const int reqH = std::max(1, height);
+    // Perf: Quantize 32bpp top-down DIB to 64px multiples and shrink only below 2/3 of >512px capacity to avoid resize thrash.
     const bool needAlloc = !memDc_ || !bitmap_ || alphaAware != alphaAware_ || reqW > capW_ || reqH > capH_ ||
         (capW_ > 512 && reqW * 3 < capW_ * 2) || (capH_ > 512 && reqH * 3 < capH_ * 2);
     if (needAlloc) {
@@ -659,7 +697,7 @@ HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRe
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             bmi.bmiHeader.biWidth = allocW;
-            bmi.bmiHeader.biHeight = -allocH; // top-down 32bpp DIB for direct zero-copy GDI+ binding
+            bmi.bmiHeader.biHeight = -allocH;
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
@@ -672,7 +710,18 @@ HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRe
                 auto* bmp = new Gdiplus::Bitmap(allocW, allocH, allocW * 4,
                     alphaAware ? PixelFormat32bppPARGB : PixelFormat32bppRGB,
                     static_cast<BYTE*>(bits_));
+                if (bmp->GetLastStatus() != Gdiplus::Ok) {
+                    delete bmp;
+                    reset();
+                    return failDc;
+                }
                 auto* grp = new Gdiplus::Graphics(bmp);
+                if (grp->GetLastStatus() != Gdiplus::Ok) {
+                    delete grp;
+                    delete bmp;
+                    reset();
+                    return failDc;
+                }
                 setupQuality(*grp);
                 gdipBitmap_ = bmp;
                 gdipGraphics_ = grp;
@@ -683,9 +732,12 @@ HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRe
             }
         }
     }
-    if (!memDc_) return targetDc;
+    if (!memDc_) return failDc;
+    gdiDirty_ = false;
     originX_ = originX;
     originY_ = originY;
+    // Win32: SelectClipRgn interprets region coordinates in device units (ignoring viewport origin),
+    // so updateRgn must be shifted by (-originX_, -originY_) before applying SetViewportOrgEx.
     SetViewportOrgEx(memDc_, 0, 0, nullptr);
     if (updateRgn && (originX_ != 0 || originY_ != 0)) {
         HRGN shiftedRgn = CreateRectRgn(0, 0, 0, 0);
@@ -708,6 +760,7 @@ HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRe
         std::clamp(static_cast<int>(dirtyRect.right) - originX_, 0, capW_),
         std::clamp(static_cast<int>(dirtyRect.bottom) - originY_, 0, capH_)
     };
+    // Invariant: Direct DIB CPU writes are safe only when no arbitrary HRGN clip is active.
     fastPixelDirect_ = (bits_ != nullptr && updateRgn == nullptr);
     if (auto* grp = static_cast<Gdiplus::Graphics*>(gdipGraphics_)) {
         grp->ResetTransform();
@@ -725,6 +778,7 @@ HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRe
             grp->ResetClip();
             grp->SetClip(dirtyGdip);
         }
+        // Invariant: Save outer active buffer context to support nested offscreen CachedBuffer draws.
         if (t_activeBuffer != this) {
             prevActiveDc_ = t_activeDc;
             prevActiveGraphics_ = t_activeGraphics;
@@ -752,6 +806,13 @@ void CachedBuffer::excludeRect(const RECT& r) {
     }
 }
 
+void CachedBuffer::flushGdiIfNeeded() {
+    if (gdiDirty_) {
+        GdiFlush();
+        gdiDirty_ = false;
+    }
+}
+
 void CachedBuffer::clearTransparentFast(const RECT& r) {
     if (!bits_ || capW_ <= 0 || capH_ <= 0) return;
     const int x0 = std::max(static_cast<int>(activeDirtyRect_.left), std::clamp(static_cast<int>(r.left) - originX_, 0, capW_));
@@ -759,7 +820,9 @@ void CachedBuffer::clearTransparentFast(const RECT& r) {
     const int x1 = std::min(static_cast<int>(activeDirtyRect_.right), std::clamp(static_cast<int>(r.right) - originX_, 0, capW_));
     const int y1 = std::min(static_cast<int>(activeDirtyRect_.bottom), std::clamp(static_cast<int>(r.bottom) - originY_, 0, capH_));
     if (x1 <= x0 || y1 <= y0) return;
+    // Win32: Flush queued GDI operations before directly mutating DIB pixel memory on CPU.
     GdiFlush();
+    gdiDirty_ = false;
     auto* pixels = static_cast<uint32_t*>(bits_);
     const size_t rowBytes = static_cast<size_t>(x1 - x0) * sizeof(uint32_t);
     for (int y = y0; y < y1; ++y) {
@@ -767,7 +830,6 @@ void CachedBuffer::clearTransparentFast(const RECT& r) {
     }
 }
 
-// 强制将指定矩形内像素的 Alpha 通道置为 255（修正被 GDI 绘制清零透明度的区域）
 void CachedBuffer::makeRectOpaque(const RECT& r) {
     if (!bits_ || capW_ <= 0 || capH_ <= 0) return;
     const int x0 = std::clamp(static_cast<int>(r.left) - originX_, 0, capW_);
@@ -776,6 +838,7 @@ void CachedBuffer::makeRectOpaque(const RECT& r) {
     const int y1 = std::clamp(static_cast<int>(r.bottom) - originY_, 0, capH_);
     if (x1 <= x0 || y1 <= y0) return;
     GdiFlush();
+    gdiDirty_ = false;
     auto* pixels = static_cast<uint32_t*>(bits_);
 #if MOYING_HAS_SSE2
     const __m128i alphaOr = _mm_set1_epi32(static_cast<int>(0xFF000000u));
@@ -799,11 +862,14 @@ void CachedBuffer::finish() {
     deactivateContext();
     if (memDc_ && bitmap_) {
         GdiFlush();
+        gdiDirty_ = false;
     }
 }
 
-// 将离屏缓冲的指定子矩形按整体不透明度（及可选每像素预乘 Alpha）合成到目标 DC；
-// 当目标为活跃 CachedBuffer 且无复杂裁剪时走纯用户态 SWAR 合成，避免每帧多次 GdiFlush 与内核态 GdiAlphaBlend 阻塞。
+// ----------------------------------------------------------------------------
+// [SECTION:CACHED_BUFFER_COMPOSITING] CachedBuffer SSE2 Alpha Compositing, Presentation, and ScopedClip
+// ----------------------------------------------------------------------------
+
 void CachedBuffer::compositeSubRectOnto(HDC destDc, const RECT& clipDest, int destX, int destY,
     int srcX, int srcY, int srcW, int srcH, BYTE opacity) const {
     if (!memDc_ || !bitmap_ || !destDc || opacity == 0) return;
@@ -830,6 +896,8 @@ void CachedBuffer::compositeSubRectOnto(HDC destDc, const RECT& clipDest, int de
     int dstY1 = std::min(static_cast<int>(clipDest.bottom), destY + srcH);
     if (dstX1 <= dstX0 || dstY1 <= dstY0) return;
 
+    // Perf: Direct SSE2 premultiplied-over fast path between two unclipped 32bpp CachedBuffer DIBs,
+    // avoiding GdiAlphaBlend kernel transitions during layered animations and card composition.
     if (destDc == t_activeDc && t_activeBuffer && t_activeClipDepth == 0 &&
         t_activeBuffer->canDirectPixelWrite() && bits_ && t_activeBuffer != this) {
         const int offX = t_activeBuffer->originX_;
@@ -847,9 +915,8 @@ void CachedBuffer::compositeSubRectOnto(HDC destDc, const RECT& clipDest, int de
         dstX0 = bufX0;
         dstY0 = bufY0;
 
-        // Flush any queued GDI draw calls (e.g. non-Acrylic fillSolid) before direct DIB writes;
-        // no-op in user-mode gdi32 when the GDI batch queue is empty.
         GdiFlush();
+        t_activeBuffer->gdiDirty_ = false;
         const auto* srcPixels = static_cast<const uint32_t*>(bits_);
         auto* dstPixels = static_cast<uint32_t*>(t_activeBuffer->bits_);
         const int srcStride = capW_;
@@ -1005,6 +1072,7 @@ void CachedBuffer::compositeSubRectOnto(HDC destDc, const RECT& clipDest, int de
         return;
     }
 
+    // Fallback: Use GdiAlphaBlend for arbitrary destination DCs or when active clipping prevents direct DIB access.
     const int copyW = dstX1 - dstX0;
     const int copyH = dstY1 - dstY0;
     if (copyW <= 0 || copyH <= 0) return;
@@ -1066,6 +1134,8 @@ bool CachedBuffer::blitSubRectTo(HDC destDc, int destX, int destY, int srcX, int
     return BitBlt(destDc, destX, destY, w, h, memDc_, srcX, srcY, SRCCOPY) != FALSE;
 }
 
+// Extracts glyph alpha coverage from a black-on-white or white-on-black GDI text scratch DIB
+// using BT.601 luma ((77R + 150G + 29B + 128) >> 8) and blends premultiplied color directly onto bits_.
 void CachedBuffer::blendTextScratch(const RECT& dstRect, int srcW, int srcH, const uint32_t* srcPixels,
     int srcStride, COLORREF color, BYTE alpha, bool darkText, uint32_t bgFill) {
     if (!bits_ || !srcPixels || capW_ <= 0 || capH_ <= 0 || srcW <= 0 || srcH <= 0 || alpha == 0) return;
@@ -1083,6 +1153,7 @@ void CachedBuffer::blendTextScratch(const RECT& dstRect, int srcW, int srcH, con
     const uint32_t cg = GetGValue(color);
     const uint32_t cb = GetBValue(color);
     const uint32_t opaquePx = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+    flushGdiIfNeeded();
     auto* dstPixels = static_cast<uint32_t*>(bits_);
     const int srcOffX = x0 - dl;
     const int countX = x1 - x0;
@@ -1129,7 +1200,6 @@ bool CachedBuffer::presentLayered(HWND hwnd, POINT screenPos, SIZE size, BYTE op
     return UpdateLayeredWindow(hwnd, nullptr, &screenPos, &size, memDc_, &srcPt, 0, &bf, ULW_ALPHA) != FALSE;
 }
 
-// 结束离屏绘制并将脏矩形 BitBlt 上屏；forceOpaqueTopRow 用于修复 DWM 顶部 1px 透明边缘
 void CachedBuffer::present(HDC targetDc, const RECT& dirtyRect, bool forceOpaqueTopRow) {
     deactivateContext();
     if (!memDc_ || !bitmap_) return;
@@ -1155,8 +1225,13 @@ void CachedBuffer::present(HDC targetDc, const RECT& dirtyRect, bool forceOpaque
 
     if (alphaAware_) {
         GdiFlush();
+        gdiDirty_ = false;
+    } else if (forceOpaqueTopRow) {
+        flushGdiIfNeeded();
     }
+    // Win32: Force top scanline alpha=0xFF when requested so DWM frame extension never treats y=0 as transparent glass.
     if (forceOpaqueTopRow && bits_ && dstY == 0 && srcY == 0 && capW_ > 0) {
+        flushGdiIfNeeded();
         auto* row = static_cast<DWORD*>(bits_);
         const int endX = std::min(capW_, srcX + w);
         for (int px = srcX; px < endX; ++px) {
@@ -1167,11 +1242,11 @@ void CachedBuffer::present(HDC targetDc, const RECT& dirtyRect, bool forceOpaque
     BitBlt(targetDc, dstX, dstY, w, h, memDc_, srcX, srcY, SRCCOPY);
 }
 
-// RAII 作用域裁剪：同时对 GDI DC 与当前活跃 GDI+ Graphics 叠加矩形裁剪，析构时恢复
 ScopedClip::ScopedClip(HDC dc, const RECT& rect) : dc_(dc) {
     if (dc_) {
         savedDc_ = SaveDC(dc_);
         IntersectClipRect(dc_, rect.left, rect.top, rect.right, rect.bottom);
+        // Invariant: Keep GDI+ clip synchronized with GDI clip and inhibit unclipped direct DIB writes while active.
         if (dc_ == t_activeDc && t_activeGraphics) {
             ++t_activeClipDepth;
             gdipGraphics_ = t_activeGraphics;
@@ -1196,7 +1271,7 @@ ScopedClip::~ScopedClip() {
 }
 
 // ----------------------------------------------------------------------------
-// 全局 UI 字体配置、字体创建与 DPI 缩放工具
+// [SECTION:FONTS_AND_DPI] Global UI Font Resolution and DPI Scaling Helpers
 // ----------------------------------------------------------------------------
 
 void refreshSystemDefaultFont() {
@@ -1271,10 +1346,9 @@ int scaleFor(HWND hwnd, int value) {
 }
 
 // ----------------------------------------------------------------------------
-// 基础几何填充/描边与卡片/浮层表面绘制
+// [SECTION:SHAPE_AND_SURFACE_PRIMITIVES] Solid, Squircle, Tab, Card, and Elevated Surface Primitives
 // ----------------------------------------------------------------------------
 
-// 在 Alpha 感知表面上将区域清零为全透明 (0,0,0,0)；无复杂裁剪时走直接内存清零快路径
 void clearTransparent(HDC dc, const RECT& r) {
     const int w = static_cast<int>(r.right - r.left);
     const int h = static_cast<int>(r.bottom - r.top);
@@ -1301,9 +1375,9 @@ void clearTransparent(HDC dc, const RECT& r) {
     }
 }
 
-// 实心矩形填充：Alpha 感知模式下走 GDI+ SourceCopy 保留满不透明度，常规模式走高速 ExtTextOutW
 void fillSolid(HDC dc, const RECT& r, COLORREF color) {
     if (r.right <= r.left || r.bottom <= r.top) return;
+    // Win32: GDI ExtTextOutW(ETO_OPAQUE) zeroes alpha bytes on 32bpp DIBs; use GDI+ SourceCopy on alphaAware buffers.
     if (dc && dc == t_activeDc && t_activeGraphics && t_activeAlphaAware) {
         Gdiplus::Graphics& g = *t_activeGraphics;
         const auto oldSmooth = g.GetSmoothingMode();
@@ -1323,8 +1397,12 @@ void fillSolid(HDC dc, const RECT& r, COLORREF color) {
     const COLORREF prev = SetBkColor(dc, color);
     ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &r, nullptr, 0, nullptr);
     SetBkColor(dc, prev);
+    if (dc && dc == t_activeDc && t_activeBuffer) {
+        t_activeBuffer->markGdiDirty();
+    }
 }
 
+// Win32: Stretches a 1x1 32bpp DIB with explicit 0xFF alpha so GDI fills opaque pixels without GDI+ overhead.
 bool fillSolidOpaque(HDC dc, const RECT& r, COLORREF color) {
     if (!dc || r.right <= r.left || r.bottom <= r.top) return false;
     HDC memDc = CreateCompatibleDC(dc);
@@ -1348,6 +1426,9 @@ bool fillSolidOpaque(HDC dc, const RECT& r, COLORREF color) {
         const int prevMode = SetStretchBltMode(dc, COLORONCOLOR);
         ok = (StretchBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
             memDc, 0, 0, 1, 1, SRCCOPY) != FALSE);
+        if (ok && dc == t_activeDc && t_activeBuffer) {
+            t_activeBuffer->markGdiDirty();
+        }
         if (prevMode != 0) SetStretchBltMode(dc, prevMode);
         SelectObject(memDc, oldBmp);
     }
@@ -1465,8 +1546,6 @@ void strokeCircle(HDC dc, float cx, float cy, float radius, COLORREF stroke, flo
     g.DrawEllipse(&pen, cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
 }
 
-// 绘制现代浏览器贴底标签页（Apple 连续曲率顶部凸圆角 + 底部左右外扩连续曲率凹弧角，
-// 可选向下延伸以无缝衔接工作区顶边，支持透明度淡入淡出）
 void drawBrowserTab(HDC dc, const RECT& r, float topRadius, float footRadius,
     COLORREF fill, COLORREF stroke, BYTE strokeAlpha, float strokeWidth,
     float bottomOverlapPx, BYTE fillAlpha) {
@@ -1478,8 +1557,6 @@ void drawBrowserTab(HDC dc, const RECT& r, float topRadius, float footRadius,
     const float x0 = static_cast<float>(r.left) + 0.5f;
     const float x1 = static_cast<float>(r.right) - 0.5f;
     const float y0 = static_cast<float>(r.top) + 0.5f;
-    // When bridging into a workspace card whose top rim sits at r.bottom + 0.5f,
-    // align the concave foot baseline to that exact Y so the card rim flows seamlessly up the tab.
     const float y1 = static_cast<float>(r.bottom) + (bottomOverlapPx > 0.0f ? 0.5f : -0.5f);
     const float spanX = x1 - x0;
     const float spanY = y1 - y0;
@@ -1531,18 +1608,14 @@ void drawBrowserTab(HDC dc, const RECT& r, float topRadius, float footRadius,
             }
         };
 
-        // Left bottom concave Apple continuous curve: (x0 - footReach, y1) -> (x0, y1 - footReach)
         emitCorner(footCs, [x0, y1](apple::Point2F pt) { return apple::Point2F{x0 - pt.x, y1 - pt.y}; });
 
-        // Left vertical edge -> top-left convex Apple continuous corner
         emitLine(Gdiplus::PointF(x0, y0 + topReach));
         emitCorner(topCs, [x0, y0](apple::Point2F pt) { return apple::Point2F{x0 + pt.y, y0 + pt.x}; });
 
-        // Top edge -> top-right convex Apple continuous corner
         emitLine(Gdiplus::PointF(x1 - topReach, y0));
         emitCorner(topCs, [x1, y0](apple::Point2F pt) { return apple::Point2F{x1 - pt.x, y0 + pt.y}; });
 
-        // Right vertical edge -> right bottom concave Apple continuous curve
         emitLine(Gdiplus::PointF(x1, y1 - footReach));
         emitCorner(footCs, [x1, y1](apple::Point2F pt) { return apple::Point2F{x1 + pt.y, y1 - pt.x}; });
     };
@@ -1550,6 +1623,8 @@ void drawBrowserTab(HDC dc, const RECT& r, float topRadius, float footRadius,
     ScopedGraphics sg(dc);
     Gdiplus::Graphics& g = sg.get();
 
+    // Extend the fill downward by bottomOverlapPx to cover the seam beneath an active tab
+    // while keeping the rim stroke open along the silhouette (no bottom border line).
     Gdiplus::GraphicsPath fillPath;
     appendTabSilhouette(fillPath);
     if (bottomOverlapPx > 0.0f) {
@@ -1574,8 +1649,6 @@ void drawBrowserTab(HDC dc, const RECT& r, float topRadius, float footRadius,
     }
 }
 
-// 绘制主界面连续曲率圆角卡片：内部十字区使用高速 GDI 填充，仅四个圆角楔形走 GDI+ 抗锯齿，
-// 并区分 Acrylic 透明表面（先画投影再填充实体）与普通不透明表面两种合成路径
 void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outline, bool dark) {
     const float w = static_cast<float>(r.right - r.left);
     const float h = static_cast<float>(r.bottom - r.top);
@@ -1589,6 +1662,8 @@ void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outli
     const float y1 = static_cast<float>(r.bottom) - 0.5f;
     const apple::CornerSpec cs = apple::computeCornerSpec(cr, (w - 1.0f) * 0.5f, (h - 1.0f) * 0.5f);
     const int pi = std::max(1, static_cast<int>(std::ceil(cs.active ? cs.reach : rad)));
+    // Perf: Fast-cross decomposition fills the card interior with 3 axis-aligned rects and only
+    // rasterizes 4 small Bezier corner wedges in GDI+, avoiding full-area anti-aliased path fill cost.
     const bool useFastCross = cs.active && (r.right - r.left > pi * 2 + 2) && (r.bottom - r.top > pi * 2 + 2);
     const bool alphaMode = (dc && dc == t_activeDc && t_activeGraphics && t_activeAlphaAware);
 
@@ -1596,8 +1671,6 @@ void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outli
         ScopedGraphics sg(dc);
         Gdiplus::Graphics& g = sg.get();
 
-        // Draw outer ambient elevation shadow strictly before filling the opaque card body
-        // so the card interior stays 100% pure opaque while the shadow blends cleanly over Acrylic.
         {
             Gdiplus::GraphicsPath shadow;
             buildRoundRectPath(shadow, x0, y0 + 1.0f, w - 1.0f, h - 1.0f, cr);
@@ -1616,8 +1689,6 @@ void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outli
             fillSolid(dc, RECT{r.left + 1, r.top + pi, r.left + pi, r.bottom - pi}, fill);
             fillSolid(dc, RECT{r.right - pi, r.top + pi, r.right - 1, r.bottom - pi}, fill);
 
-            // Match cardPath's exact half-pixel outer edge coverage along the 4 straight sides
-            // so straight edges and anti-aliased squircle corners join seamlessly over Acrylic.
             const float spanX = static_cast<float>((r.right - r.left) - pi * 2);
             const float spanY = static_cast<float>((r.bottom - r.top) - pi * 2);
             g.FillRectangle(&fillBrush, static_cast<float>(r.left + pi), y0, spanX, 1.0f);
@@ -1636,15 +1707,22 @@ void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outli
             g.FillPath(&fillBrush, &cardPath);
         }
 
-        const BYTE rimAlpha = dark ? 96 : 96;
+        const BYTE rimAlpha = 96;
         const COLORREF rimCol = dark ? blendColor(outline, RGB(255, 255, 255), 0.14f) : outline;
         Gdiplus::Pen rimPen(toGdip(rimCol, rimAlpha), 1.0f);
         g.DrawPath(&rimPen, &cardPath);
         return;
     }
 
-    // Fast GDI fill for the interior cross (skips millions of pixels in GDI+ scan conversion while
-    // respecting ExcludeClipRect for child windows)
+    if (!dark) {
+        ScopedGraphics sg(dc);
+        Gdiplus::Graphics& g = sg.get();
+        Gdiplus::GraphicsPath shadow;
+        buildRoundRectPath(shadow, x0, y0 + 1.0f, w - 1.0f, h - 1.0f, cr);
+        Gdiplus::Pen shadowPen(Gdiplus::Color(22, 15, 23, 42), 2.0f);
+        g.DrawPath(&shadowPen, &shadow);
+    }
+
     if (useFastCross) {
         fillSolid(dc, RECT{r.left + pi, r.top + 1, r.right - pi, r.bottom - 1}, fill);
         fillSolid(dc, RECT{r.left + 1, r.top + pi, r.left + pi, r.bottom - pi}, fill);
@@ -1654,20 +1732,18 @@ void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outli
     ScopedGraphics sg(dc);
     Gdiplus::Graphics& g = sg.get();
 
-    // Subtle soft ambient elevation shadow along outer rim in light mode
-    if (!dark) {
-        Gdiplus::GraphicsPath shadow;
-        buildRoundRectPath(shadow, x0, y0 + 1.0f, w - 1.0f, h - 1.0f, cr);
-        Gdiplus::Pen shadowPen(Gdiplus::Color(22, 15, 23, 42), 2.0f);
-        g.DrawPath(&shadowPen, &shadow);
-    }
-
     Gdiplus::GraphicsPath cardPath;
     buildRoundRectPath(cardPath, x0, y0, w - 1.0f, h - 1.0f, cr);
     Gdiplus::SolidBrush fillBrush(toGdip(fill));
 
     if (useFastCross) {
-        // Anti-aliased GDI+ fills strictly for the 4 small Apple continuous-corner wedges
+        const float spanX = static_cast<float>((r.right - r.left) - pi * 2);
+        const float spanY = static_cast<float>((r.bottom - r.top) - pi * 2);
+        g.FillRectangle(&fillBrush, static_cast<float>(r.left + pi), y0, spanX, 1.0f);
+        g.FillRectangle(&fillBrush, static_cast<float>(r.left + pi), y1 - 1.0f, spanX, 1.0f);
+        g.FillRectangle(&fillBrush, x0, static_cast<float>(r.top + pi), 1.0f, spanY);
+        g.FillRectangle(&fillBrush, x1 - 1.0f, static_cast<float>(r.top + pi), 1.0f, spanY);
+
         const float ow = static_cast<float>(pi) + 0.5f;
         Gdiplus::GraphicsPath wedges;
         addCornerWedge(wedges, cs, ow, [x1, y0](apple::Point2F p) { return apple::Point2F{x1 - p.x, y0 + p.y}; });
@@ -1679,13 +1755,11 @@ void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outli
         g.FillPath(&fillBrush, &cardPath);
     }
 
-    // Whisper-soft tonal rim (perimeter-only stroke, negligible CPU cost)
     const BYTE rimAlpha = dark ? 72 : 90;
     Gdiplus::Pen rimPen(toGdip(outline, rimAlpha), 1.0f);
     g.DrawPath(&rimPen, &cardPath);
 }
 
-// 绘制悬浮面板/弹出菜单表面：叠加三层同心柔和投影，再绘制连续圆角主体与细描边
 void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outline, bool dark, int dpi) {
     const float w = static_cast<float>(r.right - r.left);
     const float h = static_cast<float>(r.bottom - r.top);
@@ -1699,7 +1773,6 @@ void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COL
     ScopedGraphics sg(dc);
     Gdiplus::Graphics& g = sg.get();
 
-    // Multi-layered soft macOS floating drop shadow (strictly concentric spread: R_shadow = rad + spread)
     const struct ShadowLayer {
         float offsetY;
         float spread;
@@ -1719,7 +1792,6 @@ void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COL
         g.FillPath(&sb, &sp);
     }
 
-    // Main continuous-corner elevated card fill + crisp hairline rim
     const float cr = std::max(0.5f, rad - 0.5f);
     Gdiplus::GraphicsPath cardPath;
     buildRoundRectPath(cardPath, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, cr);
@@ -1737,13 +1809,12 @@ void trimScratchBuffers() {
 }
 
 // ----------------------------------------------------------------------------
-// 矢量图标绘制（基于 24x24 逻辑网格缩放）与文本渲染/测量
+// [SECTION:VECTOR_ICONS] Procedural 24px Vector Icon Rasterizer
 // ----------------------------------------------------------------------------
 
 namespace {
 
-// 矢量图标绘制实现：常规图标使用圆角线帽平滑抗锯齿，文件操作类图标（打开/保存/另存为）
-// 通过 makeCrispMetrics 对齐像素网格以获得锐利轮廓
+// Draws a procedural vector icon mapped from a 24x24 virtual canvas centered in bounds.
 void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF color, float strokeWidth,
     BYTE alpha = 255) {
     if (icon == Icon::None || alpha == 0) return;
@@ -1766,14 +1837,13 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
     pen.SetLineJoin(Gdiplus::LineJoinRound);
     Gdiplus::SolidBrush brush(toGdip(color, alpha));
 
-    // Crisp sharp-cornered outline metrics for file action icons (matches Fluent / Segoe icon style)
+    // Snaps rectilinear icon edges (FolderOpen, Save, SaveAs) to half-pixel centers for odd strokes
+    // and integer coordinates for even strokes so 1px toolbar icons remain sharp at 100%-200% DPI.
     auto makeCrispMetrics = [&]() {
         float crispSw = std::max(1.0f, strokeWidth * 0.835f * s);
         if (std::abs(crispSw - std::round(crispSw)) < 0.14f) {
             crispSw = std::round(crispSw);
         }
-        // Align axis-aligned strokes to guarantee solid opaque core pixel(s) with symmetric AA
-        // (1..1.75px -> half-integer center; 1.75..2.5px -> integer center; etc.)
         const int corePixels = std::max(1, static_cast<int>(std::floor(crispSw + 0.25f)));
         auto snap = [corePixels](float v) -> float {
             if (corePixels % 2 == 1) return std::round(v - 0.5f) + 0.5f;
@@ -1784,14 +1854,12 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
 
     switch (icon) {
     case Icon::Edit: {
-        // Material pencil centered optically at (12, 12) to match Settings & global 16dp icons
         Gdiplus::PointF p1[] = {pt(4.2f, 19.8f), pt(8.6f, 18.8f), pt(19.6f, 7.8f), pt(16.2f, 4.4f), pt(5.2f, 15.4f)};
         g.DrawPolygon(&pen, p1, 5);
         g.DrawLine(&pen, pt(14.2f, 6.4f), pt(17.6f, 9.8f));
         break;
     }
     case Icon::Settings: {
-        // Fluent-style 6-tooth continuous outline gear with concave valleys & hollow center ring
         constexpr float kPi = 3.14159265358979323846f;
         constexpr float kDegToRad = kPi / 180.0f;
         const float cx = ox + 12.0f * s;
@@ -1821,7 +1889,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
             const float ct = std::cos(toothRad);
             const float st = std::sin(toothRad);
 
-            // CCW tip corner (turns from left flank onto flat tooth tip)
             const float ax1 = rTip - rCorner;
             const float bx1 = -wFlat;
             const float c1x = cx + ax1 * ct - bx1 * st;
@@ -1829,14 +1896,12 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
             gear.AddArc(c1x - rCorner, c1y - rCorner, rCorner * 2.0f, rCorner * 2.0f,
                 toothDeg - cornerSweep, cornerSweep);
 
-            // CW tip corner (turns from flat tooth tip onto right flank)
             const float bx2 = wFlat;
             const float c2x = cx + ax1 * ct - bx2 * st;
             const float c2y = cy + ax1 * st + bx2 * ct;
             gear.AddArc(c2x - rCorner, c2y - rCorner, rCorner * 2.0f, rCorner * 2.0f,
                 toothDeg, cornerSweep);
 
-            // Concave circular valley tangent to adjacent flanks
             const float valleyDeg = toothDeg + 30.0f;
             const float valleyRad = valleyDeg * kDegToRad;
             const float vcx = cx + dValley * std::cos(valleyRad);
@@ -1921,7 +1986,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         const float span = x1 - x0;
         const float bev = std::max(1.5f, std::round(span * 0.16f));
 
-        // Outer floppy body with sharp corners and 45-degree bottom-left chamfer
         Gdiplus::PointF body[] = {
             {x0, y0},
             {x1, y0},
@@ -1931,7 +1995,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         };
         g.DrawPolygon(&crispPen, body, 5);
 
-        // Top shutter rectangle attached to top edge (symmetric)
         const float tx0 = snap(x0 + span * 0.20f);
         const float tx1 = x0 + x1 - tx0;
         const float ty1 = snap(y0 + span * 0.40f);
@@ -1943,7 +2006,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         };
         g.DrawLines(&crispPen, topBox, 4);
 
-        // Bottom label rectangle attached to bottom edge (symmetric)
         const float bx0 = snap(x0 + span * 0.28f);
         const float bx1 = x0 + x1 - bx0;
         const float by0 = snap(y0 + span * 0.667f);
@@ -1970,7 +2032,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         const float y0 = snap(oy + pad + crispSw * 0.5f);
         const float span = x1 - x0;
 
-        // Floppy disk occupies top-left 14/15 of the icon box, leaving room for the pencil at bottom-right
         const float fx1 = snap(x0 + span * (14.0f / 15.0f));
         const float fy1 = snap(y0 + span * (14.0f / 15.0f));
         const float fSpan = fx1 - x0;
@@ -1993,7 +2054,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         };
         g.DrawLines(&crispPen, floppy, 8);
 
-        // Top shutter rectangle with subtle bottom-right clearance near the pencil
         const float tx0 = snap(x0 + fSpan * 0.214f);
         const float tx1 = x0 + fx1 - tx0;
         const float ty1 = snap(y0 + fSpan * 0.428f);
@@ -2007,18 +2067,17 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         };
         g.DrawLines(&crispPen, topBox, 5);
 
-        // Diagonal outlined pencil at bottom-right (pointing down-left at 45 degrees)
         auto pu = [x0, y0, span](float u, float v) {
             return Gdiplus::PointF(x0 + u * span, y0 + v * span);
         };
-        const float halfW = 0.062f; // diagonal shaft half-projection along (1, 1)
-        const float midC = 1.400f;  // (u + v) along pencil centerline
+        const float halfW = 0.062f;
+        const float midC = 1.400f;
         const float uCollar = 0.855f;
-        const float vCollar = midC - uCollar; // 0.545
+        const float vCollar = midC - uCollar;
         const float uCap = 0.905f;
-        const float vCap = midC - uCap;       // 0.495
+        const float vCap = midC - uCap;
         const float uNib = 0.515f;
-        const float vNib = midC - uNib;       // 0.885
+        const float vNib = midC - uNib;
 
         const Gdiplus::PointF pTip = pu(0.390f, 0.995f);
         const Gdiplus::PointF pUlNib = pu(uNib - halfW, vNib - halfW);
@@ -2029,9 +2088,8 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         const Gdiplus::PointF pCapCenter = pu(uCap, vCap);
         const float capR = halfW * 1.41421356f * span;
 
-        // Slight optical boost for 45-degree thin lines at 100% DPI so pencil matches floppy contrast
         const float pencilSw = crispSw + (crispSw < 1.3f ? 0.12f : 0.0f);
-        Gdiplus::Pen pencilPen(toGdip(color), pencilSw);
+        Gdiplus::Pen pencilPen(toGdip(color, alpha), pencilSw);
         pencilPen.SetStartCap(Gdiplus::LineCapFlat);
         pencilPen.SetEndCap(Gdiplus::LineCapFlat);
         pencilPen.SetLineJoin(Gdiplus::LineJoinMiter);
@@ -2045,7 +2103,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         pencilPath.CloseFigure();
         g.DrawPath(&pencilPen, &pencilPath);
 
-        // Eraser collar line and nib wood-line
         g.DrawLine(&pencilPen, pUlCollar, pLrCollar);
         g.DrawLine(&pencilPen, pUlNib, pLrNib);
         break;
@@ -2067,7 +2124,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         break;
     }
     case Icon::ViewPreview: {
-        // Magnifying glass (Material Symbols Rounded style)
         constexpr float cx = 10.5f;
         constexpr float cy = 10.5f;
         constexpr float r = 6.0f;
@@ -2077,7 +2133,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         break;
     }
     case Icon::Heading1: {
-        // Optically calibrated H1 vector glyph (y=6.0..18.0, centered at 12,12)
         g.DrawLine(&pen, pt(3.6f, 6.0f), pt(3.6f, 18.0f));
         g.DrawLine(&pen, pt(11.4f, 6.0f), pt(11.4f, 18.0f));
         g.DrawLine(&pen, pt(3.6f, 12.0f), pt(11.4f, 12.0f));
@@ -2087,7 +2142,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         break;
     }
     case Icon::Heading2: {
-        // Optically calibrated H2 vector glyph (y=6.0..18.0, centered at 12,12)
         g.DrawLine(&pen, pt(3.4f, 6.0f), pt(3.4f, 18.0f));
         g.DrawLine(&pen, pt(11.0f, 6.0f), pt(11.0f, 18.0f));
         g.DrawLine(&pen, pt(3.4f, 12.0f), pt(11.0f, 12.0f));
@@ -2154,7 +2208,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         break;
     }
     case Icon::Hr: {
-        // Horizontal rule framed by subtle paragraph lines so optical height matches sibling syntax icons
         const BYTE hintAlpha = static_cast<BYTE>((static_cast<int>(alpha) * 42) / 100);
         if (hintAlpha > 0) {
             Gdiplus::Pen hintPen(toGdip(color, hintAlpha), std::max(1.0f, strokeWidth * 0.78f * s));
@@ -2177,21 +2230,58 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         break;
     }
     case Icon::Minimize: {
-        g.DrawLine(&pen, pt(6.0f, 12.5f), pt(18.0f, 12.5f));
+        const auto [crispSw, snap] = makeCrispMetrics();
+        Gdiplus::Pen crispPen(toGdip(color, alpha), crispSw);
+        crispPen.SetStartCap(Gdiplus::LineCapRound);
+        crispPen.SetEndCap(Gdiplus::LineCapRound);
+        const float y = snap(oy + 12.0f * s);
+        const float x0 = snap(ox + 6.0f * s);
+        const float x1 = snap(ox + 18.0f * s);
+        g.DrawLine(&crispPen, x0, y, x1, y);
         break;
     }
     case Icon::Maximize: {
+        const auto [crispSw, snap] = makeCrispMetrics();
+        Gdiplus::Pen crispPen(toGdip(color, alpha), crispSw);
+        crispPen.SetLineJoin(Gdiplus::LineJoinRound);
+        const float x0 = snap(ox + 6.0f * s);
+        const float y0 = snap(oy + 6.0f * s);
+        const float x1 = snap(ox + 18.0f * s);
+        const float y1 = snap(oy + 18.0f * s);
         Gdiplus::GraphicsPath p;
-        buildRoundRectPath(p, ox + 6.0f * s, oy + 6.0f * s, 12.0f * s, 12.0f * s, 2.2f * s);
-        g.DrawPath(&pen, &p);
+        buildRoundRectPath(p, x0, y0, std::max(2.0f, x1 - x0), std::max(2.0f, y1 - y0), std::max(1.2f, 2.0f * s));
+        g.DrawPath(&crispPen, &p);
         break;
     }
     case Icon::Restore: {
-        Gdiplus::GraphicsPath p;
-        buildRoundRectPath(p, ox + 5.5f * s, oy + 8.0f * s, 10.5f * s, 10.5f * s, 2.0f * s);
-        g.DrawPath(&pen, &p);
-        Gdiplus::PointF top[] = {pt(8.5f, 8.0f), pt(8.5f, 5.5f), pt(18.5f, 5.5f), pt(18.5f, 15.5f), pt(16.0f, 15.5f)};
-        g.DrawLines(&pen, top, 5);
+        const auto [crispSw, snap] = makeCrispMetrics();
+        Gdiplus::Pen crispPen(toGdip(color, alpha), crispSw);
+        crispPen.SetStartCap(Gdiplus::LineCapRound);
+        crispPen.SetEndCap(Gdiplus::LineCapRound);
+        crispPen.SetLineJoin(Gdiplus::LineJoinRound);
+        const float fx0 = snap(ox + 5.5f * s);
+        const float fy0 = snap(oy + 8.0f * s);
+        const float fx1 = snap(ox + 16.0f * s);
+        const float fy1 = snap(oy + 18.5f * s);
+        const float rFront = std::max(1.1f, 1.8f * s);
+        Gdiplus::GraphicsPath front;
+        buildRoundRectPath(front, fx0, fy0, std::max(2.0f, fx1 - fx0), std::max(2.0f, fy1 - fy0), rFront);
+        g.DrawPath(&crispPen, &front);
+
+        const float bx0 = snap(ox + 8.5f * s);
+        const float by0 = snap(oy + 5.5f * s);
+        const float bx1 = snap(ox + 18.5f * s);
+        const float by1 = snap(oy + 15.5f * s);
+        const float rBack = std::min(std::max(1.1f, 1.8f * s), std::min(bx1 - bx0, by1 - by0) * 0.4f);
+        Gdiplus::GraphicsPath back;
+        back.AddLine(bx0, fy0, bx0, by0 + rBack);
+        back.AddArc(bx0, by0, rBack * 2.0f, rBack * 2.0f, 180.0f, 90.0f);
+        back.AddLine(bx0 + rBack, by0, bx1 - rBack, by0);
+        back.AddArc(bx1 - rBack * 2.0f, by0, rBack * 2.0f, rBack * 2.0f, 270.0f, 90.0f);
+        back.AddLine(bx1, by0 + rBack, bx1, by1 - rBack);
+        back.AddArc(bx1 - rBack * 2.0f, by1 - rBack * 2.0f, rBack * 2.0f, rBack * 2.0f, 0.0f, 90.0f);
+        back.AddLine(bx1 - rBack, by1, fx1, by1);
+        g.DrawPath(&crispPen, &back);
         break;
     }
     case Icon::WrapText: {
@@ -2296,7 +2386,6 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
         break;
     }
     case Icon::Reset: {
-        // Counterclockwise circular reset arrow (Material Symbols Rounded)
         g.DrawArc(&pen, ox + 5.2f * s, oy + 5.2f * s, 13.6f * s, 13.6f * s, -155.0f, 300.0f);
         Gdiplus::PointF head[] = {pt(5.2f, 5.8f), pt(5.4f, 10.2f), pt(9.8f, 9.6f)};
         g.DrawLines(&pen, head, 3);
@@ -2307,7 +2396,7 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
     }
 }
 
-} // namespace
+}
 
 void drawIcon(HDC dc, const RECT& bounds, Icon icon, COLORREF color, float strokeWidth, BYTE alpha) {
     if (icon == Icon::None || alpha == 0) return;
@@ -2315,8 +2404,10 @@ void drawIcon(HDC dc, const RECT& bounds, Icon icon, COLORREF color, float strok
     drawIconGdip(sg.get(), bounds, icon, color, strokeWidth, alpha);
 }
 
-// 绘制 UI 文本：在 Alpha 感知缓冲上借由 TextAlphaScratch 提取灰度作为预乘 Alpha 进行 GdiAlphaBlend，
-// 防止 GDI 渲染破坏目标像素 Alpha 通道；普通不透明 DC 则直接调用 drawTextInternal
+// ----------------------------------------------------------------------------
+// [SECTION:TEXT_RENDERING] Alpha-Aware Text Rasterization and Mixed-Script Measurement
+// ----------------------------------------------------------------------------
+
 void drawText(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, HFONT font, UINT format, bool useUiMixedFonts) {
     drawTextAlpha(dc, r, text, color, 255, font, format, useUiMixedFonts);
 }
@@ -2324,6 +2415,9 @@ void drawText(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, HFO
 void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, BYTE alpha, HFONT font,
     UINT format, bool useUiMixedFonts) {
     if (text.empty() || alpha == 0) return;
+    // Win32: GDI DrawTextW/ExtTextOutW clears the destination alpha byte to 0x00 on 32bpp DIBs,
+    // which makes text invisible on layered/PARGB surfaces; rasterize onto a contrasting scratch DIB
+    // and extract BT.601 luminance into premultiplied alpha whenever alpha < 255 or t_activeAlphaAware is true.
     if (alpha < 255 || (dc && dc == t_activeDc && t_activeAlphaAware)) {
         const int rw = static_cast<int>(r.right - r.left);
         const int rh = static_cast<int>(r.bottom - r.top);
@@ -2342,6 +2436,7 @@ void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color
             const uint32_t cr = GetRValue(color);
             const uint32_t cg = GetGValue(color);
             const uint32_t cb = GetBValue(color);
+            // Match ClearType gamma polarity: dark glyphs render black-on-white; light glyphs render white-on-black.
             const bool darkText = (299u * cr + 587u * cg + 114u * cb) < 128000u;
             const uint32_t bgFill = darkText ? 0x00FFFFFFu : 0x00000000u;
 
@@ -2355,6 +2450,7 @@ void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color
             drawTextInternal(sdc, localRc, text, font, format, useUiMixedFonts);
             GdiFlush();
 
+            // Perf: Composite directly into the active CachedBuffer DIB when unclipped, skipping an extra GdiAlphaBlend pass.
             if (dc == t_activeDc && t_activeBuffer && t_activeClipDepth == 0 && t_activeBuffer->canDirectPixelWrite()) {
                 t_activeBuffer->blendTextScratch(r, rw, rh, pixels, stride, color, alpha, darkText, bgFill);
                 return;
@@ -2398,9 +2494,11 @@ void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color
     SetTextColor(dc, color);
     SetBkMode(dc, TRANSPARENT);
     drawTextInternal(dc, r, text, font, format, useUiMixedFonts);
+    if (dc && dc == t_activeDc && t_activeBuffer) {
+        t_activeBuffer->markGdiDirty();
+    }
 }
 
-// 测量文本像素宽度：开启中英混排时与 drawTextInternal 保持一致的分段字体测量逻辑
 int measureTextWidth(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts) {
     if (text.empty()) return 0;
     if (!useUiMixedFonts || !hasDistinctGlobalUiFonts()) {
@@ -2425,7 +2523,6 @@ int measureTextWidth(HDC dc, std::wstring_view text, HFONT font, bool useUiMixed
     return total;
 }
 
-// 测量单行文本像素高度：混排时取各分段字体的较大行高，供竖排逐字堆叠计算行距
 int measureTextHeight(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts) {
     if (text.empty()) return 0;
     if (!useUiMixedFonts || !hasDistinctGlobalUiFonts()) {
@@ -2451,10 +2548,9 @@ int measureTextHeight(HDC dc, std::wstring_view text, HFONT font, bool useUiMixe
 }
 
 // ----------------------------------------------------------------------------
-// 自绘高级 UI 控件（按钮、FAB、开关、分段控制器、主题色盘、Snackbar）
+// [SECTION:MATERIAL_CONTROLS] Material You Buttons, FAB, Switch, Segmented Control, Swatch, and Snackbar
 // ----------------------------------------------------------------------------
 
-// 绘制胶囊/圆角按钮：支持 Filled / Tonal / Outlined / Text / Danger 五种样式及悬停、按下、聚焦态
 void drawPillButton(HDC dc, const RECT& r, std::wstring_view label, Icon icon, ButtonVariant variant,
     bool hovered, bool pressed, bool focused, const MaterialPalette& p, HFONT font, int dpi, float cornerRadius) {
     const float w = static_cast<float>(r.right - r.left);
@@ -2543,7 +2639,6 @@ void drawPillButton(HDC dc, const RECT& r, std::wstring_view label, Icon icon, B
     }
 }
 
-// 绘制悬浮操作按钮（FAB）：独立模式附带柔和底阴影，嵌入浮岛时省略阴影以贴合容器
 void drawFab(HDC dc, const RECT& r, Icon icon, bool hovered, bool pressed, const MaterialPalette& p, int dpi,
     float cornerRadius) {
     const float w = static_cast<float>(r.right - r.left);
@@ -2579,10 +2674,8 @@ void drawFab(HDC dc, const RECT& r, Icon icon, bool hovered, bool pressed, const
     drawIconGdip(g, ir, icon, p.onPrimaryContainer, 2.0f);
 }
 
-// 绘制同心圆角开关：支持连续动画进度 animPos、按压/滑动拉伸 stretchFactor 及开启态勾号渐显
 void drawSwitch(HDC dc, const RECT& r, bool checked, bool hovered, bool pressed, const MaterialPalette& p, int dpi,
     float animPos, float stretchFactor) {
-    // Apple concentric pill toggle: uniform inset `pad` so R_thumb = R_track - pad in all states
     const int trackW = dpiScale(48, dpi);
     const int trackH = dpiScale(28, dpi);
     const int cx = (r.left + r.right) / 2;
@@ -2594,6 +2687,7 @@ void drawSwitch(HDC dc, const RECT& r, bool checked, bool hovered, bool pressed,
     const float thumbR = apple::concentricRadius(trackR, static_cast<float>(pad), 2.0f);
 
     const float rawPos = (animPos >= -0.5f) ? animPos : (checked ? 1.0f : 0.0f);
+    // Allow subtle spring overshoot on thumb travel [-0.025, 1.025] while clamping color interpolation t to [0, 1].
     const float t = std::clamp(rawPos, 0.0f, 1.0f);
     const float thumbPos = std::clamp(rawPos, -0.025f, 1.025f);
     const float stretch = (stretchFactor >= 0.0f)
@@ -2604,7 +2698,6 @@ void drawSwitch(HDC dc, const RECT& r, bool checked, bool hovered, bool pressed,
     ScopedGraphics sg(dc);
     Gdiplus::Graphics& g = sg.get();
 
-    // 1. Smoothly crossfaded pill track fill & fading OFF outline rim
     const float offStateAlpha = hovered ? (0.06f + 0.04f * stretch) : (0.04f * stretch);
     const COLORREF offTrackFill = (offStateAlpha > 0.001f)
         ? blendColor(p.surfaceContainerHighest, p.onSurface, offStateAlpha)
@@ -2643,13 +2736,11 @@ void drawSwitch(HDC dc, const RECT& r, bool checked, bool hovered, bool pressed,
         g.DrawPath(&pen, &strokePath);
     }
 
-    // 2. Smoothly gliding & stretching concentric thumb
     const float minLeft = static_cast<float>(track.left + pad);
     const float maxLeft = static_cast<float>(track.right - pad) - thumbW;
     const float thumbLeft = minLeft + (maxLeft - minLeft) * thumbPos;
     const float thumbTop = static_cast<float>(track.top + pad);
 
-    // Subtle Apple knob elevation shadow
     {
         Gdiplus::GraphicsPath sh;
         buildRoundRectPath(sh, thumbLeft, thumbTop + 1.0f, thumbW, thumbH, thumbR);
@@ -2664,7 +2755,6 @@ void drawSwitch(HDC dc, const RECT& r, bool checked, bool hovered, bool pressed,
     Gdiplus::SolidBrush thumbBrush(toGdip(thumbColor));
     g.FillPath(&thumbBrush, &thumbPath);
 
-    // 3. Subpixel-centered checkmark that blooms smoothly as thumb approaches ON
     const float checkVis = std::clamp((t - 0.35f) / 0.65f, 0.0f, 1.0f);
     const BYTE checkAlpha = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(255.0f * checkVis)), 0, 255));
     if (checkAlpha > 2) {
@@ -2688,7 +2778,6 @@ void drawSwitch(HDC dc, const RECT& r, bool checked, bool hovered, bool pressed,
     }
 }
 
-// 将分段控制器内部矩形按等宽切分为 count 个子段
 std::vector<RECT> computeSegmentRects(const RECT& bounds, size_t count) {
     std::vector<RECT> out;
     if (count == 0) return out;
@@ -2721,7 +2810,6 @@ std::vector<RECT> computeWeightedSegmentRects(const RECT& bounds, const std::vec
     return out;
 }
 
-// 绘制分段控制器：支持等宽或按权重划分各段、同心圆角滑块平滑过渡、动态淡隐分隔线及自动勾号动画
 void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<SegmentedItem>& items,
     int activeIndex, int hoveredIndex, int pressedIndex, const MaterialPalette& p, HFONT font, int dpi,
     float cornerRadius, int insetPad, float activePos, int prevActiveIndex,
@@ -2759,7 +2847,6 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
     const int iconSz = dpiScale(15, dpi);
     const int gap = dpiScale(5, dpi);
 
-    // Measure text BEFORE creating Gdiplus::Graphics so GDI and GDI+ never overlap on the same HDC
     std::vector<int> textWidths(items.size(), 0);
     for (size_t i = 0; i < items.size(); ++i) {
         if (!items[i].label.empty()) {
@@ -2772,19 +2859,18 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
     };
     auto segCheckWeight = [&](int idx) -> float {
         if (items[static_cast<size_t>(idx)].icon != Icon::None) return 1.0f;
-        // Animate checkmark only on the destination segment and (while departing) the source segment,
-        // so jumping 0 -> 2 never flashes a checkmark on bypassed middle segments.
         if (idx == activeIndex || (animating && idx == prevActiveIndex)) {
             return segActiveWeight(idx);
         }
         return 0.0f;
     };
 
+    // Win32: Complete all GDI+ vector passes inside a nested scope before calling GDI drawText(),
+    // because a transient Gdiplus::Graphics locks the HDC until destruction.
     {
         ScopedGraphics sg(dc);
         Gdiplus::Graphics& g = sg.get();
 
-        // 1. Recessed Apple segmented track with continuous corners
         const COLORREF trackFill = p.dark
             ? p.surface
             : p.surfaceContainerLow;
@@ -2796,7 +2882,6 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
         Gdiplus::Pen trackRim(toGdip(p.outlineVariant, p.dark ? 110 : 115), 1.0f);
         g.DrawPath(&trackRim, &outerPath);
 
-        // 2. Subtle macOS inter-segment vertical separators with smooth fade as thumb glides past
         const float maxDivAlpha = p.dark ? 95.0f : 125.0f;
         for (int i = 1; i < n; ++i) {
             const bool touchesHover = (i == hoveredIndex || i - 1 == hoveredIndex);
@@ -2812,7 +2897,6 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
                 sx, static_cast<float>(bounds.bottom) - divPad);
         }
 
-        // 3. Inactive hover/press highlights (scaled down smoothly when covered by the sliding thumb)
         for (int i = 0; i < n; ++i) {
             const bool hovered = (i == hoveredIndex);
             const bool pressed = (i == pressedIndex);
@@ -2831,7 +2915,6 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
             g.FillPath(&hb, &hovPath);
         }
 
-        // 4. Smoothly sliding floating concentric active thumb (R_thumb = R_outer - pad)
         if (activeIndex >= 0 && activeIndex < n) {
             const int lo = std::clamp(static_cast<int>(std::floor(pos)), 0, n - 1);
             const int hi = std::min(n - 1, lo + 1);
@@ -2870,7 +2953,6 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
             }
         }
 
-        // 5. Segment icons & animated checkmarks
         for (int i = 0; i < n; ++i) {
             const float aw = segActiveWeight(i);
             const float cw = segCheckWeight(i);
@@ -2905,7 +2987,6 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
         }
     }
 
-    // Draw labels after GDI+ scope exits, gliding smoothly as checkmark appears/disappears
     for (int i = 0; i < n; ++i) {
         if (items[static_cast<size_t>(i)].label.empty()) continue;
         const float aw = segActiveWeight(i);
@@ -2928,7 +3009,6 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
     }
 }
 
-// 绘制三色扇区主题色盘（上半主色 + 左下/右下辅助色），选中时绘制外环与中心勾号徽章
 void drawPixelSwatch(HDC dc, const RECT& bounds, COLORREF topHalf, COLORREF bottomLeft, COLORREF bottomRight,
     bool selected, bool hovered, const MaterialPalette& p, int dpi) {
     const float w = static_cast<float>(bounds.right - bounds.left);
@@ -2938,6 +3018,7 @@ void drawPixelSwatch(HDC dc, const RECT& bounds, COLORREF topHalf, COLORREF bott
     const float cy = bounds.top + h * 0.5f;
     const float outerR = size * 0.5f - 1.5f;
     const float innerR = selected ? outerR - static_cast<float>(dpiScale(4, dpi)) : outerR - 1.5f;
+    if (outerR <= 0.5f || innerR <= 0.5f) return;
 
     ScopedGraphics sg(dc);
     Gdiplus::Graphics& g = sg.get();
@@ -2969,8 +3050,8 @@ void drawPixelSwatch(HDC dc, const RECT& bounds, COLORREF topHalf, COLORREF bott
     }
 }
 
-// 绘制底部反色轻提示条（Snackbar）：柔和投影 + 连续圆角底板 + 左侧勾号与提示文本
 void drawSnackbar(HDC dc, const RECT& bounds, std::wstring_view message, const MaterialPalette& p, HFONT font, int dpi) {
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
     const float radius = dpiScaleF(apple::kWin11DwmRadiusDp, dpi);
     const int padX = dpiScale(14, dpi);
     const int iconSz = dpiScale(16, dpi);
@@ -2978,8 +3059,8 @@ void drawSnackbar(HDC dc, const RECT& bounds, std::wstring_view message, const M
     RECT ir{bounds.left + padX, cy - iconSz / 2, bounds.left + padX + iconSz, cy + iconSz / 2};
 
     {
-        Gdiplus::Graphics g(dc);
-        setupQuality(g);
+        ScopedGraphics sg(dc);
+        Gdiplus::Graphics& g = sg.get();
         Gdiplus::GraphicsPath sh;
         buildRoundRectPath(sh, static_cast<float>(bounds.left), static_cast<float>(bounds.top) + 3.0f,
             static_cast<float>(bounds.right - bounds.left), static_cast<float>(bounds.bottom - bounds.top), radius);
@@ -2999,4 +3080,4 @@ void drawSnackbar(HDC dc, const RECT& bounds, std::wstring_view message, const M
     drawText(dc, tr, message, p.inverseOnSurface, font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 }
 
-} // namespace moying::px
+}

@@ -1,12 +1,39 @@
-// 快捷键管理模块：定义内置命令与 Obsidian 风格默认键位，提供组合键解析/格式化、
-// 冲突检测与一键解决、零依赖容错 JSON 读写，以及安装目录 hotkeys.json 原子持久化。
+// ============================================================================
+// @file    src/hotkeys.cpp
+// @module  core.hotkeys
+// @layer   Core
+// @brief   Hotkey catalog defaults, chord parsing/formatting, conflict handling, minimal JSON parser/writer, and atomic Win32 persistence.
+// @deps    hotkeys.h, Win32 File/Env/Module APIs (<windows.h>), STL
+// @exports Implements HotkeyManager and config-path helpers; internal key-token codec, minimal JSON cursor, and Win32 FS helpers
+// @index
+//   [SECTION:KEY_NAME_CODEC] Named virtual-key table and ASCII/display key-token conversion
+//   [SECTION:MINIMAL_JSON_CODEC] Zero-dependency JSON string escaping and recursive-descent cursor
+//   [SECTION:WIN32_FS_HELPERS] Win32 error formatting, recursive directory creation, and install-mode detection
+//   [SECTION:ACTION_CATALOG] Built-in Obsidian-style hotkey spec table and metadata lookup
+//   [SECTION:BINDINGS_CONFLICTS_MATCHING] Binding storage, customization queries, conflict resolution, and chord matching
+//   [SECTION:CHORD_FORMAT_AND_PARSE] Public chord formatting, serialization, parsing, and validation
+//   [SECTION:JSON_AND_FILE_PERSISTENCE] JSON codec, atomic file save/load, and portable/installed path resolution
+// @invariants
+//   - Spec string IDs in specs() are persistent JSON keys; changing an ID breaks existing user hotkeys.json files.
+//   - loadFromJson() stages all overrides and resets bindings only after full parse success so corrupt input never mutates state.
+//   - saveToFile() writes + flushes a .tmp sibling before MoveFileExW atomic replacement to avoid partial config files.
+//   - Numpad +, -, and 0 fall back to OEM +, -, and '0' during chord matching when no explicit numpad binding exists.
+// ============================================================================
+
 #include "hotkeys.h"
+#include "document.h"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <climits>
 #include <cstdio>
 
 namespace moying {
 namespace {
+
+// ----------------------------------------------------------------------------
+// [SECTION:KEY_NAME_CODEC] Named virtual-key table and ASCII/display key-token conversion
+// ----------------------------------------------------------------------------
 
 constexpr KeyChord mkChord(uint8_t mods, uint16_t vk) {
     return KeyChord{mods, vk};
@@ -31,7 +58,7 @@ std::string_view trimAscii(std::string_view s) {
     return s;
 }
 
-// 特殊按键的虚拟键码、JSON 规范名与界面展示名映射表。
+// Maps non-alphanumeric, non-function VK codes between canonical JSON tokens and UI display labels.
 struct KeyNameEntry {
     uint16_t vk;
     const char* canonical;
@@ -114,8 +141,8 @@ std::wstring keyTokenDisplay(uint16_t vk) {
     return buf;
 }
 
-// 将单个主键词元解析为 Windows 虚拟键码：支持单字符、F1..F24、Numpad0..9、
-// VK_XX 十六进制码、规范键名以及便于手动编辑 hotkeys.json 的常用别名。
+// Parses a single non-modifier key token (single ASCII char, F1..F24, Numpad0..9, VK_XX hex,
+// canonical names, or common aliases) into a Win32 VK code; returns 0 on unrecognized input.
 uint16_t parseKeyToken(std::string_view raw) {
     const std::string_view trimmed = trimAscii(raw);
     if (trimmed.empty()) return 0;
@@ -156,16 +183,12 @@ uint16_t parseKeyToken(std::string_view raw) {
 
     const std::string low = asciiLower(trimmed);
     if (low.size() >= 2 && low[0] == 'f') {
-        bool allDigits = true;
-        for (size_t i = 1; i < low.size(); ++i) {
-            if (!std::isdigit(static_cast<unsigned char>(low[i]))) {
-                allDigits = false;
-                break;
-            }
-        }
-        if (allDigits) {
-            const int n = std::atoi(low.c_str() + 1);
-            if (n >= 1 && n <= 24) return static_cast<uint16_t>(VK_F1 + n - 1);
+        int n = 0;
+        const char* begin = low.data() + 1;
+        const char* end = low.data() + low.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, n, 10);
+        if (ec == std::errc{} && ptr == end && n >= 1 && n <= 24) {
+            return static_cast<uint16_t>(VK_F1 + n - 1);
         }
     }
     if (low.rfind("numpad", 0) == 0 && low.size() == 7 && std::isdigit(static_cast<unsigned char>(low[6]))) {
@@ -173,7 +196,10 @@ uint16_t parseKeyToken(std::string_view raw) {
     }
     if (low.rfind("vk_", 0) == 0 && low.size() > 3) {
         unsigned val = 0;
-        if (std::sscanf(low.c_str() + 3, "%x", &val) == 1 && val > 0 && val <= 0xFF) {
+        const char* begin = low.data() + 3;
+        const char* end = low.data() + low.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, val, 16);
+        if (ec == std::errc{} && ptr == end && val > 0 && val <= 0xFF) {
             return static_cast<uint16_t>(val);
         }
     }
@@ -182,7 +208,6 @@ uint16_t parseKeyToken(std::string_view raw) {
         if (asciiLower(entry.canonical) == low) return entry.vk;
     }
 
-    // Friendly aliases for manual editing of hotkeys.json
     if (low == "plus" || low == "equal" || low == "equals") return VK_OEM_PLUS;
     if (low == "minus" || low == "dash") return VK_OEM_MINUS;
     if (low == "comma") return VK_OEM_COMMA;
@@ -211,6 +236,10 @@ uint16_t parseKeyToken(std::string_view raw) {
     return 0;
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:MINIMAL_JSON_CODEC] Zero-dependency JSON string escaping and recursive-descent cursor
+// ----------------------------------------------------------------------------
+
 std::string jsonEscape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 4);
@@ -235,8 +264,8 @@ std::string jsonEscape(std::string_view s) {
     return out;
 }
 
-// Minimal recursive-descent JSON reader tailored for hotkeys.json
-// 专用于 hotkeys.json 的零依赖极简递归下降 JSON 读取器：支持标准转义、\uXXXX 转 UTF-8 以及跳过未知值。
+// Minimal recursive-descent JSON reader sufficient for flat or nested string-binding objects
+// while safely skipping unknown metadata values (numbers, booleans, nested objects/arrays).
 struct JsonCursor {
     std::string_view src;
     size_t pos = 0;
@@ -287,6 +316,7 @@ struct JsonCursor {
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u': {
+                    // Decodes BMP \uXXXX escapes to UTF-8 (sufficient for ASCII hotkey IDs/chords and skipped fields).
                     if (pos + 4 > src.size()) return false;
                     unsigned code = 0;
                     for (int i = 0; i < 4; ++i) {
@@ -320,7 +350,8 @@ struct JsonCursor {
         return false;
     }
 
-    bool skipValue() {
+    bool skipValue(int depth = 0) {
+        if (depth >= 64) return false;
         const char c = peek();
         if (c == '\0') return false;
         if (c == '"') {
@@ -334,7 +365,7 @@ struct JsonCursor {
                 std::string k;
                 if (!parseString(k)) return false;
                 if (!consume(':')) return false;
-                if (!skipValue()) return false;
+                if (!skipValue(depth + 1)) return false;
                 if (consume('}')) return true;
                 if (!consume(',')) return false;
             }
@@ -343,24 +374,58 @@ struct JsonCursor {
             ++pos;
             if (consume(']')) return true;
             while (true) {
-                if (!skipValue()) return false;
+                if (!skipValue(depth + 1)) return false;
                 if (consume(']')) return true;
                 if (!consume(',')) return false;
             }
         }
-        // number, true, false, null
-        const size_t start = pos;
-        while (pos < src.size()) {
-            const char ch = src[pos];
-            if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
-                break;
+        if (src.compare(pos, 4, "true") == 0) {
+            pos += 4;
+        } else if (src.compare(pos, 5, "false") == 0) {
+            pos += 5;
+        } else if (src.compare(pos, 4, "null") == 0) {
+            pos += 4;
+        } else {
+            size_t p = pos;
+            if (p < src.size() && src[p] == '-') ++p;
+            if (p >= src.size()) return false;
+            if (src[p] == '0') {
+                ++p;
+                if (p < src.size() && src[p] >= '0' && src[p] <= '9') return false;
+            } else if (src[p] >= '1' && src[p] <= '9') {
+                while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+            } else {
+                return false;
             }
-            ++pos;
+            if (p < src.size() && src[p] == '.') {
+                ++p;
+                if (p >= src.size() || src[p] < '0' || src[p] > '9') return false;
+                while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+            }
+            if (p < src.size() && (src[p] == 'e' || src[p] == 'E')) {
+                ++p;
+                if (p < src.size() && (src[p] == '+' || src[p] == '-')) ++p;
+                if (p >= src.size() || src[p] < '0' || src[p] > '9') return false;
+                while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+            }
+            pos = p;
         }
-        return pos > start;
+        if (pos < src.size()) {
+            const char ch = src[pos];
+            if (ch != ',' && ch != '}' && ch != ']' &&
+                ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+                return false;
+            }
+        }
+        return true;
     }
 };
 
+// ----------------------------------------------------------------------------
+// [SECTION:WIN32_FS_HELPERS] Win32 error formatting, recursive directory creation, and install-mode detection
+// ----------------------------------------------------------------------------
+
+// Formats a Win32 error code via FormatMessageW, falling back to a localized numeric error string.
 std::wstring formatWinError(DWORD err) {
     wchar_t* msg = nullptr;
     const DWORD len = FormatMessageW(
@@ -399,24 +464,26 @@ std::wstring readEnvVar(const wchar_t* name) {
 }
 
 bool startsWithPathPrefixIgnoreCase(const std::wstring& path, const std::wstring& prefix) {
-    if (prefix.empty() || path.size() < prefix.size()) return false;
     size_t prefixLen = prefix.size();
     while (prefixLen > 0 && (prefix[prefixLen - 1] == L'\\' || prefix[prefixLen - 1] == L'/')) {
         --prefixLen;
     }
-    if (prefixLen == 0 || path.size() < prefixLen) return false;
-    for (size_t i = 0; i < prefixLen; ++i) {
-        wchar_t a = path[i];
-        wchar_t b = prefix[i];
-        if (a == L'/') a = L'\\';
-        if (b == L'/') b = L'\\';
-        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
-        if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
-        if (a != b) return false;
+    if (prefixLen == 0 || path.size() < prefixLen || prefixLen > static_cast<size_t>(INT_MAX)) {
+        return false;
+    }
+    std::wstring pathHead = path.substr(0, prefixLen);
+    std::wstring normPrefix = prefix.substr(0, prefixLen);
+    std::replace(pathHead.begin(), pathHead.end(), L'/', L'\\');
+    std::replace(normPrefix.begin(), normPrefix.end(), L'/', L'\\');
+    if (CompareStringOrdinal(
+            pathHead.c_str(), static_cast<int>(prefixLen),
+            normPrefix.c_str(), static_cast<int>(prefixLen), TRUE) != CSTR_EQUAL) {
+        return false;
     }
     return path.size() == prefixLen || path[prefixLen] == L'\\' || path[prefixLen] == L'/';
 }
 
+// Win32: recursively creates missing parent directories, skipping drive roots ("C:\") and UNC "\\server\share\" prefixes.
 bool ensureParentDirectoryExists(const std::wstring& filePath) {
     const size_t lastSlash = filePath.find_last_of(L"\\/");
     if (lastSlash == std::wstring::npos || lastSlash == 0) return true;
@@ -432,7 +499,6 @@ bool ensureParentDirectoryExists(const std::wstring& filePath) {
     if (dir.size() >= 3 && dir[1] == L':' && (dir[2] == L'\\' || dir[2] == L'/')) {
         start = 3;
     } else if (dir.size() >= 2 && (dir[0] == L'\\' || dir[0] == L'/') && (dir[1] == L'\\' || dir[1] == L'/')) {
-        // UNC path \\server\share\...
         size_t sep = dir.find_first_of(L"\\/", 2);
         if (sep == std::wstring::npos) return true;
         sep = dir.find_first_of(L"\\/", sep + 1);
@@ -456,6 +522,8 @@ bool ensureParentDirectoryExists(const std::wstring& filePath) {
     return true;
 }
 
+// Win32: treats sibling uninstall.exe or installation under Program Files as installed mode
+// (where exeDir is typically read-only), directing hotkeys.json to %APPDATA%.
 bool detectInstalledMode(const std::wstring& exeDir) {
     const std::wstring uninstallerPath = joinPath(exeDir, L"uninstall.exe");
     const DWORD attrs = GetFileAttributesW(uninstallerPath.c_str());
@@ -483,13 +551,15 @@ std::wstring readRoamingAppDataDir() {
     return {};
 }
 
-} // namespace
+}
 
-// 全局内置快捷键规格表：采用 Obsidian 风格默认键位，分为文件与标签、视图与外观、
-// 编辑操作、Markdown 排版四大类，同时声明是否仅编辑器聚焦生效及是否允许长按连发。
+// ----------------------------------------------------------------------------
+// [SECTION:ACTION_CATALOG] Built-in Obsidian-style hotkey spec table and metadata lookup
+// ----------------------------------------------------------------------------
+
+// Invariant: each entry's ASCII id is a persisted JSON key and must remain backward-compatible.
 const std::vector<HotkeySpec>& HotkeyManager::specs() {
     static const std::vector<HotkeySpec> kSpecs = {
-        // --- File & Tabs ---
         {HotkeyAction::NewNote, HotkeyCategory::FileAndTabs, "file.new",
             L"\u65B0\u5EFA\u6587\u6863", L"New document", mkChord(kModCtrl, 'N'), false, false},
         {HotkeyAction::OpenFile, HotkeyCategory::FileAndTabs, "file.open",
@@ -529,7 +599,6 @@ const std::vector<HotkeySpec>& HotkeyManager::specs() {
         {HotkeyAction::CloseOtherTabs, HotkeyCategory::FileAndTabs, "tab.close_others",
             L"\u5173\u95ED\u5176\u4ED6\u6807\u7B7E\u9875", L"Close other tabs", KeyChord{}, false, false},
 
-        // --- View & Appearance ---
         {HotkeyAction::ToggleReadEdit, HotkeyCategory::ViewAndApp, "view.toggle_reading",
             L"\u5207\u6362\u9605\u8BFB / \u7F16\u8F91\u89C6\u56FE", L"Toggle reading / editing view", mkChord(kModCtrl, 'E'), false, false},
         {HotkeyAction::ViewEditor, HotkeyCategory::ViewAndApp, "view.editor",
@@ -555,7 +624,6 @@ const std::vector<HotkeySpec>& HotkeyManager::specs() {
         {HotkeyAction::ToggleLineWidth, HotkeyCategory::ViewAndApp, "view.toggle_line_width",
             L"\u5207\u6362\u9650\u5236\u884C\u5BBD", L"Toggle line width limit", KeyChord{}, false, false},
 
-        // --- Editing ---
         {HotkeyAction::Redo, HotkeyCategory::Editing, "editor.redo",
             L"\u91CD\u505A", L"Redo", mkChord(kModCtrl | kModShift, 'Z'), true, true},
         {HotkeyAction::PastePlain, HotkeyCategory::Editing, "editor.paste_plain",
@@ -573,7 +641,6 @@ const std::vector<HotkeySpec>& HotkeyManager::specs() {
         {HotkeyAction::DuplicateLine, HotkeyCategory::Editing, "editor.duplicate_line",
             L"\u590D\u5236\u5F53\u524D\u884C", L"Duplicate line", KeyChord{}, true, true},
 
-        // --- Markdown Formatting ---
         {HotkeyAction::ToggleBold, HotkeyCategory::Formatting, "format.bold",
             L"\u5207\u6362\u52A0\u7C97", L"Toggle bold", mkChord(kModCtrl, 'B'), true, false},
         {HotkeyAction::ToggleItalic, HotkeyCategory::Formatting, "format.italic",
@@ -646,6 +713,10 @@ const wchar_t* HotkeyManager::actionLabel(HotkeyAction action, bool english) {
     return (english && sp->labelEn && sp->labelEn[0] != L'\0') ? sp->labelEn : sp->label;
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:BINDINGS_CONFLICTS_MATCHING] Binding storage, customization queries, conflict resolution, and chord matching
+// ----------------------------------------------------------------------------
+
 HotkeyManager::HotkeyManager() {
     resetAll();
 }
@@ -706,7 +777,6 @@ void HotkeyManager::resetAll() {
     }
 }
 
-// 查找与指定命令共享同一非空快捷键的其他命令（未绑定状态不视为冲突）。
 std::vector<HotkeyAction> HotkeyManager::conflictsFor(HotkeyAction action) const {
     std::vector<HotkeyAction> out;
     const KeyChord mine = chordFor(action);
@@ -741,7 +811,6 @@ bool HotkeyManager::hasAnyConflict() const {
     return conflictActionCount() > 0;
 }
 
-// 解决快捷键冲突：保留 keepAction 的当前绑定，清空其余同键位命令并返回被清空数量。
 int HotkeyManager::resolveConflictsKeeping(HotkeyAction keepAction) {
     const KeyChord target = chordFor(keepAction);
     if (target.empty()) return 0;
@@ -756,7 +825,6 @@ int HotkeyManager::resolveConflictsKeeping(HotkeyAction keepAction) {
     return cleared;
 }
 
-// 匹配按键组合对应的命令列表；若无直接匹配，则将小键盘 +/-/0 回退到主键盘 =/-/0 以兼容缩放快捷键。
 std::vector<HotkeyAction> HotkeyManager::matchChord(const KeyChord& chord) const {
     std::vector<HotkeyAction> matches;
     if (chord.empty()) return matches;
@@ -767,8 +835,7 @@ std::vector<HotkeyAction> HotkeyManager::matchChord(const KeyChord& chord) const
     }
     if (!matches.empty()) return matches;
 
-    // Convenient numpad fallback for Obsidian zoom shortcuts (Ctrl+Numpad+ / - / 0)
-    // whenever the numpad key itself isn't explicitly bound to another command.
+    // Fallback: map Numpad +, -, and 0 to OEM +, -, and '0' when no explicit numpad binding exists.
     uint16_t fallbackVk = 0;
     if (chord.vk == VK_ADD) fallbackVk = VK_OEM_PLUS;
     else if (chord.vk == VK_SUBTRACT) fallbackVk = VK_OEM_MINUS;
@@ -785,6 +852,7 @@ std::vector<HotkeyAction> HotkeyManager::matchChord(const KeyChord& chord) const
     return matches;
 }
 
+// Perf: allocation-free dispatch lookup capped at 4 simultaneous matches for WM_KEYDOWN handling.
 size_t HotkeyManager::matchChordInto(const KeyChord& chord, std::array<HotkeyAction, 4>& out) const {
     if (chord.empty()) return 0;
     size_t count = 0;
@@ -813,6 +881,10 @@ size_t HotkeyManager::matchChordInto(const KeyChord& chord, std::array<HotkeyAct
     return count;
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:CHORD_FORMAT_AND_PARSE] Public chord formatting, serialization, parsing, and validation
+// ----------------------------------------------------------------------------
+
 std::wstring HotkeyManager::formatModifiersPrefix(uint8_t modifiers) {
     std::wstring out;
     if (modifiers & kModCtrl) out += L"Ctrl+";
@@ -836,13 +908,11 @@ std::string HotkeyManager::serializeChord(const KeyChord& chord) {
     return out;
 }
 
-// 解析组合键字符串（如 "Ctrl+Shift+T"、"Mod+="、"Ctrl++"、"Ctrl+Numpad+"）：
-// 空串视为合法的显式解绑；特殊处理末尾 '+' 避免被分隔符拆空，最后经 isValidChord 校验。
 bool HotkeyManager::parseChord(std::string_view text, KeyChord& out) {
     out = {};
     const std::string_view trimmed = trimAscii(text);
     if (trimmed.empty()) {
-        return true; // Explicitly unbound
+        return true;
     }
 
     uint8_t mods = kModNone;
@@ -854,12 +924,12 @@ bool HotkeyManager::parseChord(std::string_view text, KeyChord& out) {
             parts.push_back(trimmed.substr(i));
             break;
         }
-        // Handle trailing '+' or 'Numpad+' as the actual key token (e.g. "Ctrl++" or "Ctrl+Numpad+")
+        // Preserve a trailing '+' (e.g. "Ctrl++") as a literal plus key token rather than an empty segment.
         if (plus == trimmed.size() - 1) {
             if (plus == i) {
                 parts.push_back("+");
             } else {
-                parts.push_back(trimmed.substr(i)); // e.g. "Numpad+"
+                parts.push_back(trimmed.substr(i));
             }
             break;
         }
@@ -871,6 +941,7 @@ bool HotkeyManager::parseChord(std::string_view text, KeyChord& out) {
 
     if (parts.empty()) return false;
 
+    // Accept common cross-platform modifier aliases (Control/Mod/Cmd -> Ctrl, Option -> Alt).
     for (size_t idx = 0; idx + 1 < parts.size(); ++idx) {
         const std::string low = asciiLower(trimAscii(parts[idx]));
         if (low == "ctrl" || low == "control" || low == "mod" || low == "cmd") {
@@ -915,21 +986,19 @@ bool HotkeyManager::isModifierVk(uint16_t vk) {
     }
 }
 
-// 校验组合键是否合法：禁止单独修饰键；仅 F1..F24 允许无修饰单按，
-// 其余按键（含 Esc）必须搭配 Ctrl 或 Alt，以免劫持正常文本输入与弹窗取消键。
 bool HotkeyManager::isValidChord(const KeyChord& chord) {
-    if (chord.vk == 0 || isModifierVk(chord.vk)) return false;
-    // Function keys F1..F24 are valid with or without modifiers
+    if (chord.vk == 0 || (chord.vk >= 0x01 && chord.vk <= 0x06) || isModifierVk(chord.vk)) return false;
     if (chord.vk >= VK_F1 && chord.vk <= VK_F24) return true;
-    // Escape alone is reserved for cancelling dialogs/settings/recording
     if (chord.vk == VK_ESCAPE) {
         return (chord.modifiers & (kModCtrl | kModAlt)) != 0;
     }
-    // All other keys require Ctrl or Alt so regular typing & navigation aren't hijacked
     return (chord.modifiers & (kModCtrl | kModAlt)) != 0;
 }
 
-// 仅序列化与默认键位不同的差量覆盖项（包含显式解绑后的空串），保持配置简洁且便于随版本升级默认方案。
+// ----------------------------------------------------------------------------
+// [SECTION:JSON_AND_FILE_PERSISTENCE] JSON codec, atomic file save/load, and portable/installed path resolution
+// ----------------------------------------------------------------------------
+
 std::string HotkeyManager::toJson() const {
     std::string out;
     out.reserve(512);
@@ -959,10 +1028,8 @@ std::string HotkeyManager::toJson() const {
     return out;
 }
 
-// 从 JSON 文本加载快捷键覆写：自动剥离 UTF-8 BOM，同时兼容嵌套 "bindings" 对象与用户手写的扁平键值格式；
-// 仅在整体语法解析成功后才重置并应用覆写，避免损坏文件污染当前内存配置。
 bool HotkeyManager::loadFromJson(std::string_view json) {
-    // Strip UTF-8 BOM if present
+    // Strip optional UTF-8 BOM before parsing.
     if (json.size() >= 3 &&
         static_cast<unsigned char>(json[0]) == 0xEF &&
         static_cast<unsigned char>(json[1]) == 0xBB &&
@@ -1007,7 +1074,6 @@ bool HotkeyManager::loadFromJson(std::string_view json) {
             if (key == "bindings" && cur.peek() == '{') {
                 if (!parseBindingsObject(cur)) return false;
             } else if (cur.peek() == '"') {
-                // Also accept flat { "format.bold": "Ctrl+Alt+B" } user-edited files
                 std::string val;
                 if (!cur.parseString(val)) return false;
                 const HotkeyAction act = actionFromId(key);
@@ -1025,6 +1091,10 @@ bool HotkeyManager::loadFromJson(std::string_view json) {
         }
     }
 
+    cur.skipWs();
+    if (cur.pos != cur.src.size()) return false;
+
+    // Invariant: commit parsed overrides only after the entire JSON document parses cleanly.
     resetAll();
     for (const auto& [act, chord] : parsedOverrides) {
         setChord(act, chord);
@@ -1032,12 +1102,17 @@ bool HotkeyManager::loadFromJson(std::string_view json) {
     return true;
 }
 
-// 读取快捷键配置文件（限制 4MB 上限防止异常大文件拖垮内存）并委托 loadFromJson 解析。
 bool HotkeyManager::loadFromFile(const std::wstring& path) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
+    if (GetFileType(file) != FILE_TYPE_DISK) {
+        CloseHandle(file);
+        return false;
+    }
 
+    // Guard against corrupt or misdirected files with a 4 MiB ceiling.
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 4 * 1024 * 1024) {
         CloseHandle(file);
@@ -1049,7 +1124,11 @@ bool HotkeyManager::loadFromFile(const std::wstring& path) {
     while (totalRead < content.size()) {
         DWORD chunk = 0;
         const DWORD toRead = static_cast<DWORD>(content.size() - totalRead);
-        if (!ReadFile(file, content.data() + totalRead, toRead, &chunk, nullptr) || chunk == 0) {
+        if (!ReadFile(file, content.data() + totalRead, toRead, &chunk, nullptr)) {
+            CloseHandle(file);
+            return false;
+        }
+        if (chunk == 0) {
             break;
         }
         totalRead += chunk;
@@ -1059,7 +1138,6 @@ bool HotkeyManager::loadFromFile(const std::wstring& path) {
     return loadFromJson(content);
 }
 
-// 原子保存快捷键配置：先确保父目录存在，再写入同目录 .tmp 临时文件并 FlushFileBuffers 落盘，最后通过 MoveFileExW 替换目标文件。
 bool HotkeyManager::saveToFile(const std::wstring& path, std::wstring* errorOut) const {
     if (!ensureParentDirectoryExists(path)) {
         if (errorOut) *errorOut = formatWinError(GetLastError());
@@ -1067,46 +1145,15 @@ bool HotkeyManager::saveToFile(const std::wstring& path, std::wstring* errorOut)
     }
 
     const std::string json = toJson();
-    const std::wstring tempPath = path + L".tmp";
-
-    HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        if (errorOut) *errorOut = formatWinError(GetLastError());
-        return false;
-    }
-
-    DWORD totalWritten = 0;
-    bool writeOk = true;
-    while (totalWritten < json.size()) {
-        DWORD chunk = 0;
-        const DWORD toWrite = static_cast<DWORD>(json.size() - totalWritten);
-        if (!WriteFile(file, json.data() + totalWritten, toWrite, &chunk, nullptr)) {
-            if (errorOut) *errorOut = formatWinError(GetLastError());
-            writeOk = false;
-            break;
-        }
-        totalWritten += chunk;
-    }
-    if (writeOk) {
-        FlushFileBuffers(file);
-    }
-    CloseHandle(file);
-
-    if (!writeOk) {
-        DeleteFileW(tempPath.c_str());
-        return false;
-    }
-
-    if (!MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        if (errorOut) *errorOut = formatWinError(GetLastError());
-        DeleteFileW(tempPath.c_str());
+    std::wstring err;
+    if (!writeDocument(path, json, false, err)) {
+        if (errorOut) *errorOut = std::move(err);
         return false;
     }
     return true;
 }
 
-// 获取当前可执行文件所在目录（动态倍增缓冲区以兼容超长路径），用于定位便携式 hotkeys.json。
+// Win32: grows buffer up to 32768 wchar_t to handle extended Windows paths beyond MAX_PATH.
 std::wstring executableDirectory() {
     std::wstring buf(MAX_PATH, L'\0');
     while (true) {
@@ -1143,4 +1190,4 @@ std::wstring defaultHotkeysFilePath() {
     return resolveHotkeysFilePath(exeDir, installed ? readRoamingAppDataDir() : std::wstring{}, installed);
 }
 
-} // namespace moying
+}

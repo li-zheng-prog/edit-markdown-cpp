@@ -1,5 +1,25 @@
+// ============================================================================
+// @file    src/pixel_draw.h
+// @module  ui.pixel_draw
+// @layer   UI
+// @brief   Public GDI/GDI+ rendering primitives, reusable offscreen buffers, UI fonts, vector icons, and Material You controls.
+// @deps    <windows.h>, apple_corners.h, theme.h, C++ STL
+// @exports GraphicsSession, DoubleBuffer, CachedBuffer, ScopedClip, Icon, ButtonVariant, SegmentedItem, font/DPI helpers, shape/text/icon/control APIs
+// @index
+//   [SECTION:SESSION_AND_BUFFERS] GDI+ Session, Offscreen Buffers, and Scoped Clipping
+//   [SECTION:ICONS_AND_TYPES] Vector Icon Identifiers and Control Option Types
+//   [SECTION:FONTS_AND_DPI] UI Font Configuration and DPI Scaling Helpers
+//   [SECTION:SHAPE_PRIMITIVES] Solid, Squircle, Circle, Tab, and Elevated Surface Primitives
+//   [SECTION:ICONS_AND_TEXT] Vector Icon Rasterizer and Mixed-Script Text Drawing
+//   [SECTION:MATERIAL_CONTROLS] Material You Buttons, FAB, Switch, Segmented Control, Swatch, and Snackbar
+// @invariants
+//   - A live GraphicsSession must outlive all GDI+ drawing calls and CachedBuffer instances.
+//   - All drawing APIs take physical-pixel coordinates/RECTs and Win32 COLORREF (0x00BBGGRR) with separate BYTE alpha where supported.
+//   - CachedBuffer in alphaAware mode stores 32bpp top-down premultiplied BGRA (PixelFormat32bppPARGB); opaque mode uses PixelFormat32bppRGB.
+//   - Drawing functions bind automatically to the thread-local active CachedBuffer when passed its memDc; otherwise they create a transient GDI+ Graphics.
+// ============================================================================
+
 #pragma once
-// Pixel / Material You 抗锯齿 UI 绘制库：封装 GDI+ 离屏缓存、同心连续圆角控件、矢量图标与混排文字渲染。
 #include <windows.h>
 #include <cstdint>
 #include <string_view>
@@ -9,7 +29,11 @@
 
 namespace moying::px {
 
-// RAII 管理 GDI+ 运行时会话及配套 CJK 字体缓存的生命周期
+// ----------------------------------------------------------------------------
+// [SECTION:SESSION_AND_BUFFERS] GDI+ Session, Offscreen Buffers, and Scoped Clipping
+// ----------------------------------------------------------------------------
+
+// Process/thread-level RAII guard initializing GDI+ on construction and flushing cached CJK fonts before GdiplusShutdown.
 class GraphicsSession {
 public:
     GraphicsSession();
@@ -22,7 +46,8 @@ private:
     bool initialized_ = false;
 };
 
-// 轻量级单帧双缓冲包装（用于模态弹窗/菜单等小窗口无闪烁绘制）
+// Short-lived per-paint offscreen compatible bitmap that BitBlts rect back to targetDc on destruction.
+// Sets viewport origin to (-rect.left, -rect.top) so callers paint in targetDc coordinates; falls back to targetDc if allocation fails.
 class DoubleBuffer {
 public:
     DoubleBuffer(HDC targetDc, const RECT& rect);
@@ -30,6 +55,7 @@ public:
     DoubleBuffer(const DoubleBuffer&) = delete;
     DoubleBuffer& operator=(const DoubleBuffer&) = delete;
 
+    // Returns the offscreen memory DC, or targetDc if offscreen allocation failed.
     HDC dc() const { return memDc_ ? memDc_ : targetDc_; }
 
 private:
@@ -40,7 +66,8 @@ private:
     RECT rect_{};
 };
 
-// 可复用 32bpp DIB 离屏画布：支持透明通道感知（Win11 Acrylic）、多矩形精确裁剪与页面切换快照合成
+// Reusable 32bpp top-down DIBSection + persistent GDI+ Bitmap/Graphics pair supporting both opaque and premultiplied-alpha rendering.
+// Supports nested activation on the calling thread, sub-surface origin translation, SSE2 alpha compositing, and layered-window presentation.
 class CachedBuffer {
 public:
     CachedBuffer() = default;
@@ -51,51 +78,79 @@ public:
     CachedBuffer& operator=(CachedBuffer&& other) noexcept;
     void swap(CachedBuffer& other) noexcept;
 
+    // Ensures backing DIB capacity/format (quantized to 64px multiples), installs clip/origin on GDI and GDI+,
+    // activates thread-local drawing context, and returns the buffer HDC (falls back to targetDc on alloc failure).
     HDC begin(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware = false,
         HRGN updateRgn = nullptr, int originX = 0, int originY = 0);
+    // Strict offscreen variant that returns nullptr instead of falling back to targetDc on allocation failure.
+    HDC beginOffscreen(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware = false,
+        HRGN updateRgn = nullptr, int originX = 0, int originY = 0);
+    // Excludes logical-coordinate rect r from both GDI and GDI+ clips and disables direct CPU pixel fast paths.
     void excludeRect(const RECT& r);
+    // Forces alpha bytes to 0xFF over logical-coordinate rect r in the 32bpp DIB (useful after GDI draws that zero alpha).
     void makeRectOpaque(const RECT& r);
+    // Deactivates thread-local context, resets transforms, and flushes queued GDI operations.
     void finish();
+    // Composites [0, 0, srcW, srcH) onto destDc at (offsetX, offsetY) clipped to [0, 0, destW, destH) with global opacity.
     void compositeOnto(HDC destDc, int destW, int destH, int offsetX, int offsetY,
         int srcW, int srcH, BYTE opacity) const;
+    // Composites buffer sub-rect onto destDc clipped to clipDest; uses SSE2 direct DIB blending when targeting another active CachedBuffer.
     void compositeSubRectOnto(HDC destDc, const RECT& clipDest, int destX, int destY,
         int srcX, int srcY, int srcW, int srcH, BYTE opacity) const;
+    // Draws src[0..srcW, 0..srcH) scaled into this buffer's active GDI+ surface using high-quality bilinear filtering.
     void drawScaledFrom(const CachedBuffer& src, int srcW, int srcH,
         float dstX, float dstY, float dstW, float dstH);
+    // Performs an opaque SRCCOPY BitBlt of buffer-local [srcX, srcY, w, h) onto destDc; returns false if empty/out of bounds.
     bool blitSubRectTo(HDC destDc, int destX, int destY, int srcX, int srcY, int w, int h) const;
+    // Returns type-erased Gdiplus::Bitmap* wrapping bits_ (nullptr until allocated).
     void* gdipBitmap() const { return gdipBitmap_; }
+    // Calls finish() and submits premultiplied BGRA surface to a WS_EX_LAYERED hwnd via UpdateLayeredWindow(ULW_ALPHA).
     bool presentLayered(HWND hwnd, POINT screenPos, SIZE size, BYTE opacity = 255);
+    // Calls finish() and BitBlts dirtyRect to targetDc; forceOpaqueTopRow sets y=0 alpha=0xFF to avoid DWM top-edge transparency glitches.
     void present(HDC targetDc, const RECT& dirtyRect, bool forceOpaqueTopRow = false);
+    // Deactivates context and frees all GDI and GDI+ backing objects.
     void reset();
+    // True when a valid memory DC and backing DIBSection are allocated.
     bool hasContent() const { return memDc_ != nullptr && bitmap_ != nullptr; }
+    // True when unclipped direct CPU pixel writes to bits_ are currently valid.
     bool canDirectPixelWrite() const { return bits_ != nullptr && fastPixelDirect_; }
+    // Zeroes BGRA pixels in r intersected with activeDirtyRect_ directly in DIB memory.
     void clearTransparentFast(const RECT& r);
+    // Converts contrasting grayscale/ClearType text scratch pixels into premultiplied colored glyphs directly onto bits_.
     void blendTextScratch(const RECT& dstRect, int srcW, int srcH, const uint32_t* srcPixels,
         int srcStride, COLORREF color, BYTE alpha, bool darkText, uint32_t bgFill);
+    // Tracks pending GDI writes on memDc_ so GDI+ or direct CPU DIB reads/writes flush beforehand.
+    void markGdiDirty() { gdiDirty_ = true; }
+    void flushGdiIfNeeded();
 
 private:
+    HDC beginImpl(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware,
+        HRGN updateRgn, int originX, int originY, bool allowFallback);
     void deactivateContext();
 
     HDC memDc_ = nullptr;
     HBITMAP bitmap_ = nullptr;
     HBITMAP oldBitmap_ = nullptr;
-    void* bits_ = nullptr;
-    void* gdipBitmap_ = nullptr;
-    void* gdipGraphics_ = nullptr;
-    int capW_ = 0;
-    int capH_ = 0;
-    int originX_ = 0;
-    int originY_ = 0;
-    bool alphaAware_ = false;
-    bool fastPixelDirect_ = false;
-    RECT activeDirtyRect_{};
-    HDC prevActiveDc_ = nullptr;
+    void* bits_ = nullptr;                // Top-down 32bpp BGRA DIB pixel memory owned by bitmap_.
+    void* gdipBitmap_ = nullptr;          // Owned Gdiplus::Bitmap* aliasing bits_ (type-erased from header).
+    void* gdipGraphics_ = nullptr;        // Owned Gdiplus::Graphics* targeting gdipBitmap_.
+    int capW_ = 0;                        // Allocated DIB width in physical px (64px quantized).
+    int capH_ = 0;                        // Allocated DIB height in physical px (64px quantized).
+    int originX_ = 0;                     // Logical-to-buffer X translation set by begin().
+    int originY_ = 0;                     // Logical-to-buffer Y translation set by begin().
+    bool alphaAware_ = false;             // True for PixelFormat32bppPARGB; false for PixelFormat32bppRGB.
+    bool fastPixelDirect_ = false;        // True while direct DIB pixel writes match active GDI/GDI+ clip.
+    bool gdiDirty_ = false;               // True when GDI calls have written to memDc_ since last GdiFlush().
+    RECT activeDirtyRect_{};              // Active dirty rect clamped in buffer-local pixel coordinates.
+    HDC prevActiveDc_ = nullptr;          // Saved outer thread-local context for nested CachedBuffer::begin().
     void* prevActiveGraphics_ = nullptr;
     bool prevActiveAlphaAware_ = false;
     CachedBuffer* prevActiveBuffer_ = nullptr;
     bool savedPrevActive_ = false;
 };
 
+// RAII clip guard that intersects rect on both GDI HDC and the active thread-local Gdiplus::Graphics,
+// disabling direct unclipped DIB writes for the duration of the scope.
 class ScopedClip {
 public:
     ScopedClip(HDC dc, const RECT& rect);
@@ -106,10 +161,15 @@ public:
 private:
     HDC dc_ = nullptr;
     int savedDc_ = 0;
-    void* gdipGraphics_ = nullptr;
+    void* gdipGraphics_ = nullptr;        // Non-owning active Gdiplus::Graphics* when dc matched t_activeDc.
     unsigned int gdipState_ = 0;
 };
 
+// ----------------------------------------------------------------------------
+// [SECTION:ICONS_AND_TYPES] Vector Icon Identifiers and Control Option Types
+// ----------------------------------------------------------------------------
+
+// Built-in procedural vector glyphs drawn on a 24x24 virtual grid via drawIcon().
 enum class Icon {
     None,
     Edit,
@@ -152,6 +212,7 @@ enum class Icon {
     Reset,
 };
 
+// Material 3 button emphasis roles controlling fill, foreground, and outline colors.
 enum class ButtonVariant {
     Filled,
     Tonal,
@@ -160,101 +221,132 @@ enum class ButtonVariant {
     Danger,
 };
 
+// Descriptor for one option inside drawSegmentedControl(); Icon::None enables an animated checkmark on the active item.
 struct SegmentedItem {
     std::wstring_view label;
     Icon icon = Icon::None;
 };
 
+// ----------------------------------------------------------------------------
+// [SECTION:FONTS_AND_DPI] UI Font Configuration and DPI Scaling Helpers
+// ----------------------------------------------------------------------------
+
+// Cached OS default UI font family and BCP-47 locale name; call refreshSystemDefaultFont() after system theme/font changes.
 const wchar_t* systemDefaultFontFamily();
 const wchar_t* systemDefaultLocaleName();
 void refreshSystemDefaultFont();
+// Sets global CJK and Latin UI font families used by mixed-script text rendering; changing zhFamily flushes companion HFONTs.
 void setGlobalUiFonts(std::wstring_view zhFamily, std::wstring_view enFamily);
 const wchar_t* uiZhFontFamily();
 const wchar_t* uiEnFontFamily();
 const wchar_t* preferredUiFontFamily();
 const wchar_t* preferredDisplayFontFamily();
 const wchar_t* preferredMonoFontFamily();
+// Creates a ClearType GDI font sized by character height (-pxHeight in physical px); caller owns and must DeleteObject.
 HFONT createUiFont(int pxHeight, int weight, const wchar_t* family);
 
+// Scales 96-DPI DIP values to physical pixels (clamping dpi >= 96); windowDpi falls back to system DPI when hwnd is null.
 int dpiScale(int value, int dpi);
 float dpiScaleF(float value, int dpi);
 int windowDpi(HWND hwnd);
 int scaleFor(HWND hwnd, int value);
 
+// ----------------------------------------------------------------------------
+// [SECTION:SHAPE_PRIMITIVES] Solid, Squircle, Circle, Tab, and Elevated Surface Primitives
+// ----------------------------------------------------------------------------
+
+// Clears r to transparent (0,0,0,0) when dc is the active alphaAware CachedBuffer; no-op on opaque DCs.
 void clearTransparent(HDC dc, const RECT& r);
+// Fills r with opaque color (preserves 0xFF alpha on alphaAware CachedBuffers via GDI+ SourceCopy; uses fast GDI otherwise).
 void fillSolid(HDC dc, const RECT& r, COLORREF color);
+// Fills r with explicit 0xFF alpha via a 1x1 32bpp DIB StretchBlt without GDI+; returns false on allocation/blit failure.
 bool fillSolidOpaque(HDC dc, const RECT& r, COLORREF color);
+// Fills r with translucent COLORREF + alpha (0..255) without edge anti-aliasing.
 void fillSolidAlpha(HDC dc, const RECT& r, COLORREF color, BYTE alpha);
+// Fills an Apple continuous-corner squircle inside r (radius in physical px).
 void fillRoundRect(HDC dc, const RECT& r, float radius, COLORREF fill);
 void fillRoundRectAlpha(HDC dc, const RECT& r, float radius, COLORREF fill, BYTE fillAlpha);
+// Fills a continuous-corner squircle with independent per-corner radii (TL, TR, BR, BL in physical px).
 void fillRoundRectRadii(HDC dc, const RECT& r, float rTL, float rTR, float rBR, float rBL,
     COLORREF fill, BYTE fillAlpha = 255);
 void fillRoundRectRadiiF(HDC dc, float x, float y, float w, float h,
     float rTL, float rTR, float rBR, float rBL, COLORREF fill, BYTE fillAlpha = 255);
+// Strokes and/or fills an inset-adjusted continuous-corner squircle so strokeWidth stays within r.
 void strokeRoundRect(HDC dc, const RECT& r, float radius, COLORREF stroke, float strokeWidth = 1.0f);
 void fillStrokeRoundRect(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF stroke, float strokeWidth = 1.0f);
 void fillStrokeRoundRectAlpha(HDC dc, const RECT& r, float radius, COLORREF fill, BYTE fillAlpha,
     COLORREF stroke, BYTE strokeAlpha, float strokeWidth = 1.0f);
+// Draws anti-aliased filled or stroked circles centered at (cx, cy) with radius in physical px.
 void fillCircle(HDC dc, float cx, float cy, float radius, COLORREF fill);
 void fillCircleAlpha(HDC dc, float cx, float cy, float radius, COLORREF fill, BYTE fillAlpha);
 void strokeCircle(HDC dc, float cx, float cy, float radius, COLORREF stroke, float strokeWidth = 1.5f);
 
-// Chrome / modern browser attached tab shape: Apple continuous squircle top corners + concave outward bottom feet.
-// Pass bottomOverlapPx > 0 to bridge seamlessly over a workspace card's top rim below `r.bottom`.
+// Draws a browser-style tab silhouette with continuous top corners, concave flared bottom feet,
+// optional bottomOverlapPx bridge covering the tab-bar seam, and a matching rim stroke.
 void drawBrowserTab(HDC dc, const RECT& r, float topRadius, float footRadius,
     COLORREF fill, COLORREF stroke, BYTE strokeAlpha, float strokeWidth = 1.0f,
     float bottomOverlapPx = 0.0f, BYTE fillAlpha = 255);
 
-// Apple Continuous-Corner Tonal Card with smooth squircle rim
+// Draws an elevated squircle card with subtle contact shadow, fast interior fill decomposition, and 1px outline.
 void drawCard(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outline, bool dark);
 
-// Apple Elevated Floating Surface (multi-layer soft ambient shadow + continuous-corner card + crisp rim)
+// Draws a multi-layer shadowed floating popover/menu surface scaled for dpi.
 void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COLORREF outline, bool dark, int dpi);
 
-// 释放当前线程中缓存的临时像素暂存区（如文本 Alpha 合成暂存 DIB）
+// Releases thread-local alpha-text scratch DIB and cached CJK companion HFONTs to reclaim idle memory.
 void trimScratchBuffers();
 
-// Material Symbols Rounded vector icon rendered in anti-aliased GDI+
+// ----------------------------------------------------------------------------
+// [SECTION:ICONS_AND_TEXT] Vector Icon Rasterizer and Mixed-Script Text Drawing
+// ----------------------------------------------------------------------------
+
+// Renders vector icon centered in bounds; strokeWidth is specified in 24px icon-grid units and scaled with bounds.
 void drawIcon(HDC dc, const RECT& bounds, Icon icon, COLORREF color, float strokeWidth = 1.75f, BYTE alpha = 255);
 
-// Crisp ClearType text rendering on double-buffered HDC
+// Draws UTF-16 text with optional CJK/Latin mixed-script font splitting and Win32 DrawText format flags.
+// Automatically routes through an alpha-preserving luminance scratch buffer when alpha < 255 or on alphaAware CachedBuffers.
 void drawText(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, HFONT font,
     UINT format = DT_SINGLELINE | DT_VCENTER | DT_LEFT, bool useUiMixedFonts = true);
 void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, BYTE alpha, HFONT font,
     UINT format = DT_SINGLELINE | DT_VCENTER | DT_LEFT, bool useUiMixedFonts = true);
+// Measures single-line width or max glyph height (physical px) across mixed-script runs.
 int measureTextWidth(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts = true);
 int measureTextHeight(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts = true);
 
-// Classic macOS Continuous-Corner Push Button (pass cornerRadius >= 0 for explicit concentric radius)
+// ----------------------------------------------------------------------------
+// [SECTION:MATERIAL_CONTROLS] Material You Buttons, FAB, Switch, Segmented Control, Swatch, and Snackbar
+// ----------------------------------------------------------------------------
+
+// Draws a Material squircle button with optional leading icon, state-layer tint, and focus ring.
+// cornerRadius < 0 selects the height-adaptive Apple button radius token.
 void drawPillButton(HDC dc, const RECT& r, std::wstring_view label, Icon icon, ButtonVariant variant,
     bool hovered, bool pressed, bool focused, const MaterialPalette& p, HFONT font, int dpi,
     float cornerRadius = -1.0f);
 
-// Apple Continuous Squircle FAB (pass cornerRadius >= 0 for explicit concentric radius inside a floating container)
+// Draws a Material floating action button; passing cornerRadius >= 0 treats the FAB as island-embedded and omits drop shadow.
 void drawFab(HDC dc, const RECT& r, Icon icon, bool hovered, bool pressed, const MaterialPalette& p, int dpi,
     float cornerRadius = -1.0f);
 
-// Apple Concentric Pill Switch (uniform concentric inset between track & thumb)
-// Pass animPos in [0.0f, 1.0f] (or < -0.5f to snap to `checked`) and stretchFactor in [0.0f, 1.0f]
-// (or < 0.0f to snap to `pressed`) for smooth spring gliding, press/kinetic elongation, and checkmark bloom.
+// Draws an animated Material toggle switch centered in r.
+// Sentinels: animPos < -0.5 snaps to checked (0 or 1); stretchFactor < 0 falls back to pressed ? 1 : 0.
 void drawSwitch(HDC dc, const RECT& r, bool checked, bool hovered, bool pressed, const MaterialPalette& p, int dpi,
     float animPos = -1.0f, float stretchFactor = -1.0f);
 
-// Apple Concentric Floating-Thumb Segmented Control (R_thumb = R_outer - pad)
-// Pass activePos >= 0.0f to smoothly animate the floating thumb & checkmarks between segments.
-// Pass optional segmentWeights (one positive weight per item) for content-fitted segment widths.
+// Partitions bounds horizontally into count equal or proportionally weighted integer-pixel segment rectangles.
 std::vector<RECT> computeSegmentRects(const RECT& bounds, size_t count);
 std::vector<RECT> computeWeightedSegmentRects(const RECT& bounds, const std::vector<int>& weights);
+// Draws a Material segmented control with sliding active thumb, fading dividers, and optional weighted widths.
+// Sentinels: cornerRadius < 0 / insetPad < 0 use adaptive tokens; activePos < 0 snaps to activeIndex; prevActiveIndex < 0 disables fade-out checkmark.
 void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<SegmentedItem>& items,
     int activeIndex, int hoveredIndex, int pressedIndex, const MaterialPalette& p, HFONT font, int dpi,
     float cornerRadius = -1.0f, int insetPad = -1, float activePos = -1.0f, int prevActiveIndex = -1,
     const std::vector<int>* segmentWeights = nullptr);
 
-// Android Pixel Wallpaper & Style 3-segment circular color swatch
+// Draws a three-sector circular accent color swatch with hover/selection ring and centered check badge.
 void drawPixelSwatch(HDC dc, const RECT& bounds, COLORREF topHalf, COLORREF bottomLeft, COLORREF bottomRight,
     bool selected, bool hovered, const MaterialPalette& p, int dpi);
 
-// Inverse-Surface Floating Snackbar (continuous corners)
+// Draws an inverse-surface toast snackbar with drop shadow, leading check icon, and single-line message.
 void drawSnackbar(HDC dc, const RECT& bounds, std::wstring_view message, const MaterialPalette& p, HFONT font, int dpi);
 
-} // namespace moying::px
+}

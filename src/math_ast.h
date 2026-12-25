@@ -1,5 +1,30 @@
+// ============================================================================
+// @file    src/math_ast.h
+// @module  parser.math_ast
+// @layer   Parser
+// @brief   Markdown LaTeX math preprocessor API and UTF-16 math AST definitions.
+// @deps    STL only (<cstdint>, <string>, <string_view>, <vector>)
+// @exports kMathInlineStartUtf8, kMathInlineEndUtf8, kMathSentinelStart,
+//          kMathSentinelEnd, kMathBlockFenceLang, ExtractedMath,
+//          MathPreprocessResult, extractMarkdownMath, MathLinePrefix,
+//          scanMathLinePrefix, findUnescapedDoubleDollar,
+//          findTrailingClosingDoubleDollar, breaksBlockquoteMathContinuation,
+//          MathStyle, MathAccentKind, MathNodeKind, MathNode, parseLatexMath
+// @index
+//   [SECTION:MARKDOWN_EXTRACTION_API] Markdown math sentinels and extraction API
+//   [SECTION:MATH_AST_TYPES] LaTeX math AST enums, node tree, and parser entry
+// @invariants
+//   - Markdown preprocessing operates on UTF-8 std::string_view; LaTeX AST
+//     parsing operates on UTF-16 std::wstring_view.
+//   - Inline math placeholders use Unicode PUA sentinels (U+E000..U+E001) so
+//     md4c preserves them verbatim inside inline text runs.
+//   - Display math blocks are rewritten to fenced code blocks tagged with
+//     kMathBlockFenceLang whose body is the 0-based ExtractedMath index.
+//   - MathNode is a value-type tree; parseLatexMath enforces a depth limit
+//     (64) and never throws on malformed LaTeX input.
+// ============================================================================
+
 #pragma once
-// LaTeX 数学公式预处理与抽象语法树（AST）解析模块：纯 C++ 实现，无平台图形依赖，便于单元测试。
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -7,75 +32,85 @@
 
 namespace moying {
 
-// 在 md4c 解析阶段用于保护数学公式不被 CommonMark 规则改写的哨兵标记
-// Sentinel markers used to protect math expressions through md4c parsing.
-inline constexpr std::string_view kMathInlineStartUtf8 = "\xEE\x80\x80M"; // U+E000 + 'M'
-inline constexpr std::string_view kMathInlineEndUtf8 = "\xEE\x80\x81";    // U+E001
+// ----------------------------------------------------------------------------
+// [SECTION:MARKDOWN_EXTRACTION_API] Markdown math sentinels and extraction API
+// ----------------------------------------------------------------------------
+
+// UTF-8 placeholder delimiters emitted around inline math item indices:
+// "\uE000M<index>\uE001". Paired with UTF-16 sentinels below during layout.
+inline constexpr std::string_view kMathInlineStartUtf8 = "\xEE\x80\x80M";
+inline constexpr std::string_view kMathInlineEndUtf8 = "\xEE\x80\x81";
 inline constexpr wchar_t kMathSentinelStart = L'\uE000';
 inline constexpr wchar_t kMathSentinelEnd = L'\uE001';
+// Synthetic code-fence language used to tunnel display math through md4c.
 inline constexpr std::string_view kMathBlockFenceLang = "__moying_math_block__";
 
-// 预处理阶段提取出的单个数学公式项
+// One LaTeX formula extracted from Markdown prior to CommonMark parsing.
 struct ExtractedMath {
-    std::string latex;
-    bool display = false;
+    std::string latex;    // Raw UTF-8 LaTeX source without outer delimiters.
+    bool display = false; // True for display math ($$, \[...\], bare envs).
+    int sourceStartLine = 0; // 0-based inclusive start line in original document.
+    int sourceEndLine = 0;   // 0-based exclusive end line in original document.
 };
 
-// 数学公式预处理输出：替换哨兵后的 Markdown 文本与提取出的公式表
+// Preprocessed Markdown with math placeholders plus the indexed formula table.
 struct MathPreprocessResult {
-    std::string markdown;
-    std::vector<ExtractedMath> items;
+    std::string markdown;             // UTF-8 Markdown ready for md4c parsing.
+    std::vector<ExtractedMath> items; // Indexed by placeholder IDs in markdown.
+    std::vector<int> lineMap;         // lineMap[k] -> original 0-based line index of markdown line k.
 };
 
-// 扫描 UTF-8 Markdown，提取块级（$$...$$）与行内（$...$）公式并避开代码块、货币符号等误判
-// Scans UTF-8 Markdown, protecting block ($$...$$) and inline ($...$) math from
-// CommonMark emphasis/escape mangling while respecting code blocks, inline code,
-// blockquotes, tables, CJK adjacency, and currency ($5 / $10).
+// Scans UTF-8 Markdown and replaces inline/display LaTeX math with placeholders
+// while skipping fenced/indented code, code spans, HTML comments, URLs, and
+// currency heuristics.
 MathPreprocessResult extractMarkdownMath(std::string_view utf8);
 
-// 共享的块级公式行首前缀与定界符扫描辅助（供预览预处理与编辑器语法高亮保持完全一致）
+// Parsed blockquote and leading indentation geometry for a single Markdown line.
 struct MathLinePrefix {
-    int quoteDepth = 0;         // 剥离的引用层数 '>'（不超过 maxQuoteDepth）
-    size_t afterQuotes = 0;     // 最后一个被剥离的 '>'（含可选单空格）后的字节偏移
-    size_t firstNonSpace = 0;   // 引用前缀之后首个非空白字符的字节偏移
-    size_t indentAfterQuotes = 0;
+    int quoteDepth = 0;           // Count of leading '>' blockquote markers.
+    size_t afterQuotes = 0;       // Byte offset immediately after last '> ' marker.
+    size_t firstNonSpace = 0;     // Byte offset of first non-space/tab byte.
+    size_t indentAfterQuotes = 0; // Column indent after quotes (tab = 4 cols).
 };
 
-// 剥离行首最多 maxQuoteDepth 层 '>' 引用前缀（maxQuoteDepth < 0 表示不限制层数）
+// Strips up to maxQuoteDepth (-1 = unlimited) leading '>' blockquote prefixes
+// and measures post-quote indentation on a single UTF-8 line.
 MathLinePrefix scanMathLinePrefix(std::string_view line, int maxQuoteDepth = -1);
 
-// 查找从 from 起第一个未被奇数个反斜杠转义的 "$$"，未找到返回 npos
+// Returns the byte offset of the first unescaped exact "$$" run at/after from,
+// or std::string_view::npos if none exists (ignores "$$$" or longer runs).
 size_t findUnescapedDoubleDollar(std::string_view s, size_t from = 0);
 
-// 查找位于行尾（其后仅允许空格/Tab）且未被转义的闭合 "$$"，未找到返回 npos
+// Returns the byte offset of a trailing unescaped "$$" (ignoring trailing
+// spaces/tabs), or std::string_view::npos if the line does not end with "$$".
 size_t findTrailingClosingDoubleDollar(std::string_view s);
 
-// 判断在 openQuoteDepth 层引用块内打开的多行 $$ 公式遇到当前行时是否应中止向后扫描
-// （兼容 Obsidian 风格懒续行，仅在浅层空行、围栏代码块、ATX 标题、分隔线或新 Callout 时中止）
+// Returns true if line terminates a multi-line display math lookahead inside
+// openQuoteDepth (e.g. fence opener, callout header, heading/HR, quote drop).
 bool breaksBlockquoteMathContinuation(std::string_view line, int openQuoteDepth, bool prevLineWasBlank = false);
 
-// ---------------------------------------------------------------------------
-// LaTeX 数学公式 AST 定义（纯 C++ 数据结构）
-// LaTeX Math AST (pure C++, headless and unit-testable)
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:MATH_AST_TYPES] LaTeX math AST enums, node tree, and parser entry
+// ----------------------------------------------------------------------------
 
-// 数学符号字体与排版样式分类
+// Typographic style and spacing class attached to MathNodeKind::Text leaves.
 enum class MathStyle : unsigned char {
-    Auto,        // Variables italic, digits/symbols upright
-    Roman,       // \mathrm, \text, upright functions (\sin, \log)
-    Bold,        // \mathbf, \boldsymbol
-    BoldItalic,  // \boldsymbol / \bm on italic variables & Greek
-    Italic,      // \mathit
-    Sans,        // \mathsf
-    Mono,        // \mathtt
-    Blackboard,  // \mathbb
-    Calligraphic,// \mathcal
-    Fraktur,     // \mathfrak
-    Operator,    // Binary / relation operators with surrounding spacing
-    BigOp,       // \sum, \prod, \int, \lim, etc.
-    Punct,       // Punctuation (, ; :) with trailing thin space
+    Auto,
+    Roman,
+    Bold,
+    BoldItalic,
+    Italic,
+    Sans,
+    Mono,
+    Blackboard,
+    Calligraphic,
+    Fraktur,
+    Operator,
+    BigOp,
+    Punct,
 };
 
+// Visual accent or decoration kind for MathNodeKind::Accent nodes.
 enum class MathAccentKind : unsigned char {
     Hat,
     WideHat,
@@ -107,6 +142,7 @@ enum class MathAccentKind : unsigned char {
     Boxed,
 };
 
+// Structural discriminator for MathNode.
 enum class MathNodeKind : unsigned char {
     Row,
     Text,
@@ -117,59 +153,61 @@ enum class MathNodeKind : unsigned char {
     Delimited,
     Accent,
     Matrix,
-    OverUnder,   // \overset / \underset / \stackrel
-    ExtArrow,    // \xrightarrow / \xleftarrow / ...
+    OverUnder,
+    ExtArrow,
     Color,
     Phantom,
 };
 
+// Recursive value-type AST node produced by parseLatexMath and consumed by
+// layoutMathAst. Unused fields keep neutral defaults depending on kind.
 struct MathNode {
     MathNodeKind kind = MathNodeKind::Row;
     MathStyle style = MathStyle::Auto;
     MathAccentKind accent = MathAccentKind::Hat;
 
-    std::wstring text;
-    std::wstring leftDelim;
-    std::wstring rightDelim;
-    std::wstring colorName;
-    std::wstring arrowKind;
-    float spaceEm = 0.0f;
-    float delimScale = 0.0f;
+    std::wstring text;       // UTF-16 glyph/text payload (Text).
+    std::wstring leftDelim;  // Left delimiter glyph; empty = invisible '.' (Delimited/Matrix).
+    std::wstring rightDelim; // Right delimiter glyph; empty = invisible '.' (Delimited/Matrix).
+    std::wstring colorName;  // CSS hex or named color string (Color).
+    std::wstring arrowKind;  // Command name without backslash (ExtArrow, e.g. L"xrightarrow").
+    float spaceEm = 0.0f;    // Horizontal spacing in em units (Space; may be negative).
+    float delimScale = 0.0f; // > 0 em height multiplier for \big..\Bigg manual delimiters (Text).
 
-    bool hasBar = true;           // Frac: true for \frac, false for \binom
-    int displayOverride = -1;     // -1 inherit, 0 textstyle, 1 displaystyle
-    int limitsMode = -1;          // -1 auto, 0 nolimits (side), 1 limits (above/below)
-    int scriptSizeLevel = 0;      // 0 normal, 1 \scriptstyle, 2 \scriptscriptstyle
-    bool isIntegralLike = false;  // \int defaults to side limits even in display mode
-    bool isAligned = false;       // aligned/align: alternating right/left column alignment
-    bool isCases = false;         // cases: left brace + left-aligned columns
-    bool isSmall = false;         // smallmatrix
-    bool isNamedOp = false;       // named upright operator (\sin, \Pr, \operatorname, ...)
-    bool isMiddleDelim = false;   // \middle delimiter inside \left...\right
-    bool forceBold = false;       // preserve Operator/BigOp/Punct spacing while rendering bold
-    bool isColumnSep = false;     // unescaped '&' candidate for top-level aligned split
-    int phantomMode = 0;          // 0 \phantom, 1 \hphantom, 2 \vphantom
+    bool hasBar = true;          // Frac: true for \frac/\over, false for \binom/\choose/\atop.
+    int displayOverride = -1;    // -1 inherit, 0 force textstyle, 1 force displaystyle.
+    int limitsMode = -1;         // Scripts: -1 auto, 0 \nolimits, 1 \limits.
+    int scriptSizeLevel = 0;     // 0 normal, 1 \scriptstyle, 2 \scriptscriptstyle.
+    bool isIntegralLike = false; // BigOp integrals keep side limits unless \limits is forced.
+    bool isAligned = false;      // Matrix: alternating right/left alignment for align environments.
+    bool isCases = false;        // Matrix: left-aligned columns for cases/rcases environments.
+    bool isSmall = false;        // Matrix: compact font/gaps for smallmatrix, subarray, \substack.
+    bool isNamedOp = false;      // Text: named operator (\sin, \lim, \operatorname) needing thin space.
+    bool isMiddleDelim = false;  // Text inside Delimited row: marks a scalable \middle delimiter.
+    bool forceBold = false;      // Preserves bold weight on Operator/Punct/BigOp inside \mathbf/\bm.
+    bool isColumnSep = false;    // Raw '&' marker used to split top-level '\\' rows into columns.
+    bool explicitStyle = false;  // True when styled by \mathbf, \mathrm, etc. (protects inner scope).
+    bool isTextMode = false;     // True for \text, \textbf, etc. subtrees (immune to outer math style).
+    bool explicitNormalSize = false; // True for \displaystyle/\textstyle (resets script size to baseEm).
+    int phantomMode = 0;         // Phantom: 0 full (\phantom), 1 width-only (\hphantom), 2 height-only (\vphantom).
 
-    // Child slots:
-    // Row: children = sequence
-    // Frac: children[0] = num, children[1] = den
-    // Sqrt: children[0] = radicand, optional children[1] = index
-    // Scripts: children[0] = base, children[1] = sub (may be empty Row), children[2] = sup (may be empty Row)
-    // Delimited / Accent / Color / Phantom: children[0] = body
-    // OverUnder: children[0] = base, children[1] = over (may be empty), children[2] = under (may be empty)
-    // ExtArrow: children[0] = over, children[1] = under (may be empty)
+    // Child slots by kind:
+    //   Row: ordered items; Frac: [num, den]; Sqrt: [radicand, opt index];
+    //   Scripts: [base, sub, sup]; Delimited/Accent/Color/Phantom: [body];
+    //   OverUnder: [base, over, under]; ExtArrow: [over, under].
     std::vector<MathNode> children;
 
-    // Matrix rows & cells
+    // Matrix payload: 2D grid of cell ASTs and optional per-column 'l'/'c'/'r' specs.
     std::vector<std::vector<MathNode>> rows;
-    std::string colAligns; // 'l', 'c', 'r'
+    std::string colAligns;
 
     bool isEmpty() const {
         return kind == MathNodeKind::Row && children.empty() && text.empty();
     }
 };
 
-// Parses a LaTeX math expression into a structured 2D MathNode AST.
+// Parses a UTF-16 LaTeX math expression into a MathNode tree. Never throws;
+// unknown commands degrade to literal "\cmd" text leaves.
 MathNode parseLatexMath(std::wstring_view latex);
 
-} // namespace moying
+}

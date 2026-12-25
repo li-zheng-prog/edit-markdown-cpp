@@ -1,4 +1,21 @@
-// Windows Markdown 文件图标与打开方式（HKCU）注册模块实现。
+// ============================================================================
+// @file    src/file_assoc.cpp
+// @module  platform.file_assoc
+// @layer   Platform
+// @brief   Win32 registry and shell-notification implementation for Markdown file associations.
+// @deps    file_assoc.h, Win32 Registry & Shell (<shlobj.h>), STL (<cwchar>).
+// @exports Implements file_assoc.h and internal 64-bit registry reconciliation helpers.
+// @index
+//   [SECTION:REGISTRY_HELPERS] 64-Bit Registry Query & Idempotent Write Helpers
+//   [SECTION:MACHINE_CHECK] HKLM Registration Verification & HKCU Shadow Detection
+//   [SECTION:SHELL_FORMATTERS] Executable Path & Shell String Formatters
+//   [SECTION:ASSOCIATION_SYNC] Shell Registration Reconciliation & Explorer Notification
+// @invariants
+//   - Every registry access uses KEY_WOW64_64KEY so 32-bit/64-bit views stay consistent.
+//   - Existing matching values are left untouched so `changed` accurately gates SHChangeNotify.
+//   - Any pre-existing HKCU ProgID/Applications/Capabilities key shadows HKLM in HKCR and disables the HKLM skip path.
+// ============================================================================
+
 #include "file_assoc.h"
 #include <shlobj.h>
 #include <cwchar>
@@ -6,6 +23,11 @@
 namespace moying {
 namespace {
 
+// ----------------------------------------------------------------------------
+// [SECTION:REGISTRY_HELPERS] 64-Bit Registry Query & Idempotent Write Helpers
+// ----------------------------------------------------------------------------
+
+// Locale-independent ordinal case-insensitive comparison for Windows paths and ProgIDs.
 bool equalsIgnoreCase(std::wstring_view a, std::wstring_view b) {
     if (a.size() != b.size()) return false;
     return CompareStringOrdinal(
@@ -14,6 +36,7 @@ bool equalsIgnoreCase(std::wstring_view a, std::wstring_view b) {
         TRUE) == CSTR_EQUAL;
 }
 
+// Joins an optional test-isolation prefix with a relative registry subkey path.
 std::wstring joinSubKey(std::wstring_view prefix, std::wstring_view subKey) {
     if (prefix.empty()) return std::wstring(subKey);
     std::wstring out(prefix);
@@ -26,12 +49,14 @@ std::wstring joinSubKey(std::wstring_view prefix, std::wstring_view subKey) {
 
 bool regKeyExists(HKEY root, const std::wstring& subKey) {
     HKEY key = nullptr;
+    // Win32: Force KEY_WOW64_64KEY so queries hit the canonical 64-bit registry view.
     const LONG rc = RegOpenKeyExW(root, subKey.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
     if (rc != ERROR_SUCCESS) return false;
     RegCloseKey(key);
     return true;
 }
 
+// Reads a REG_SZ or REG_EXPAND_SZ value and trims any trailing NUL padding returned by Win32.
 bool readRegStringValue(HKEY root, const std::wstring& subKey, const wchar_t* valueName, std::wstring& out) {
     out.clear();
     HKEY key = nullptr;
@@ -49,12 +74,15 @@ bool readRegStringValue(HKEY root, const std::wstring& subKey, const wchar_t* va
         RegCloseKey(key);
         return true;
     }
-    std::wstring buf(bytes / sizeof(wchar_t), L'\0');
-    rc = RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<BYTE*>(buf.data()), &bytes);
+    const size_t capChars = (bytes + sizeof(wchar_t) - 1) / sizeof(wchar_t);
+    std::wstring buf(capChars, L'\0');
+    DWORD bufBytes = static_cast<DWORD>(capChars * sizeof(wchar_t));
+    rc = RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<BYTE*>(buf.data()), &bufBytes);
     RegCloseKey(key);
     if (rc != ERROR_SUCCESS) {
         return false;
     }
+    buf.resize(std::min<size_t>(capChars, bufBytes / sizeof(wchar_t)));
     while (!buf.empty() && buf.back() == L'\0') {
         buf.pop_back();
     }
@@ -72,6 +100,7 @@ bool regValueExists(HKEY root, const std::wstring& subKey, const wchar_t* valueN
     return rc == ERROR_SUCCESS;
 }
 
+// Creates subKey if absent and writes REG_SZ only when the existing value is missing, wrong type, or differs.
 bool ensureRegStringValue(
     HKEY root,
     const std::wstring& subKey,
@@ -100,10 +129,13 @@ bool ensureRegStringValue(
         existingType == REG_SZ) {
         std::wstring current;
         if (existingBytes >= sizeof(wchar_t)) {
-            current.resize(existingBytes / sizeof(wchar_t), L'\0');
+            const size_t capChars = (existingBytes + sizeof(wchar_t) - 1) / sizeof(wchar_t);
+            current.resize(capChars, L'\0');
+            DWORD bufBytes = static_cast<DWORD>(capChars * sizeof(wchar_t));
             if (RegQueryValueExW(
                     key, valueName, nullptr, &existingType,
-                    reinterpret_cast<BYTE*>(current.data()), &existingBytes) == ERROR_SUCCESS) {
+                    reinterpret_cast<BYTE*>(current.data()), &bufBytes) == ERROR_SUCCESS) {
+                current.resize(std::min<size_t>(capChars, bufBytes / sizeof(wchar_t)));
                 while (!current.empty() && current.back() == L'\0') {
                     current.pop_back();
                 }
@@ -138,6 +170,7 @@ bool ensureRegStringValue(
     return true;
 }
 
+// Creates subKey if absent and ensures a zero-length REG_NONE marker value (used by OpenWithProgids).
 bool ensureRegNoneValue(
     HKEY root,
     const std::wstring& subKey,
@@ -172,6 +205,11 @@ bool ensureRegNoneValue(
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:MACHINE_CHECK] HKLM Registration Verification & HKCU Shadow Detection
+// ----------------------------------------------------------------------------
+
+// Returns true when HKLM already holds matching associations for this exe and no HKCU keys shadow them.
 bool isMachineRegistrationUpToDate(
     std::wstring_view exeFileName,
     std::wstring_view fileIconLoc,
@@ -180,7 +218,8 @@ bool isMachineRegistrationUpToDate(
     const std::wstring progIdKey = std::wstring(L"Software\\Classes\\") + kFileAssocProgId;
     const std::wstring appExeKey = std::wstring(L"Software\\Classes\\Applications\\") + std::wstring(exeFileName);
 
-    // 若当前用户下已存在同名 HKCU 覆盖项，HKCR 会优先取 HKCU，此时不能仅依赖 HKLM，应继续同步 HKCU。
+    // Invariant: HKCR merges HKCU over HKLM; if any HKCU override key exists it may hold stale paths,
+    // so we must fall through and reconcile HKCU instead of assuming HKLM wins.
     if (regKeyExists(HKEY_CURRENT_USER, progIdKey) ||
         regKeyExists(HKEY_CURRENT_USER, appExeKey) ||
         regKeyExists(HKEY_CURRENT_USER, kFileAssocCapabilitiesSubKey)) {
@@ -216,10 +255,15 @@ bool isMachineRegistrationUpToDate(
     return true;
 }
 
-} // namespace
+}
+
+// ----------------------------------------------------------------------------
+// [SECTION:SHELL_FORMATTERS] Executable Path & Shell String Formatters
+// ----------------------------------------------------------------------------
 
 std::wstring currentExecutablePath() {
     std::wstring buf(MAX_PATH, L'\0');
+    // Win32: GetModuleFileNameW truncates without returning required length; double buffer up to 32768 cap.
     while (true) {
         const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
         if (len == 0) return {};
@@ -246,6 +290,7 @@ std::wstring extractExecutableFileName(std::wstring_view exePath) {
 
 std::wstring formatShellIconLocation(std::wstring_view exePath, int iconIndexOrNegResourceId) {
     if (exePath.empty()) return {};
+    // Win32: Explorer parses icon locations by splitting on the comma; quote exePath only if it contains one.
     const bool needsQuotes = exePath.find(L',') != std::wstring_view::npos;
     std::wstring out;
     out.reserve(exePath.size() + 16);
@@ -267,6 +312,26 @@ std::wstring formatShellOpenCommand(std::wstring_view exePath) {
     return out;
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:ASSOCIATION_SYNC] Shell Registration Reconciliation & Explorer Notification
+// ----------------------------------------------------------------------------
+
+bool isMachineFileAssociationDisabled(HKEY root, std::wstring_view rootPrefix) {
+    if (!root) return false;
+    const std::wstring subKey = joinSubKey(rootPrefix, kFileAssocAppRegSubKey);
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subKey.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD value = 1;
+    DWORD bytes = sizeof(value);
+    const LONG rc = RegQueryValueExW(
+        key, kFileAssocRegisterValueName, nullptr, &type, reinterpret_cast<BYTE*>(&value), &bytes);
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS && type == REG_DWORD && value == 0;
+}
+
 FileAssociationResult ensureMarkdownFileAssociations(
     std::wstring_view exePath,
     const FileAssociationOptions& options) {
@@ -280,18 +345,25 @@ FileAssociationResult ensureMarkdownFileAssociations(
         return result;
     }
 
+    // Win32: Index 0 selects the primary app icon; negative resource ID selects the document file icon.
     const std::wstring appIconLoc = formatShellIconLocation(exePath, 0);
     const std::wstring fileIconLoc = formatShellIconLocation(exePath, -kMarkdownFileIconResourceId);
     const std::wstring openCommand = formatShellOpenCommand(exePath);
 
     if (options.skipIfMachineUpToDate &&
         options.targetRoot == HKEY_CURRENT_USER &&
-        options.rootPrefix.empty() &&
-        isMachineRegistrationUpToDate(exeFileName, fileIconLoc, appIconLoc, openCommand)) {
-        result.ok = true;
-        result.changed = false;
-        result.usedMachineRegistration = true;
-        return result;
+        options.rootPrefix.empty()) {
+        if (isMachineFileAssociationDisabled()) {
+            result.ok = true;
+            result.changed = false;
+            return result;
+        }
+        if (isMachineRegistrationUpToDate(exeFileName, fileIconLoc, appIconLoc, openCommand)) {
+            result.ok = true;
+            result.changed = false;
+            result.usedMachineRegistration = true;
+            return result;
+        }
     }
 
     const wchar_t* progIdDesc = options.englishUi ? L"Markdown Document" : L"Markdown \u6587\u6863";
@@ -309,14 +381,12 @@ FileAssociationResult ensureMarkdownFileAssociations(
     bool allOk = true;
     bool changed = false;
 
-    // 1. Applications\<exe>：覆盖通过“打开方式 -> 选择其他应用”直接选中 exe 的场景
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(appExeBase), L"FriendlyAppName", kFileAssocAppDisplayName, false, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(appExeBase + L"\\DefaultIcon"), nullptr, fileIconLoc, true, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(appExeBase + L"\\shell\\open"), L"FriendlyAppName", kFileAssocAppDisplayName, false, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(appExeBase + L"\\shell\\open"), L"MultiSelectModel", L"Document", false, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(appExeBase + L"\\shell\\open\\command"), nullptr, openCommand, true, changed);
 
-    // 2. 专属 ProgID（EditMarkdown.Document）：覆盖“默认应用”与 OpenWithProgids 场景
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(progIdBase), nullptr, progIdDesc, false, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(progIdBase), L"FriendlyTypeName", progIdDesc, false, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(progIdBase + L"\\DefaultIcon"), nullptr, fileIconLoc, true, changed);
@@ -329,13 +399,11 @@ FileAssociationResult ensureMarkdownFileAssociations(
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(progIdBase + L"\\shell\\open"), L"MultiSelectModel", L"Document", false, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(progIdBase + L"\\shell\\open\\command"), nullptr, openCommand, true, changed);
 
-    // 3. Windows 默认应用能力（RegisteredApplications + Capabilities\FileAssociations）
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(kFileAssocCapabilitiesSubKey), L"ApplicationName", kFileAssocAppDisplayName, false, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(kFileAssocCapabilitiesSubKey), L"ApplicationDescription", appCapDesc, false, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(kFileAssocCapabilitiesSubKey), L"ApplicationIcon", appIconLoc, true, changed);
     allOk &= ensureRegStringValue(options.targetRoot, keyOf(kFileAssocRegisteredAppsSubKey), kFileAssocAppDisplayName, kFileAssocCapabilitiesSubKey, true, changed);
 
-    // 4. 为常见 Markdown 扩展名注册候选关联（不修改默认 ProgID 或 UserChoice）
     const std::wstring supportedTypesKey = keyOf(appExeBase + L"\\SupportedTypes");
     const std::wstring fileAssocCapKey = keyOf(std::wstring(kFileAssocCapabilitiesSubKey) + L"\\FileAssociations");
     for (const wchar_t* ext : kMarkdownFileExtensions) {
@@ -347,6 +415,7 @@ FileAssociationResult ensureMarkdownFileAssociations(
 
     result.ok = allOk;
     result.changed = changed;
+    // Win32: Notify Shell only when a registry value actually changed to avoid Explorer icon flicker on startup.
     if (allOk && changed && options.notifyShell) {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     }
@@ -354,6 +423,9 @@ FileAssociationResult ensureMarkdownFileAssociations(
 }
 
 FileAssociationResult ensureCurrentUserMarkdownFileAssociations(bool englishUi) {
+    if (isMachineFileAssociationDisabled()) {
+        return FileAssociationResult{true, false, false};
+    }
     const std::wstring exePath = currentExecutablePath();
     if (exePath.empty()) {
         return {};
@@ -363,4 +435,4 @@ FileAssociationResult ensureCurrentUserMarkdownFileAssociations(bool englishUi) 
     return ensureMarkdownFileAssociations(exePath, options);
 }
 
-} // namespace moying
+}

@@ -1,13 +1,22 @@
-// ===========================================================================
-// Markdown 源码高亮与传统 RTF 渲染模块
-//
-// 职责：
-// 1. 编辑器源码高亮（highlight）：逐行识别块级结构（围栏代码块、块级公式、
-//    缩进代码块、引用块/Callout、ATX/Setext 标题、分隔线、列表与表格），
-//    并结合行内着色状态机与 syntax.cpp 词法器实现内嵌代码高亮。
-// 2. 传统 RTF 渲染（renderMarkdown）：基于 md4c 回调流式生成 RTF 文档，
-//    保留用于核心单元测试与兼容性路径。
-// ===========================================================================
+// ============================================================================
+// @file    src/markdown.cpp
+// @module  parser.markdown
+// @layer   Parser
+// @brief   Implements Scintilla Markdown syntax highlighting, extra blank-line preservation, and legacy md4c-to-RTF rendering.
+// @deps    markdown.h, document.h, math_ast.h, syntax.h, theme.h, md4c (md4c.h, entity.h), STL
+// @exports highlightInto, highlight, preserveExtraBlankLines, renderMarkdown (plus internal inline/block/RTF helpers)
+// @index
+//   [SECTION:HELPERS_AND_STYLE_MAPPING] Low-Level Scanners, UTF-8 Punctuation, and Math Style Mapping
+//   [SECTION:INLINE_SPAN_SCANNER] Inline Markdown, Math, Link, and Emphasis Scanner
+//   [SECTION:BLOCK_HIGHLIGHTER] Block, Fence, Display-Math, List, Table, and Callout Highlighter
+//   [SECTION:BLANK_LINE_PREPROCESSOR] Extra Blank-Line Preservation Preprocessor
+//   [SECTION:LEGACY_RTF_RENDERER] Legacy md4c-to-RTF Renderer
+// @invariants
+//   - All highlighting offsets are UTF-8 byte indices; styles.size() == source.size().
+//   - Fenced code tokens map via static_cast<Syntax>(CodePlain + token); math tokens map to MathDelim..MathComment (40..48), skipping Scintilla reserved styles 32..39.
+//   - Display math detection shares delimiter/continuation predicates from math_ast.h so editor highlighting stays aligned with preview math extraction.
+//   - C md4c callbacks in renderMarkdown wrap C++ mutations in safe() so no exception crosses the C ABI boundary.
+// ============================================================================
 
 #include "markdown.h"
 #include "document.h"
@@ -27,11 +36,11 @@ extern "C" {
 #include <vector>
 
 namespace moying {
-namespace {
+// ----------------------------------------------------------------------------
+// [SECTION:HELPERS_AND_STYLE_MAPPING] Low-Level Scanners, UTF-8 Punctuation, and Math Style Mapping
+// ----------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// 字符分类与行级块特征检测辅助
-// ---------------------------------------------------------------------------
+namespace {
 
 bool space(char c) { return c == ' ' || c == '\t'; }
 bool digit(char c) { return c >= '0' && c <= '9'; }
@@ -44,7 +53,6 @@ size_t run(std::string_view s, size_t start, char c) {
     return end - start;
 }
 
-// 判定是否为独立水平分隔线（至少 3 个相同的 '-'/'*'/'_'，其间仅允许空白）
 bool isHrLine(std::string_view line, size_t first) {
     if (first >= line.size()) return false;
     const char ch = line[first];
@@ -57,7 +65,6 @@ bool isHrLine(std::string_view line, size_t first) {
     return count >= 3;
 }
 
-// 判定是否为 GFM 表格对齐分隔行（仅含 '-', '|', ':' 与空白，且同时包含 '-' 和 '|'）
 bool isTableSeparatorLine(std::string_view line, size_t first) {
     if (first >= line.size()) return false;
     bool hasDash = false;
@@ -71,7 +78,7 @@ bool isTableSeparatorLine(std::string_view line, size_t first) {
     return hasDash && hasPipe;
 }
 
-// 检测引用块内的 GitHub/Obsidian 风格提示标签（不区分大小写，兼容 [!tip]+ / [!tip]-）
+// Matches GitHub-style blockquote callout headers ([!NOTE], [!TIP], etc.) with optional fold suffix (+/-).
 bool looksCalloutTag(std::string_view s) {
     static constexpr std::string_view kTags[] = {
         "[!NOTE]", "[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"
@@ -94,6 +101,7 @@ bool looksCalloutTag(std::string_view s) {
     return false;
 }
 
+// Remaps syntax.cpp LaTeX CodeTokens into Scintilla math style slots (40..48, plus base Math=9).
 Syntax mathSyntaxFromCodeToken(CodeToken tok) {
     switch (tok) {
     case CodeToken::Comment:  return MathComment;
@@ -108,6 +116,7 @@ Syntax mathSyntaxFromCodeToken(CodeToken tok) {
     }
 }
 
+// Paints a LaTeX math body into styles at UTF-8 offset absStart using the shared "latex" lexer.
 void paintLatexSpan(
     std::vector<unsigned char>& styles,
     size_t absStart,
@@ -125,22 +134,21 @@ void paintLatexSpan(
     }
 }
 
-// 源码中的单行字节范围切片
 struct LineSlice {
     size_t start = 0;
-    size_t end = 0;      // excludes CR/LF
-    size_t nextStart = 0; // includes CR/LF
+    size_t end = 0;
+    size_t nextStart = 0;
 };
 
-// 行首嵌套引用（>）前缀及引用后缩进扫描结果
 struct QuoteScan {
     int depth = 0;
-    size_t contentStart = 0; // offset within line after all '>' prefixes and optional space
+    size_t contentStart = 0;
     size_t firstNonSpace = 0;
     size_t indent = 0;
 };
 
-// 剥离行首连续的引用标记 '>'（每个标记前允许最多 3 个空格，支持 maxDepth 上限），并按 Tab=4 统计正文缩进
+// Scans leading CommonMark blockquote '>' prefixes (up to maxDepth if >= 0) and computes
+// body start, first non-space byte offset, and tab-expanded column indent (tab = 4 cols).
 QuoteScan scanQuotePrefix(std::string_view line, int maxDepth = -1) {
     QuoteScan q{};
     size_t pos = 0;
@@ -182,6 +190,7 @@ size_t utf8LenMd(std::string_view s, size_t i) {
     return 1;
 }
 
+// Checks ASCII non-alnum and Unicode General/CJK/Fullwidth punctuation before pos for '_' intraword rules.
 bool isUtf8PunctBefore(std::string_view s, size_t pos, size_t floorPos) {
     if (pos <= floorPos) return true;
     const unsigned char prev = static_cast<unsigned char>(s[pos - 1]);
@@ -256,6 +265,7 @@ bool asciiStartsWithCI(std::string_view s, size_t pos, std::string_view prefix) 
     return true;
 }
 
+// Heuristic rejecting currency prose like "$100 ... $200" from being highlighted as inline LaTeX math.
 bool bodyLooksLikeCurrencySpan(std::string_view body) {
     if (body.empty() || !digit(body.front())) return false;
     size_t k = 0;
@@ -283,10 +293,85 @@ size_t stepBackslashMd(std::string_view line, size_t slashPos) {
     return slashPos + 1 + utf8LenMd(line, slashPos + 1);
 }
 
-// ---------------------------------------------------------------------------
-// 行内 Markdown 语法着色状态机
-// 按优先级扫描转义符、行内代码、表格竖线、行内数学公式、HTML/注释、链接/图片、高亮及强调/删除线
-// ---------------------------------------------------------------------------
+// Validates HTML tag syntax inside <...> (tag name of ASCII alnum/hyphens followed by '>', '/',
+// or whitespace + well-formed attributes) so comparison expressions like "x<y && z>w" are not
+// mishighlighted as HtmlTag.
+bool isValidHtmlTagInside(std::string_view inside) {
+    if (inside.empty()) return false;
+    size_t p = 0;
+    const bool isClosing = (inside[0] == '/');
+    if (isClosing) {
+        ++p;
+        if (p >= inside.size()) return false;
+    }
+    const char firstCh = inside[p];
+    if (!((firstCh >= 'a' && firstCh <= 'z') || (firstCh >= 'A' && firstCh <= 'Z'))) {
+        return false;
+    }
+    ++p;
+    while (p < inside.size() && (asciiAlphaNum(inside[p]) || inside[p] == '-')) {
+        ++p;
+    }
+    if (isClosing) {
+        while (p < inside.size() && space(inside[p])) ++p;
+        return p == inside.size();
+    }
+    if (p == inside.size()) return true;
+    if (inside[p] == '/') return p + 1 == inside.size();
+    if (!space(inside[p])) return false;
+
+    while (p < inside.size()) {
+        const size_t wsStart = p;
+        while (p < inside.size() && space(inside[p])) ++p;
+        if (p == inside.size()) return true;
+        if (inside[p] == '/') return p + 1 == inside.size();
+        if (p == wsStart) return false;
+
+        const char attrFirst = inside[p];
+        if (!((attrFirst >= 'a' && attrFirst <= 'z') ||
+              (attrFirst >= 'A' && attrFirst <= 'Z') ||
+              attrFirst == '_' || attrFirst == ':')) {
+            return false;
+        }
+        ++p;
+        while (p < inside.size() &&
+               (asciiAlphaNum(inside[p]) || inside[p] == '_' ||
+                inside[p] == '.' || inside[p] == ':' || inside[p] == '-')) {
+            ++p;
+        }
+
+        size_t afterAttr = p;
+        while (afterAttr < inside.size() && space(inside[afterAttr])) ++afterAttr;
+        if (afterAttr < inside.size() && inside[afterAttr] == '=') {
+            p = afterAttr + 1;
+            while (p < inside.size() && space(inside[p])) ++p;
+            if (p >= inside.size()) return false;
+            if (inside[p] == '"' || inside[p] == '\'') {
+                const char q = inside[p++];
+                while (p < inside.size() && inside[p] != q) ++p;
+                if (p >= inside.size()) return false;
+                ++p;
+            } else {
+                const size_t valStart = p;
+                while (p < inside.size() && !space(inside[p]) &&
+                       inside[p] != '"' && inside[p] != '\'' && inside[p] != '=' &&
+                       inside[p] != '<' && inside[p] != '>' && inside[p] != '`') {
+                    ++p;
+                }
+                if (p == valStart) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// [SECTION:INLINE_SPAN_SCANNER] Inline Markdown, Math, Link, and Emphasis Scanner
+// ----------------------------------------------------------------------------
+
+// Single-pass inline scanner covering backtick code, table pipes, %% and <!-- --> comments,
+// inline $ / $$ LaTeX math, autolinks, HTML tags, bare URLs, [label](url) links, ==highlight==,
+// and */_/~ emphasis. Higher-precedence spans (code/math/comment/link) are not overwritten by emphasis.
 void paintInlineSpans(
     std::vector<unsigned char>& styles,
     size_t lineStart,
@@ -311,83 +396,111 @@ void paintInlineSpans(
         }
     };
 
-    // 开标记槽位：[0]=*, [1]=**, [2]=***, [3]=_, [4]=__, [5]=___, [6]=~, [7]=~~, [8]===
+    // Unclosed opener positions by delimiter slot:
+    // 0..2: *, **, *** | 3..5: _, __, ___ | 6..7: ~, ~~ | 8: ==
     size_t marks[9] = {
         line.npos, line.npos, line.npos,
         line.npos, line.npos, line.npos,
         line.npos, line.npos, line.npos
     };
 
+    // Fail-fast caches for delimiters already scanned to end-of-line without a match (avoids O(N^2)).
+    uint64_t noCloseTickMask = 0;
+    std::vector<size_t> noCloseLongTicks;
+    bool noClosePercentComment = false;
+    bool noDollarToEol = false;
+    bool noCloseHtmlComment = false;
+    bool noGtToEol = false;
+    bool noCloseBracketToEol = false;
+    std::vector<size_t> unclosedBrackets;
+    size_t unclosedBracketCursor = 0;
+    bool noCloseParenToEol = false;
+    std::vector<size_t> unclosedParens;
+    size_t unclosedParenCursor = 0;
+
+    auto isTickLengthUnmatched = [&](size_t tickCount) -> bool {
+        if (tickCount < 64) return (noCloseTickMask & (1ULL << tickCount)) != 0;
+        return std::find(noCloseLongTicks.begin(), noCloseLongTicks.end(), tickCount) != noCloseLongTicks.end();
+    };
+    auto markTickLengthUnmatched = [&](size_t tickCount) {
+        if (tickCount < 64) noCloseTickMask |= (1ULL << tickCount);
+        else noCloseLongTicks.push_back(tickCount);
+    };
+
     for (size_t i = fromOffset; i < line.size();) {
         const char ch = line[i];
 
-        // Backslash escape outside code spans
         if (ch == '\\' && i + 1 < line.size() && static_cast<unsigned char>(line[i + 1]) < 128) {
             i += 2;
             continue;
         }
 
-        // Inline code span `...` (CommonMark: match exact backtick run length on same line)
         if (ch == '`') {
             const size_t tickCount = run(line, i, '`');
-            size_t closeAt = line.npos;
-            for (size_t j = i + tickCount; j < line.size();) {
-                if (line[j] == '`') {
-                    const size_t closeRun = run(line, j, '`');
-                    if (closeRun == tickCount) {
-                        closeAt = j;
-                        break;
+            if (!isTickLengthUnmatched(tickCount)) {
+                size_t closeAt = line.npos;
+                for (size_t j = i + tickCount; j < line.size();) {
+                    if (line[j] == '`') {
+                        const size_t closeRun = run(line, j, '`');
+                        if (closeRun == tickCount) {
+                            closeAt = j;
+                            break;
+                        }
+                        j += closeRun;
+                        continue;
                     }
-                    j += closeRun;
+                    j += utf8LenMd(line, j);
+                }
+                if (closeAt != line.npos) {
+                    paint(i, closeAt + tickCount, Code);
+                    i = closeAt + tickCount;
                     continue;
                 }
-                j += utf8LenMd(line, j);
-            }
-            if (closeAt != line.npos) {
-                paint(i, closeAt + tickCount, Code);
-                i = closeAt + tickCount;
-                continue;
+                markTickLengthUnmatched(tickCount);
             }
             i += tickCount;
             continue;
         }
 
-        // Inline table pipe separator
         if (tableRow && ch == '|') {
             paint(i, i + 1, TablePipe);
             ++i;
             continue;
         }
 
-        // Obsidian inline comments: %% ... %%
         if (ch == '%' && i + 1 < line.size() && line[i + 1] == '%') {
-            const size_t closeComment = line.find("%%", i + 2);
-            if (closeComment != line.npos) {
-                paint(i, closeComment + 2, Comment);
-                i = closeComment + 2;
-                continue;
+            if (!noClosePercentComment) {
+                const size_t closeComment = line.find("%%", i + 2);
+                if (closeComment != line.npos) {
+                    paint(i, closeComment + 2, Comment);
+                    i = closeComment + 2;
+                    continue;
+                }
+                noClosePercentComment = true;
             }
         }
 
-        // Inline math ($...$ or $$...$$)
         if (ch == '$') {
             const auto dollars = run(line, i, '$');
             const bool prevAlnum = (dollars == 1 && i > fromOffset && asciiAlphaNum(line[i - 1]));
-            if (!prevAlnum && (dollars == 1 || dollars == 2) && i + dollars < line.size() &&
+            if (!noDollarToEol && !prevAlnum && (dollars == 1 || dollars == 2) && i + dollars < line.size() &&
                 (dollars == 2 || !space(line[i + dollars]))) {
                 size_t j = i + dollars;
                 size_t closeAt = line.npos;
+                bool stoppedBeforeEol = false;
                 while (j < line.size()) {
                     if (line[j] == '\\' && j + 1 < line.size()) {
                         j = stepBackslashMd(line, j);
                         continue;
                     }
-                    if (dollars == 1 && line[j] == '`') break;
+                    if (dollars == 1 && line[j] == '`') { stoppedBeforeEol = true; break; }
                     if (tableRow && line[j] == '|' &&
                         ((j > i + dollars && space(line[j - 1])) || (j + 1 < line.size() && space(line[j + 1])))) {
+                        stoppedBeforeEol = true;
                         break;
                     }
                     if (line[j] == '$') {
+                        stoppedBeforeEol = true;
                         const auto closeRun = run(line, j, '$');
                         if (closeRun == dollars) {
                             const std::string_view body = line.substr(i + dollars, j - (i + dollars));
@@ -406,6 +519,9 @@ void paintInlineSpans(
                     }
                     j += utf8LenMd(line, j);
                 }
+                if (!stoppedBeforeEol && j >= line.size()) {
+                    noDollarToEol = true;
+                }
                 if (closeAt != line.npos) {
                     paint(i, i + dollars, MathDelim);
                     paintLatexSpan(styles, lineStart + i + dollars, line.substr(i + dollars, closeAt - (i + dollars)));
@@ -418,44 +534,44 @@ void paintInlineSpans(
             continue;
         }
 
-        // HTML comments <!-- ... -->, autolinks <https://...>, and inline HTML tags <tag ...>
         if (ch == '<') {
-            if (line.compare(i, 4, "<!--") == 0) {
+            if (!noCloseHtmlComment && line.compare(i, 4, "<!--") == 0) {
                 const size_t closeHtmlC = line.find("-->", i + 4);
                 if (closeHtmlC != line.npos) {
                     paint(i, closeHtmlC + 3, Comment);
                     i = closeHtmlC + 3;
                     continue;
                 }
+                noCloseHtmlComment = true;
             }
-            const size_t gt = line.find('>', i + 1);
-            if (gt != line.npos) {
-                const std::string_view inside = line.substr(i + 1, gt - (i + 1));
-                bool hasSpaceOrLt = false;
-                for (char ic : inside) {
-                    if (space(ic) || ic == '<') { hasSpaceOrLt = true; break; }
-                }
-                if (!hasSpaceOrLt &&
-                    (asciiStartsWithCI(inside, 0, "http://") ||
-                     asciiStartsWithCI(inside, 0, "https://") ||
-                     asciiStartsWithCI(inside, 0, "mailto:") ||
-                     inside.find('@') != std::string_view::npos)) {
-                    paint(i, gt + 1, Link);
-                    i = gt + 1;
-                    continue;
-                }
-                if (!inside.empty() &&
-                    ((inside[0] >= 'a' && inside[0] <= 'z') || (inside[0] >= 'A' && inside[0] <= 'Z') ||
-                     (inside[0] == '/' && inside.size() >= 2 &&
-                      ((inside[1] >= 'a' && inside[1] <= 'z') || (inside[1] >= 'A' && inside[1] <= 'Z'))))) {
-                    paint(i, gt + 1, HtmlTag);
-                    i = gt + 1;
-                    continue;
+            if (!noGtToEol) {
+                const size_t gt = line.find('>', i + 1);
+                if (gt == line.npos) {
+                    noGtToEol = true;
+                } else {
+                    const std::string_view inside = line.substr(i + 1, gt - (i + 1));
+                    bool hasSpaceOrLt = false;
+                    for (char ic : inside) {
+                        if (space(ic) || ic == '<') { hasSpaceOrLt = true; break; }
+                    }
+                    if (!hasSpaceOrLt &&
+                        (asciiStartsWithCI(inside, 0, "http://") ||
+                         asciiStartsWithCI(inside, 0, "https://") ||
+                         asciiStartsWithCI(inside, 0, "mailto:") ||
+                         inside.find('@') != std::string_view::npos)) {
+                        paint(i, gt + 1, Link);
+                        i = gt + 1;
+                        continue;
+                    }
+                    if (isValidHtmlTagInside(inside)) {
+                        paint(i, gt + 1, HtmlTag);
+                        i = gt + 1;
+                        continue;
+                    }
                 }
             }
         }
 
-        // Bare URL autolinks https://... / http://...
         if ((ch == 'h' || ch == 'H') &&
             (i == fromOffset || space(line[i - 1]) || std::strchr("([{\"'*_", line[i - 1]) != nullptr) &&
             (asciiStartsWithCI(line, i, "https://") || asciiStartsWithCI(line, i, "http://"))) {
@@ -474,38 +590,93 @@ void paintInlineSpans(
             }
         }
 
-        // Links & images: [label](url) / ![alt](url) with balanced parentheses in URL
         if (ch == '[' || (ch == '!' && i + 1 < line.size() && line[i + 1] == '[')) {
             const size_t startAt = i;
-            size_t lb = (ch == '!') ? i + 1 : i;
-            size_t j = lb + 1;
-            int bracketDepth = 1;
-            while (j < line.size() && bracketDepth > 0) {
-                if (line[j] == '\\' && j + 1 < line.size()) { j = stepBackslashMd(line, j); continue; }
-                if (line[j] == '[') ++bracketDepth;
-                else if (line[j] == ']') --bracketDepth;
-                else j += utf8LenMd(line, j) - 1;
-                ++j;
-            }
-            if (bracketDepth == 0 && j < line.size() && line[j] == '(') {
-                size_t k = j + 1;
-                int parenDepth = 1;
-                while (k < line.size() && parenDepth > 0) {
-                    if (line[k] == '\\' && k + 1 < line.size()) { k = stepBackslashMd(line, k); continue; }
-                    if (line[k] == '(') ++parenDepth;
-                    else if (line[k] == ')') --parenDepth;
-                    else k += utf8LenMd(line, k) - 1;
-                    ++k;
+            const size_t lb = (ch == '!') ? i + 1 : i;
+            if (!noCloseBracketToEol) {
+                while (unclosedBracketCursor < unclosedBrackets.size() &&
+                       unclosedBrackets[unclosedBracketCursor] < lb) {
+                    ++unclosedBracketCursor;
                 }
-                if (parenDepth == 0) {
-                    paint(startAt, k, Link);
-                    i = k;
-                    continue;
+                const bool knownUnclosed = (unclosedBracketCursor < unclosedBrackets.size() &&
+                                            unclosedBrackets[unclosedBracketCursor] == lb);
+                if (!knownUnclosed) {
+                    size_t j = lb + 1;
+                    int bracketDepth = 1;
+                    bool sawCloseBracket = false;
+                    while (j < line.size() && bracketDepth > 0) {
+                        if (line[j] == '\\' && j + 1 < line.size()) { j = stepBackslashMd(line, j); continue; }
+                        if (line[j] == '[') ++bracketDepth;
+                        else if (line[j] == ']') { --bracketDepth; sawCloseBracket = true; }
+                        else j += utf8LenMd(line, j) - 1;
+                        ++j;
+                    }
+                    if (bracketDepth > 0) {
+                        if (!sawCloseBracket) {
+                            noCloseBracketToEol = true;
+                        } else if (unclosedBrackets.empty()) {
+                            std::vector<size_t> stk;
+                            stk.push_back(lb);
+                            for (size_t p = lb + 1; p < line.size();) {
+                                if (line[p] == '\\' && p + 1 < line.size()) { p = stepBackslashMd(line, p); continue; }
+                                if (line[p] == '[') { stk.push_back(p); ++p; }
+                                else if (line[p] == ']') {
+                                    if (!stk.empty()) stk.pop_back();
+                                    ++p;
+                                } else {
+                                    p += utf8LenMd(line, p);
+                                }
+                            }
+                            unclosedBrackets = std::move(stk);
+                            unclosedBracketCursor = 0;
+                        }
+                    } else if (j < line.size() && line[j] == '(' && !noCloseParenToEol) {
+                        while (unclosedParenCursor < unclosedParens.size() &&
+                               unclosedParens[unclosedParenCursor] < j) {
+                            ++unclosedParenCursor;
+                        }
+                        const bool knownUnclosedParen = (unclosedParenCursor < unclosedParens.size() &&
+                                                         unclosedParens[unclosedParenCursor] == j);
+                        if (!knownUnclosedParen) {
+                            size_t k = j + 1;
+                            int parenDepth = 1;
+                            bool sawCloseParen = false;
+                            while (k < line.size() && parenDepth > 0) {
+                                if (line[k] == '\\' && k + 1 < line.size()) { k = stepBackslashMd(line, k); continue; }
+                                if (line[k] == '(') ++parenDepth;
+                                else if (line[k] == ')') { --parenDepth; sawCloseParen = true; }
+                                else k += utf8LenMd(line, k) - 1;
+                                ++k;
+                            }
+                            if (parenDepth == 0) {
+                                paint(startAt, k, Link);
+                                i = k;
+                                continue;
+                            }
+                            if (!sawCloseParen) {
+                                noCloseParenToEol = true;
+                            } else if (unclosedParens.empty()) {
+                                std::vector<size_t> stk;
+                                stk.push_back(j);
+                                for (size_t p = j + 1; p < line.size();) {
+                                    if (line[p] == '\\' && p + 1 < line.size()) { p = stepBackslashMd(line, p); continue; }
+                                    if (line[p] == '(') { stk.push_back(p); ++p; }
+                                    else if (line[p] == ')') {
+                                        if (!stk.empty()) stk.pop_back();
+                                        ++p;
+                                    } else {
+                                        p += utf8LenMd(line, p);
+                                    }
+                                }
+                                unclosedParens = std::move(stk);
+                                unclosedParenCursor = 0;
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Highlight ==text==
         if (ch == '=') {
             const size_t n = run(line, i, '=');
             if (n == 2) {
@@ -520,7 +691,6 @@ void paintInlineSpans(
             continue;
         }
 
-        // Emphasis / strong / strong-italic / strikethrough (*, _, ~) with UTF-8 intraword '_' protection
         if (ch == '*' || ch == '_' || ch == '~') {
             const auto n = run(line, i, ch);
             if (n <= 3 && (ch != '~' || n <= 2)) {
@@ -556,6 +726,8 @@ void paintInlineSpans(
 bool detectListItemMarker(std::string_view body, size_t& markerWidth, size_t& markerBytes, char& markerKind);
 bool isFenceOpener(std::string_view s, size_t& widthOut, char& charOut);
 
+// Consumes up to colsToStrip leading whitespace columns (tab = 4 cols) belonging to enclosing
+// list containers, returning the byte offset after the container prefix and remaining relative indent.
 size_t stripContainerColumns(std::string_view line, size_t start, size_t colsToStrip, size_t& outRelIndent, size_t& outFirstNonSpace) {
     size_t p = start;
     size_t consumed = 0;
@@ -575,14 +747,16 @@ size_t stripContainerColumns(std::string_view line, size_t start, size_t colsToS
     return containerOffset;
 }
 
-} // namespace
+}
 
-// 对整篇 Markdown 源码生成逐字节样式数组（原地写入 outStyles 以复用高水位容量）
+// ----------------------------------------------------------------------------
+// [SECTION:BLOCK_HIGHLIGHTER] Block, Fence, Display-Math, List, Table, and Callout Highlighter
+// ----------------------------------------------------------------------------
+
 void highlightInto(std::string_view source, std::vector<unsigned char>& styles) {
     styles.assign(source.size(), Normal);
     if (source.empty()) return;
 
-    // Split into lines with exact byte ranges
     std::vector<LineSlice> lines;
     for (size_t pos = 0; pos < source.size();) {
         const size_t nl = source.find_first_of("\r\n", pos);
@@ -600,6 +774,8 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
         }
     };
 
+    // Tracks open list item containers per blockquote nesting depth so nested fences,
+    // display math, and indented code blocks measure indentation relative to the active list body.
     struct OpenList {
         int quoteDepth = 0;
         size_t indent = 0;
@@ -619,7 +795,6 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
         const auto q = scanQuotePrefix(line);
         const size_t first = q.firstNonSpace;
 
-        // Paint quote prefix '>' markers cleanly as Quote
         if (q.depth > 0) {
             paintAbs(ls.start, ls.start + q.contentStart, Quote);
         }
@@ -628,7 +803,6 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
             listStack.pop_back();
         }
 
-        // Blank line (or empty quote line)
         if (first >= line.size()) {
             prevBlankOrIndentedCode = (q.depth == 0);
             prevWasBlankLine = true;
@@ -646,10 +820,11 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
         }
         size_t relIndent = 0;
         size_t relFirst = first;
-        const size_t bodyAfterContainer = stripContainerColumns(line, q.contentStart, containerCols, relIndent, relFirst);
+        stripContainerColumns(line, q.contentStart, containerCols, relIndent, relFirst);
 
-        // Paint fenced code block starting at `fenceCol` and advance `li`
-        auto handleFencedCodeBlock = [&](size_t fenceCol) {
+        // Concatenates stripped fence body lines into a single buffer so multi-line strings/comments
+        // tokenize continuously, then projects UTF-8 token spans back onto each source line.
+        auto handleFencedCodeBlock = [&](size_t fenceCol, size_t fenceContainerCols) {
             const char c = line[fenceCol];
             const size_t repeated = run(line, fenceCol, c);
             paintAbs(ls.start + fenceCol, ls.end, Fence);
@@ -678,14 +853,19 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
                     closeLine = k - 1;
                     break;
                 }
+                const size_t kf = kq.firstNonSpace;
+                if (fenceContainerCols > 0 && kf < kline.size() && kq.indent < fenceContainerCols) {
+                    closeLine = k - 1;
+                    break;
+                }
                 if (kq.depth > 0) {
                     paintAbs(ks.start, ks.start + kq.contentStart, Quote);
                 }
-                const size_t kf = kq.firstNonSpace;
                 size_t kRelIndent = kq.indent;
-                if (containerCols > 0) {
+                size_t strippedStart = kq.contentStart;
+                if (fenceContainerCols > 0) {
                     size_t dummyFirst = kf;
-                    stripContainerColumns(kline, kq.contentStart, containerCols, kRelIndent, dummyFirst);
+                    strippedStart = stripContainerColumns(kline, kq.contentStart, fenceContainerCols, kRelIndent, dummyFirst);
                 }
                 if (kRelIndent <= 3 && kf < kline.size() && kline[kf] == c) {
                     const size_t krep = run(kline, kf, c);
@@ -695,11 +875,13 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
                         break;
                     }
                 }
-                const size_t bodyOff = ks.start + kq.contentStart;
+                const size_t bodyOff = ks.start + strippedStart;
                 const size_t bodyLen = ks.end - bodyOff;
                 mapLines.push_back({bodyOff, bodyLen, codeBuf.size()});
                 codeBuf.append(source.substr(bodyOff, bodyLen));
                 codeBuf.push_back('\n');
+                // Win32: paint line endings with CodePlain so Scintilla SCI_STYLESETEOLFILLED
+                // extends the code-block background cleanly to the right margin.
                 if (useCodeBlockStyle) {
                     paintAbs(ks.end, ks.nextStart, CodePlain);
                 }
@@ -715,6 +897,7 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
                     for (const auto& sp : tokens) {
                         const size_t tStart = sp.start;
                         const size_t tEnd = static_cast<size_t>(sp.start) + sp.length;
+                        // Invariant: Syntax::CodePlain..CodeRegex (11..26) matches CodeToken (0..15) 1-to-1.
                         const Syntax syn = static_cast<Syntax>(CodePlain + static_cast<unsigned char>(sp.token));
                         while (lineIdx < mapLines.size() &&
                                mapLines[lineIdx].bufStart + mapLines[lineIdx].srcLen <= tStart) {
@@ -736,7 +919,6 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
                     }
                 }
             } else {
-                // Bare untagged ``` stays flat Syntax::Code
                 for (const auto& ml : mapLines) {
                     paintAbs(ml.srcStart, ml.srcStart + ml.srcLen, Code);
                 }
@@ -749,7 +931,8 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
             paraStartLine = lines.size();
         };
 
-        // Paint display math $$ ... $$ starting at `mathCol` and return true if consumed as display block
+        // Highlights single-line and multi-line $$ ... $$ display math blocks using math_ast.h
+        // delimiter/continuation helpers so editor styling stays in lockstep with preview extraction.
         auto handleDisplayMathBlock = [&](size_t mathCol) -> bool {
             const std::string_view afterOpen = line.substr(mathCol + 2);
             const size_t firstClose = findUnescapedDoubleDollar(afterOpen);
@@ -868,30 +1051,12 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
             return true;
         };
 
-        // Check list item marker relative to active container (or top-level outer list if dedented)
         size_t markerW = 0, markerB = 0;
         char markerKind = 0;
         bool isListMarkerLine = false;
         size_t itemIndentCols = q.indent;
-        if (relIndent <= 3 && detectListItemMarker(line.substr(bodyAfterContainer), markerW, markerB, markerKind)) {
+        if (relIndent <= 3 && detectListItemMarker(line.substr(first), markerW, markerB, markerKind)) {
             isListMarkerLine = true;
-            markerB += bodyAfterContainer - first;
-        } else if (q.indent < containerCols) {
-            size_t outerCols = 0;
-            for (size_t idx = listStack.size(); idx > 0; --idx) {
-                if (listStack[idx - 1].quoteDepth == q.depth && listStack[idx - 1].contentIndent <= q.indent) {
-                    outerCols = listStack[idx - 1].contentIndent;
-                    break;
-                }
-            }
-            size_t oRel = 0, oFirst = first;
-            const size_t oOff = stripContainerColumns(line, q.contentStart, outerCols, oRel, oFirst);
-            if (oRel <= 3 && detectListItemMarker(line.substr(oOff), markerW, markerB, markerKind)) {
-                isListMarkerLine = true;
-                markerB += oOff - first;
-                containerCols = outerCols;
-                relIndent = oRel;
-            }
         }
 
         if (isListMarkerLine) {
@@ -909,7 +1074,6 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
 
             if (q.depth > 0) paintAbs(ls.start + first, ls.end, Quote);
 
-            // Paint bullet/ordinal marker (`-`, `*`, `+`, or `1.` / `1)`) cleanly up to spaces before content
             size_t markerTokEnd = first;
             if (line[first] == '-' || line[first] == '*' || line[first] == '+') {
                 markerTokEnd = first + 1;
@@ -934,7 +1098,7 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
                 size_t fw = 0;
                 char fc = 0;
                 if (isFenceOpener(line.substr(inlineStart), fw, fc)) {
-                    handleFencedCodeBlock(inlineStart);
+                    handleFencedCodeBlock(inlineStart, listStack.back().contentIndent);
                     continue;
                 }
                 if (line.compare(inlineStart, 2, "$$") == 0 && handleDisplayMathBlock(inlineStart)) {
@@ -963,21 +1127,18 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
         const char c = line[first];
         const size_t repeated = (c == '`' || c == '~') ? run(line, first, c) : 0;
 
-        // 1. Fenced code block (```lang or ~~~lang), including inside blockquotes & nested lists
         if (relIndent <= 3 && repeated >= 3 &&
             (c == '~' || line.find('`', first + repeated) == std::string_view::npos)) {
-            handleFencedCodeBlock(first);
+            handleFencedCodeBlock(first, containerCols);
             continue;
         }
 
-        // 2. Display Math Block ($$ ... $$ single-line or multi-line)
         if (relIndent <= 3 && c == '$' && first + 1 < line.size() && line[first + 1] == '$') {
             if (handleDisplayMathBlock(first)) {
                 continue;
             }
         }
 
-        // 3. Indented code block (CommonMark: ONLY if preceded by blank line or indented code)
         if (relIndent >= 4 && prevBlankOrIndentedCode) {
             paintAbs(ls.start + q.contentStart, ls.end, Code);
             prevBlankOrIndentedCode = true;
@@ -987,12 +1148,10 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
             continue;
         }
 
-        // 4. Default quote body background style before inner block/inline detection
         if (q.depth > 0) {
             paintAbs(ls.start + first, ls.end, Quote);
         }
 
-        // 5. GitHub/Obsidian Callout header inside blockquote (> [!NOTE], > [!TIP]+ title, ...)
         if (q.depth > 0 && looksCalloutTag(line.substr(first))) {
             const size_t closeBr = line.find(']', first);
             if (closeBr != std::string_view::npos) {
@@ -1016,14 +1175,14 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
         bool isTableLine = false;
         if (relIndent <= 3 && hashes > 0 && hashes <= 6 &&
             (first + hashes == line.size() || space(line[first + hashes]))) {
-            // ATX Heading (# .. ######) with inline formatting preserved
             paintAbs(ls.start + first, ls.end, Heading);
             paintInlineSpans(styles, ls.start, line, first + hashes, false, Heading);
             inTable = false;
             paraStartLine = lines.size();
+        // Setext heading underline (=== / ---) at top-level quote depth retroactively promotes
+        // Normal bytes on preceding paragraph lines (paraStartLine..li-1) to Heading.
         } else if (q.depth == 0 && relIndent <= 3 && underline > 0 && paraStartLine < li &&
                    line.find_first_not_of(" \t", first + underline) == std::string_view::npos) {
-            // Setext heading underline (=== or --- directly below paragraph lines)
             for (size_t pl = paraStartLine; pl < li; ++pl) {
                 for (size_t p = lines[pl].start; p < lines[pl].end; ++p) {
                     if (styles[p] == Normal) styles[p] = Heading;
@@ -1036,7 +1195,6 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
             prevWasBlankLine = false;
             continue;
         } else if (relIndent <= 3 && isHrLine(line, first)) {
-            // Standalone Horizontal Rule (---, ***, ___)
             paintAbs(ls.start + first, ls.end, Marker);
             inTable = false;
             paraStartLine = lines.size();
@@ -1044,7 +1202,6 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
             prevWasBlankLine = false;
             continue;
         } else if (isTableSeparatorLine(line, first)) {
-            // GFM Table alignment separator row (| --- | :---: | ---: |)
             paintAbs(ls.start + first, ls.end, TablePipe);
             inTable = true;
             paraStartLine = lines.size();
@@ -1052,7 +1209,6 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
             prevWasBlankLine = false;
             continue;
         } else {
-            // Detect Markdown pipe table row (starts with '|', followed by separator row, or body row inside table)
             bool isHeaderRow = false;
             if (line.find('|', first) != std::string_view::npos) {
                 const bool nextIsSep = (li + 1 < lines.size()) &&
@@ -1098,13 +1254,14 @@ std::vector<unsigned char> highlight(std::string_view source) {
     return styles;
 }
 
-// ---------------------------------------------------------------------------
-// 连续多余空行预处理：严格保持标准 Markdown 单换行与单空行分段语义，
-// 并将块间超过 1 行的连续空行（k >= 2）编码为内部哨兵围栏块（携带额外空行数 k - 1）
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:BLANK_LINE_PREPROCESSOR] Extra Blank-Line Preservation Preprocessor
+// ----------------------------------------------------------------------------
 
 namespace {
 
+// Parses CommonMark unordered (-, *, +) and ordered (1..9 digits + '.' or ')') list markers.
+// Invariant: per CommonMark, >= 5 spaces after a marker collapses content width to 1 space (indented code rule).
 bool detectListItemMarker(std::string_view body, size_t& markerWidth, size_t& markerBytes, char& markerKind) {
     if (body.empty() || isHrLine(body, 0)) return false;
     const char c = body[0];
@@ -1182,9 +1339,13 @@ std::string makeQuotePrefix(int depth, bool trailingSpace) {
     return out;
 }
 
-} // namespace
+}
 
-std::string preserveExtraBlankLines(std::string_view markdown) {
+// Rewrites runs of >= 2 blank lines between content at the same quote depth (outside fenced
+// and indented code blocks) into a synthetic kBlankSpacerFenceLang code block carrying (runLen - 1),
+// indented to match any active enclosing list so md4c does not prematurely terminate the list.
+std::string preserveExtraBlankLines(std::string_view markdown, std::vector<int>* outLineMap) {
+    if (outLineMap) outLineMap->clear();
     if (markdown.empty()) return {};
 
     struct ParsedLine {
@@ -1221,6 +1382,8 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
         lines.push_back(pl);
     }
 
+    // Tracks open list indentation per blockquote depth so spacer fences inherit list contentCol
+    // and indented code detection measures relative to the active list item body.
     struct OpenList {
         int quoteDepth = 0;
         size_t markerIndent = 0;
@@ -1247,10 +1410,10 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
     for (size_t i = 0; i < lines.size(); ++i) {
         const auto& li = lines[i];
 
-        // 1. Inside an open fenced code block (including __moying_math_block__): pass through verbatim
         if (fenceWidth > 0) {
             out.append(li.text);
             if (li.hadNewline) out.push_back('\n');
+            if (outLineMap) outLineMap->push_back(static_cast<int>(i));
 
             if (li.quoteDepth < fenceQuoteDepth) {
                 fenceWidth = 0;
@@ -1269,7 +1432,6 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
             continue;
         }
 
-        // 2. Run of consecutive blank lines at the same blockquote depth
         if (li.isBlank) {
             const int bq = li.quoteDepth;
             size_t j = i + 1;
@@ -1287,7 +1449,6 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
                               seenContent && lastContentQuoteDepth >= bq &&
                               nextIdx < lines.size() && lines[nextIdx].quoteDepth >= bq && minInterQ >= bq;
 
-            // Never split an indented code block across blank lines
             if (emitSpacer && inIndentedCode && indentedCodeQuoteDepth == bq &&
                 lines[nextIdx].quoteDepth == bq && lines[nextIdx].indent >= indentedCodeBaseIndent + 4) {
                 emitSpacer = false;
@@ -1353,6 +1514,16 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
                 out.append(blankSep);
                 if (lines[j - 1].hadNewline) out.push_back('\n');
 
+                if (outLineMap) {
+                    const int firstBlank = static_cast<int>(i);
+                    const int lastBlank = static_cast<int>(j - 1);
+                    outLineMap->push_back(firstBlank);
+                    outLineMap->push_back(firstBlank);
+                    outLineMap->push_back(firstBlank);
+                    outLineMap->push_back(lastBlank);
+                    outLineMap->push_back(lastBlank);
+                }
+
                 while (!listStack.empty() &&
                        (listStack.back().quoteDepth > bq ||
                         (listStack.back().quoteDepth == bq && listStack.back().contentCol > spacerIndent))) {
@@ -1364,6 +1535,7 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
                 for (size_t k = i; k < j; ++k) {
                     out.append(lines[k].text);
                     if (lines[k].hadNewline) out.push_back('\n');
+                    if (outLineMap) outLineMap->push_back(static_cast<int>(k));
                 }
                 prevWasBlankOrIndented = true;
                 if (!inIndentedCode || indentedCodeQuoteDepth != bq) {
@@ -1375,7 +1547,6 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
             continue;
         }
 
-        // 3. Non-blank line: update open list stack & detect indented/fenced code blocks
         while (!listStack.empty() && listStack.back().quoteDepth > li.quoteDepth) {
             listStack.pop_back();
         }
@@ -1409,6 +1580,7 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
             lastContentQuoteDepth = li.quoteDepth;
             out.append(li.text);
             if (li.hadNewline) out.push_back('\n');
+            if (outLineMap) outLineMap->push_back(static_cast<int>(i));
             continue;
         }
 
@@ -1440,6 +1612,7 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
 
         out.append(li.text);
         if (li.hadNewline) out.push_back('\n');
+        if (outLineMap) outLineMap->push_back(static_cast<int>(i));
         seenContent = true;
         lastContentQuoteDepth = li.quoteDepth;
         prevWasBlankOrIndented = false;
@@ -1448,13 +1621,13 @@ std::string preserveExtraBlankLines(std::string_view markdown) {
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// Legacy RTF Markdown renderer (retained for core tests & compatibility)
-// 传统 RTF 渲染子系统：通过 md4c 解析回调流式输出 RTF 控制词，保留用于核心测试与兼容
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:LEGACY_RTF_RENDERER] Legacy md4c-to-RTF Renderer
+// ----------------------------------------------------------------------------
 
 namespace {
-// RTF 排版上下文：维护输出缓冲、嵌套引用/列表状态以及表格列数与单元格状态
+// Incremental RTF document builder driven by md4c callbacks; encodes non-ASCII code points
+// as signed 16-bit \uN? UTF-16 code units (with surrogate pairs above U+FFFF) under \uc1.
 struct Layout {
     std::string rtf;
     int width;
@@ -1466,7 +1639,6 @@ struct Layout {
     std::string prefix;
     std::string blankSpacerBuf;
 
-    // 将 Unicode 码点编码为 RTF \uN? 序列（BMP 之外码点拆分为 UTF-16 代理对）
     void unicode(unsigned cp) {
         if ((cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff || !cp) cp = 0xfffd;
         if (cp > 0xffff) {
@@ -1525,7 +1697,6 @@ struct Layout {
         openPara = true;
     }
     void ensure() { if (!openPara && !tableColumns && !inCode) paragraph(0, baseHalfPt, 0, lists.empty() ? 175 : 75); }
-    // 将 HTML 数字实体（十进制/十六进制）或命名实体解码为 RTF Unicode 输出
     void entity(std::string_view t) {
         if (t.size() > 3 && t[1] == '#') {
             const bool hex = t[2] == 'x' || t[2] == 'X';
@@ -1550,13 +1721,12 @@ struct Layout {
     }
 };
 
-// 异常隔离包装器：防止 C++ 异常跨越 md4c 的 C 回调边界，出错时返回非零码中止解析
+// Exception firewall for C md4c callbacks: catches C++ exceptions and returns 1 to abort md_parse.
 template<class F> int safe(void* data, F&& fn) noexcept {
     try { fn(*static_cast<Layout*>(data)); return 0; }
     catch (...) { return 1; }
 }
 
-// md4c 块级节点进入回调：输出引用、列表、标题阶梯字号、分隔线、单格代码块及表格结构
 int enterBlock(MD_BLOCKTYPE type, void* detail, void* data) {
     return safe(data, [&](Layout& l) {
         switch (type) {
@@ -1612,6 +1782,7 @@ int enterBlock(MD_BLOCKTYPE type, void* detail, void* data) {
         case MD_BLOCK_THEAD: l.tableHead = true; break;
         case MD_BLOCK_TR:
             l.tableCell = 0;
+            // Fallback: degrade wide tables (> 16 columns) from RTF \trowd cells to tab-separated lines.
             if (l.tableColumns <= 16) l.row();
             else l.rtf += "{\\pard\\plain\\f0\\cf1\\fs20 ";
             break;
@@ -1633,7 +1804,6 @@ int enterBlock(MD_BLOCKTYPE type, void* detail, void* data) {
     });
 }
 
-// md4c 块级节点离开回调：闭合段落、代码块尾部换行清理及表格行/表收尾
 int leaveBlock(MD_BLOCKTYPE type, void*, void* data) {
     return safe(data, [&](Layout& l) {
         switch (type) {
@@ -1721,7 +1891,6 @@ int writeText(MD_TEXTTYPE type, const char* text, MD_SIZE count, void* data) {
         }
     });
 }
-// 将宽字符字体名转义为 RTF fonttbl 可接受的 ASCII/Unicode 序列
 std::string rtfEscapeFontName(std::wstring_view name) {
     std::string out;
     out.reserve(name.size() + 8);
@@ -1738,9 +1907,8 @@ std::string rtfEscapeFontName(std::wstring_view name) {
     }
     return out;
 }
-} // namespace
+}
 
-// 使用 md4c 将 Markdown 源码渲染为完整 RTF 文档字符串
 std::string renderMarkdown(std::string_view source, const PreviewColors& colors, int widthTwips, int baseFontPt) {
     Layout layout{};
     layout.width = std::clamp(widthTwips, 900, 24000);
@@ -1768,4 +1936,4 @@ std::string renderMarkdown(std::string_view source, const PreviewColors& colors,
     return layout.rtf;
 }
 
-} // namespace moying
+}

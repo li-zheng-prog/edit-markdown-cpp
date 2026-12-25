@@ -88,20 +88,19 @@ HMODULE hDLLDWrite{};
 
 PFN_D3D11_CREATE_DEVICE fnDCD {};
 
-DWORD g_d2dLoadLibraryFlags = 0;
+DWORD GetSystem32LoadLibraryFlags() noexcept {
+	HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
+	if (kernel32 && ::GetProcAddress(kernel32, "SetDefaultDllDirectories")) {
+		// Availability of SetDefaultDllDirectories implies Windows 8+ or
+		// that KB2533623 has been installed so LoadLibraryEx can be called
+		// with LOAD_LIBRARY_SEARCH_SYSTEM32.
+		return LOAD_LIBRARY_SEARCH_SYSTEM32;
+	}
+	return 0;
+}
 
 void LoadD2DOnce() noexcept {
-	DWORD loadLibraryFlags = 0;
-	HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
-	if (kernel32) {
-		if (::GetProcAddress(kernel32, "SetDefaultDllDirectories")) {
-			// Availability of SetDefaultDllDirectories implies Windows 8+ or
-			// that KB2533623 has been installed so LoadLibraryEx can be called
-			// with LOAD_LIBRARY_SEARCH_SYSTEM32.
-			loadLibraryFlags = LOAD_LIBRARY_SEARCH_SYSTEM32;
-		}
-	}
-	g_d2dLoadLibraryFlags = loadLibraryFlags;
+	const DWORD loadLibraryFlags = GetSystem32LoadLibraryFlags();
 
 	typedef HRESULT (WINAPI *D2D1CFSig)(D2D1_FACTORY_TYPE factoryType, REFIID riid,
 		CONST D2D1_FACTORY_OPTIONS *pFactoryOptions, IUnknown **factory);
@@ -139,7 +138,7 @@ void LoadD2DOnce() noexcept {
 }
 
 void LoadD3DOnce() noexcept {
-	hDLLD3D = ::LoadLibraryEx(TEXT("D3D11.DLL"), {}, g_d2dLoadLibraryFlags);
+	hDLLD3D = ::LoadLibraryEx(TEXT("D3D11.DLL"), {}, GetSystem32LoadLibraryFlags());
 	if (!hDLLD3D) {
 		Platform::DebugPrintf("Direct3D not loaded\n");
 	}
@@ -321,6 +320,16 @@ uint32_t DecodeUtf16Sci(std::wstring_view wsv, size_t idx, size_t &step) noexcep
 
 void ApplyCjkFontRunsSci(IDWriteTextLayout *layout, std::wstring_view wsv, const std::wstring &cjkFace) noexcept {
 	if (!layout || wsv.empty() || cjkFace.empty()) {
+		return;
+	}
+	bool hasNonAscii = false;
+	for (const wchar_t ch : wsv) {
+		if (static_cast<uint16_t>(ch) >= 0x80u) {
+			hasNonAscii = true;
+			break;
+		}
+	}
+	if (!hasNonAscii) {
 		return;
 	}
 	const size_t n = wsv.size();

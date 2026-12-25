@@ -1,5 +1,35 @@
+// ============================================================================
+// @file    src/app.h
+// @module  app.main
+// @layer   App
+// @brief   Declares Application, the top-level Win32 window controller, UI layout/animation state, tab/Scintilla document manager, and settings/overlay host.
+// @deps    Win32/DWM/Scintilla, document.h, hotkeys.h, markdown.h, pixel_draw.h, preview_view.h, single_instance.h, tab_bar.h, theme.h
+// @exports moying::Application
+// @index
+//   [SECTION:PUBLIC_API] Application lifecycle entry points
+//   [SECTION:INTERNAL_TYPES] Tab, settings, font-preview, hit-test, and runtime guard types
+//   [SECTION:STATE_HANDLES_AND_RESOURCES] Window handles, Scintilla direct access, fonts, and icons
+//   [SECTION:STATE_TABS_AND_SETTINGS] Tab collection, active settings, palette, and layout flags
+//   [SECTION:STATE_STARTUP_AND_WORKERS] Deferred startup workers, profiling, and paint buffers
+//   [SECTION:STATE_RAIL_AND_SYNTAX_BAR] Floating navigation rail and collapsible syntax toolbar state
+//   [SECTION:STATE_TOPBAR_AND_WORKSPACE] Top tab strip, workspace cards, scrollbars, and drag state
+//   [SECTION:STATE_ANIMATIONS] Spring-damper animations and offscreen transition snapshot buffers
+//   [SECTION:STATE_SETTINGS_AND_OVERLAYS] Settings page geometry, overlays, tooltips, and IPC queue
+//   [SECTION:WIN32_WNDPROCS] Static window procedures and instance message dispatchers
+//   [SECTION:METHODS_CREATION_AND_LAYOUT] Control creation, DPI metrics, rail/workspace layout, and painting
+//   [SECTION:METHODS_OVERLAYS_AND_SCROLLBARS] Popovers, tooltips, and workspace overlay scrollbars
+//   [SECTION:METHODS_TABS] Tab lifecycle, Scintilla document binding, and tab-strip animations
+//   [SECTION:METHODS_SETTINGS_AND_STARTUP] Settings UI, DWM backdrop, async startup workers, and pane reveal
+//   [SECTION:METHODS_THEME_EDITOR_AND_COMMANDS] Theme/editor sync, command dispatch, and spring/transition helpers
+//   [SECTION:METHODS_IO_AND_MARKDOWN_EDITING] File I/O, PDF export, Markdown formatting, and scroll sync
+// @invariants
+//   - All Win32 HWND manipulation, Scintilla calls, and UI state mutations run exclusively on the UI thread; background threads only post WM_APP+ notifications and exchange data under mutexes.
+//   - Scintilla editor buffers and caret/anchor positions use UTF-8 byte offsets; Win32 file paths and UI labels use UTF-16 std::wstring.
+//   - Cached RECT/layout coordinates are stored in physical client pixels (or overlay-local pixels for layered popups) for the current window DPI.
+//   - Each TabState owns one Scintilla reference-counted document handle (sciDoc); releasing tabs must release sciDoc before window teardown.
+// ============================================================================
+
 #pragma once
-// 主应用窗口与核心控制器：统筹无边框一体化顶栏（多标签与窗口控制）、双栏卡片（左预览/右语法）、设置页、动画与快捷键调度。
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
@@ -23,59 +53,76 @@
 
 namespace moying {
 
-// 应用程序主类：管理主窗口、Scintilla 语法编辑器、MarkdownPreview 预览视图与独立设置页子窗口。
+// ----------------------------------------------------------------------------
+// [SECTION:PUBLIC_API] Application lifecycle entry points
+// ----------------------------------------------------------------------------
+
+// Top-level Win32 application controller owning the borderless main window,
+// Scintilla editor, Direct2D Markdown preview, floating navigation rail,
+// tabbed document set, settings page, and single-instance IPC integration.
 class Application {
 public:
+    // Constructs the controller, loads persisted settings/palette/fast fonts,
+    // and optionally records QPC timestamps for startup profiling.
     explicit Application(
         HINSTANCE instance,
         bool profileStartup = false,
         LONGLONG entryQpc = 0,
         LONGLONG argsQpc = 0);
+    // Signals background workers to stop, joins all threads, flushes startup
+    // profile logs if pending, and frees GDI fonts/icons and scratch buffers.
     ~Application();
-    // 注册窗口类、创建主窗口、加载初始文档并进入 Win32 消息循环
+    // Creates and reveals the main window, releases startupLock once the window
+    // can receive WM_COPYDATA, and runs the Win32 message loop until exit.
     int run(int show, const std::vector<std::wstring>& initialFiles = {}, SingleInstanceLock startupLock = {});
 
 private:
-    // 单个已打开标签页的文档与视图状态快照
+    // ----------------------------------------------------------------------------
+    // [SECTION:INTERNAL_TYPES] Tab, settings, font-preview, hit-test, and runtime guard types
+    // ----------------------------------------------------------------------------
+
+    // Per-tab document ownership, Scintilla doc handle, saved viewport state,
+    // and spring-animation kinematics for the top tab strip.
     struct TabState {
-        uint64_t id = 0;
-        std::wstring path;
-        std::wstring untitledName;
-        Document document;
-        intptr_t sciDoc = 0;
-        bool dirty = false;
-        bool reusablePlaceholder = false;
-        intptr_t caretPos = 0;
-        intptr_t anchorPos = 0;
-        int editorScrollPx = 0;
-        int editorXOffset = 0;
-        double previewScrollRatio = 0.0;
-        size_t approxBytes = 0;
-        // Cached label width to avoid GetDC during live resize / scroll / drag
-        std::wstring cachedLabel;
-        int cachedDpi = 0;
-        int cachedLabelW = 0;
-        // Bidirectional smooth tab open/resize animation state
-        double animScale = 1.0;
+        uint64_t id = 0;                 // Monotonic session-unique tab identifier.
+        std::wstring path;               // Canonical UTF-16 disk path; empty for untitled tabs.
+        std::wstring untitledName;       // Localized fallback title (e.g., Untitled.md).
+        Document document;               // UTF-8 text mirror (emptied when backed by sciDoc to save RAM).
+        intptr_t sciDoc = 0;             // Refcounted Scintilla document pointer (0 if unbound).
+        bool dirty = false;              // True when Scintilla savepoint differs from disk/initial state.
+        bool reusablePlaceholder = false; // Untouched initial blank tab eligible for silent reuse on open.
+        bool needsRestyle = false;       // True when tab's sciDoc lacks up-to-date syntax style bytes.
+        intptr_t caretPos = 0;           // Saved Scintilla caret offset in UTF-8 bytes.
+        intptr_t anchorPos = 0;          // Saved Scintilla selection anchor offset in UTF-8 bytes.
+        int editorScrollPx = 0;          // Saved vertical pixel scroll offset in Scintilla.
+        double editorTopDocLine = 0.0;   // Saved fractional 0-based top source line for wrap-invariant restore.
+        bool hasSavedTopDocLine = false; // True when editorTopDocLine holds a valid snapshot.
+        int editorXOffset = 0;           // Saved horizontal pixel scroll offset in Scintilla.
+        double previewScrollRatio = 0.0; // Saved normalized [0.0, 1.0] scroll ratio in MarkdownPreview.
+        size_t approxBytes = 0;          // Last known UTF-8 byte length for large-doc close compaction.
+        std::wstring cachedLabel;        // Disambiguated display label built by buildTabDisplayLabels().
+        int cachedDpi = 0;               // DPI at which cachedLabelW was measured (0 = stale).
+        int cachedLabelW = 0;            // Measured label width in physical pixels.
+        double animScale = 1.0;          // Open spring progress in [0.0, 1.0].
         double animScaleVel = 0.0;
-        double animWidth = -1.0;
+        double animWidth = -1.0;         // Animated physical width in px; < 0 sentinel means uninitialized.
         double animWidthVel = 0.0;
     };
 
-    // 正在关闭中的幽灵标签动画槽位（文档已立即释放，仅视觉平滑收窄淡出）
+    // Transient ghost slot kept alive while a closed tab shrinks smoothly out of the tab strip.
     struct ClosingTabAnim {
-        uint64_t beforeTabId = 0;
+        uint64_t beforeTabId = 0;        // Tab ID immediately to the right of this ghost (0 = trailing end).
         std::wstring label;
         bool wasActive = false;
         bool dirty = false;
-        double startWidth = 0.0;
-        double animScale = 1.0;
+        double startWidth = 0.0;         // Physical width in px when closing started.
+        double animScale = 1.0;          // Collapse spring progress from 1.0 down to 0.0.
         double animVel = 0.0;
         RECT rect{};
         RECT closeRect{};
     };
 
-    // 顶部下拉控制面板内的操作按钮磁贴布局项
+    // Action tile inside the tab-bar dropdown quick-actions grid.
     struct DropdownTileItem {
         UINT id = 0;
         RECT rect{};
@@ -83,19 +130,21 @@ private:
         bool primaryTone = false;
     };
 
-    // 已关闭标签页的恢复记录（支持 Ctrl+Shift+T 撤销关闭）
+    // Snapshot pushed onto the undo-close stack (Ctrl+Shift+T) when a tab is closed.
     struct ClosedTabRecord {
-        std::wstring path;
+        std::wstring path;               // Non-empty tabs reload from disk if unmodified on close.
         std::wstring untitledName;
-        Document document;
+        Document document;               // Populated only for untitled or dirty tabs (capped to 4 MiB total).
         intptr_t caretPos = 0;
         intptr_t anchorPos = 0;
         int editorScrollPx = 0;
+        double editorTopDocLine = 0.0;
+        bool hasSavedTopDocLine = false;
         int editorXOffset = 0;
         double previewScrollRatio = 0.0;
     };
 
-    // 设置页中快捷键过滤标签枚举
+    // Filter tabs displayed in the Settings -> Shortcuts subpage.
     enum class HotkeyFilter : int {
         FileAndTabs = 0,
         ViewAndApp = 1,
@@ -105,6 +154,7 @@ private:
         Conflicts = 5,
     };
 
+    // Single segmented filter chip in the Shortcuts subpage.
     struct HotkeyFilterChip {
         HotkeyFilter filter = HotkeyFilter::FileAndTabs;
         UINT id = 0;
@@ -112,11 +162,13 @@ private:
         RECT rect{};
     };
 
+    // Category heading shown when viewing cross-category Customized/Conflicts hotkey lists.
     struct HotkeyGroupHeader {
         HotkeyCategory category = HotkeyCategory::FileAndTabs;
         RECT rect{};
     };
 
+    // Computed row and interactive button rects (settings-client px) for one hotkey binding.
     struct HotkeyRowLayout {
         HotkeyAction action = HotkeyAction::None;
         RECT rowRect{};
@@ -129,10 +181,11 @@ private:
         std::wstring conflictText;
     };
 
+    // Computed row metadata and rect for one font choice in Settings -> Font.
     struct FontListRowLayout {
-        std::wstring familyName;  // empty = Follow System
-        std::wstring displayName; // localized label
-        std::wstring subLabel;    // optional secondary label
+        std::wstring familyName;         // Empty string selects System Default.
+        std::wstring displayName;
+        std::wstring subLabel;
         bool isOpenTypeMath = false;
         bool isDedicatedCode = false;
         bool selected = false;
@@ -140,20 +193,20 @@ private:
         RECT rowRect{};
     };
 
+    // Opaque software Direct2D/DirectWrite surface for the Settings -> Font live preview card.
     struct FontPreviewSurface;
 
-    // 主窗口可点击控件的命中矩形与分组元数据
+    // Generic clickable control metadata in client physical pixels.
     struct HitItem {
         UINT id = 0;
         RECT rect{};
         std::wstring_view label;
         px::Icon icon = px::Icon::None;
         px::ButtonVariant variant = px::ButtonVariant::Text;
-        int group = 0; // 0 = rail file action, 1 = format, 2 = window ctrl, 3 = status chip, 4 = font stepper
+        int group = 0;                   // Group 1 = syntax bar, group 2 = window caption controls.
     };
 
-    // RAII 运行时守卫：作为首个成员构造（早于 graphics_ / previewView_ / fontPreviewSurface_），
-    // 确保所有 COM/D2D/GDI+ 对象均在 Scintilla_ReleaseResources 与 CoUninitialize 之前安全销毁。
+    // RAII lifetime guard registering Scintilla classes on startup and lazily initializing STA COM.
     struct RuntimeGuard {
         explicit RuntimeGuard(HINSTANCE instance);
         ~RuntimeGuard();
@@ -164,24 +217,29 @@ private:
         bool scintillaRegistered = false;
     };
 
+    // Direct Scintilla message dispatch signature bypassing Win32 SendMessageW overhead.
     using SciDirectFn = intptr_t (*)(intptr_t, unsigned int, uintptr_t, intptr_t);
+
+    // ----------------------------------------------------------------------------
+    // [SECTION:STATE_HANDLES_AND_RESOURCES] Window handles, Scintilla direct access, fonts, and icons
+    // ----------------------------------------------------------------------------
 
     RuntimeGuard runtime_;
     px::GraphicsSession graphics_;
     HINSTANCE instance_;
 
-    HWND window_ = nullptr;
-    HWND editor_ = nullptr;
-    SciDirectFn sciFn_ = nullptr;
-    intptr_t sciPtr_ = 0;
-    HWND preview_ = nullptr;
+    HWND window_ = nullptr;              // Main borderless top-level frame.
+    HWND editor_ = nullptr;              // Child Scintilla control.
+    SciDirectFn sciFn_ = nullptr;        // Cached SCI_GETDIRECTFUNCTION pointer.
+    intptr_t sciPtr_ = 0;                // Cached SCI_GETDIRECTPOINTER context.
+    HWND preview_ = nullptr;             // Child MarkdownPreview HWND (nullptr if preview init failed).
     MarkdownPreview previewView_;
-    HWND settingsPage_ = nullptr;
-    HWND toast_ = nullptr;
-    HWND fontPopover_ = nullptr;
-    HWND tabDropdown_ = nullptr;
-    HWND railOverlay_ = nullptr;
-    HWND tooltip_ = nullptr;
+    HWND settingsPage_ = nullptr;        // Lazily created child page hosting Settings UI.
+    HWND toast_ = nullptr;               // Lazily created non-activating popup toast banner.
+    HWND fontPopover_ = nullptr;         // Lazily created compact +/- font-size popup.
+    HWND tabDropdown_ = nullptr;         // Lazily created layered quick-actions/view/font dropdown.
+    HWND railOverlay_ = nullptr;         // Per-pixel-alpha layered floating Edit/Settings pill overlay.
+    HWND tooltip_ = nullptr;             // Lazily created non-activating click-through hover tooltip.
     bool settingsClassReg_ = false;
     bool toastClassReg_ = false;
     bool fontPopoverClassReg_ = false;
@@ -200,7 +258,11 @@ private:
     HICON iconLarge_ = nullptr;
     HICON iconSmall_ = nullptr;
     UINT loadedIconDpi_ = 0;
-    mutable UINT cachedAnimIntervalMs_ = 0;
+    mutable UINT cachedAnimIntervalMs_ = 0; // Cached display refresh interval in ms (clamped 7..16 ms); 0 = recompute.
+
+    // ----------------------------------------------------------------------------
+    // [SECTION:STATE_TABS_AND_SETTINGS] Tab collection, active settings, palette, and layout flags
+    // ----------------------------------------------------------------------------
 
     std::vector<TabState> tabs_;
     std::deque<ClosedTabRecord> closedTabs_;
@@ -214,22 +276,23 @@ private:
     bool sysAccentPreviewValid_ = false;
     HotkeyManager hotkeys_;
     std::wstring hotkeysPath_;
-    ViewMode lastEditViewMode_ = ViewMode::Split;
+    ViewMode lastEditViewMode_ = ViewMode::Split; // Restored when toggling out of Reading (Preview) mode.
 
     bool settingsPageVisible_ = false;
-    bool initializing_ = false;
+    bool initializing_ = false;          // Suppresses Scintilla SCN_MODIFIED / dirty notifications during programmatic loads.
     bool initialLayoutDone_ = false;
     int lastLayoutClientW_ = 0;
     int lastLayoutClientH_ = 0;
     bool previewPendingSync_ = false;
     bool restylePending_ = false;
-    // 上一次预览重建（解析 + 重排）的实测耗时（毫秒），用于让编辑防抖随文档实际开销自适应
-    double lastPreviewRebuildMs_ = 0.0;
+    bool marginUpdatePosted_ = false;
+    double lastPreviewRebuildMs_ = 0.0;  // Measured preview parse+layout cost used for adaptive typing debounce.
     bool themeRefreshPosted_ = false;
-    bool exportingPdf_ = false;
-    bool syncingScroll_ = false;
+    bool exportingPdf_ = false;          // Guards against re-entrant dialogs or WM_CLOSE during PDF export.
+    bool syncingScroll_ = false;         // Re-entrancy guard breaking editor <-> preview scroll feedback loops.
+    int lastProgrammaticEditorScrollPx_ = -1; // Echo-suppression guard for programmatic SCI_SETVSCROLLPIXELPOS.
     bool forwardingWheel_ = false;
-    bool acrylicBackdrop_ = false;
+    bool acrylicBackdrop_ = false;       // True when Win11 DWM TransientWindow Acrylic + extended glass are active.
     bool backdropSupported_ = false;
     bool backdropApplied_ = false;
     bool appliedDwmInit_ = false;
@@ -237,22 +300,25 @@ private:
     bool appliedDwmAcrylic_ = false;
     bool inSizeMove_ = false;
     bool wasMinimized_ = false;
-    bool compactRail_ = false;
-    double splitRatio_ = 0.5;
+    bool compactRail_ = false;           // Responsive flag when client width < 760 DIP.
+    double splitRatio_ = 0.5;            // Logical preview/editor split ratio in [0.20, 0.80].
 
-    // 启动初始化错误上报、预览降级状态与窗格首绘/视图切换呈现门控
+    // ----------------------------------------------------------------------------
+    // [SECTION:STATE_STARTUP_AND_WORKERS] Deferred startup workers, profiling, and paint buffers
+    // ----------------------------------------------------------------------------
+
     bool startupCreateFailed_ = false;
     std::wstring startupErrorMessage_;
     bool previewUnavailable_ = false;
     bool previewUnavailableNotified_ = false;
     DWORD previewInitErrorCode_ = 0;
     bool inStartupShowWindow_ = false;
-    bool paneRevealPending_ = false;
+    bool paneRevealPending_ = false;     // Defers showing raw child panes until verified first paint completes.
     bool editorRevealDone_ = false;
     bool previewRevealDone_ = false;
     int paneRevealRetries_ = 0;
 
-    // 异步任务栏自动隐藏边缘缓存与后台字体校验状态
+    // Async monitor auto-hide taskbar query cache so WM_NCCALCSIZE never blocks on SHAppBarMessage.
     HMONITOR autoHideMon_ = nullptr;
     UINT autoHideEdgesMask_ = 0;
     bool autoHideQueryInFlight_ = false;
@@ -260,18 +326,20 @@ private:
     std::atomic<bool> shutdownRequested_{false};
     std::thread autoHideThread_;
 
+    // Background font availability verification for non-default user font overrides.
     std::mutex fontVerifyMutex_;
     std::optional<ResolvedFonts> pendingVerifiedFonts_;
     uint64_t fontVerifyGen_ = 0;
     std::thread fontVerifyThread_;
 
-    // 阶段 3 启动文件与热键后台加载状态
+    // Result packet produced by startupWorkerThread_ for each CLI-supplied file.
     struct StartupFileLoadResult {
         uint64_t requestId = 0;
         std::wstring rawPath;
         std::wstring canonicalPath;
         Document doc;
         ParsedMarkdownDoc parsed;
+        std::vector<unsigned char> styles;
         bool ok = false;
         std::wstring error;
     };
@@ -280,14 +348,16 @@ private:
     std::deque<StartupFileLoadResult> completedStartupFiles_;
     std::string pendingHotkeysJson_;
     bool hasPendingHotkeysJson_ = false;
-    bool hotkeysUserModified_ = false;
+    bool hotkeysUserModified_ = false;   // Prevents late async hotkeys.json load from clobbering user edits.
     bool startupFilesAllDone_ = false;
     std::thread startupWorkerThread_;
     uint64_t pendingStartupPreviewTabId_ = 0;
+    size_t pendingStartupPreviewLen_ = 0;
+    uint64_t pendingStartupPreviewHash_ = 0;
     ParsedMarkdownDoc pendingStartupPreviewDoc_;
     bool themeRefreshForceFull_ = false;
 
-    // 阶段 4 零常态开销冷启动诊断埋点（仅 --profile-startup 启用）
+    // QPC timestamps and loaded-module bitmask collected when --profile-startup is passed.
     struct StartupProfileData {
         bool enabled = false;
         LONGLONG freq = 0;
@@ -307,7 +377,7 @@ private:
         uint32_t modsAtMsgLoop = 0;
     } startupProfile_;
 
-    // 编辑器水平滚动条非客户区 Alpha 修正复用 DIB
+    // Persistent 32-bpp DIB used to force alpha=0xFF on Scintilla's GDI non-client HScroll bar under Acrylic.
     HDC editorNcMemDc_ = nullptr;
     HBITMAP editorNcDib_ = nullptr;
     HBITMAP editorNcOldBmp_ = nullptr;
@@ -315,7 +385,7 @@ private:
     int editorNcW_ = 0;
     int editorNcH_ = 0;
 
-    // Scintilla 子窗 WM_PAINT 观测（轻量子类），用于验证像素确实提交而不只信 RedrawWindow 返回
+    // Aggressiveness tier for trimMemory() (background inactivity vs window minimized).
     enum class TrimLevel {
         Idle,
         Minimized,
@@ -330,20 +400,20 @@ private:
     int editorLastPaintW_ = 0;
     int editorLastPaintH_ = 0;
 
-    // Reusable offscreen DIB backbuffers to avoid per-frame bitmap churn
     px::CachedBuffer mainBuffer_;
     px::CachedBuffer settingsBuffer_;
     int settingsBufW_ = 0;
     int settingsBufH_ = 0;
     bool settingsBufClean_ = false;
 
-    // Cached child window geometry to skip redundant DeferWindowPos / EM_SETRECTNP calls
     RECT lastEditorRect_{};
     RECT lastPreviewRect_{};
     RECT lastSettingsRect_{};
 
-    // Layout geometry cached for hit testing & double-buffered painting
-    // Floating right solid navigation capsule (collapses into a thick vertical bar when unused; expands on hover)
+    // ----------------------------------------------------------------------------
+    // [SECTION:STATE_RAIL_AND_SYNTAX_BAR] Floating navigation rail and collapsible syntax toolbar state
+    // ----------------------------------------------------------------------------
+
     bool railExpanded_ = false;
     bool railOverlayShown_ = false;
     bool railHovered_ = false;
@@ -360,13 +430,14 @@ private:
     int railOverlayShadowT_ = 0;
     int railOverlayShadowR_ = 0;
     int railOverlayShadowB_ = 0;
-    POINT railOverlayClientPos_{};
-    POINT railOverlayScreenPos_{};
-    RECT railCollapsedRect_{};
+    POINT railOverlayClientPos_{};       // Overlay top-left in main-window client coordinates.
+    POINT railOverlayScreenPos_{};       // Overlay top-left in virtual screen coordinates.
+    RECT railCollapsedRect_{};           // Overlay-local rects for collapsed handle, expanded pill, and hit bridge.
     RECT railExpandedRect_{};
     RECT railHitZoneRect_{};
     RECT railCurCardRect_{};
     px::CachedBuffer railOverlayBuf_;
+    // Equality key capturing every visual input to renderRailOverlay() to skip redundant repaints.
     struct RailOverlayRenderKey {
         int width = 0;
         int height = 0;
@@ -420,7 +491,6 @@ private:
     RECT navSettingsRect_{};
     RECT railToggleRect_{};
 
-    // Full-width spacious Markdown syntax toolbar inside editor header (auto-hidden in Preview-only mode)
     bool syntaxBarExpanded_ = true;
     bool syntaxOverflowMenuOpen_ = false;
     int cachedSyntaxToggleDpi_ = 0;
@@ -441,6 +511,10 @@ private:
     std::vector<size_t> syntaxOverflowIndices_;
     std::vector<HitItem> syntaxHitItems_;
 
+    // ----------------------------------------------------------------------------
+    // [SECTION:STATE_TOPBAR_AND_WORKSPACE] Top tab strip, workspace cards, scrollbars, and drag state
+    // ----------------------------------------------------------------------------
+
     RECT topBarRect_{};
     RECT tabBarBounds_{};
     RECT winMinRect_{};
@@ -449,7 +523,7 @@ private:
     bool windowActive_ = true;
     TabBarLayout tabBarLayout_{};
     int tabScrollX_ = 0;
-    bool ultraCompactTopBar_ = false;
+    bool ultraCompactTopBar_ = false;    // Responsive flag when client width < 540 DIP.
     std::vector<RECT> viewSegItemRects_;
 
     RECT workspaceCardRect_{};
@@ -464,12 +538,13 @@ private:
     std::vector<HitItem> hitItems_;
     std::vector<HitItem> railHitItems_;
 
-    // Independent frameless auto-fading proportional overlay scrollbars for Editor (syntax) and Preview panes
+    // Identifies which workspace pane owns a custom overlay scrollbar.
     enum class ScrollPane : int {
         None = -1,
         Editor = 0,
         Preview = 1,
     };
+    // Geometry and fade/expand animation state for one custom overlay scrollbar.
     struct PaneScrollbarState {
         RECT trackRect{};
         RECT thumbRect{};
@@ -482,26 +557,24 @@ private:
         double thumbFrac = 1.0;
         float alpha = 0.0f;
         float hoverT = 0.0f;
-        LONGLONG holdUntilQpc = 0;
+        LONGLONG holdUntilQpc = 0;       // QPC deadline to stay visible after scroll activity.
     };
     PaneScrollbarState editorScroll_{};
     PaneScrollbarState previewScroll_{};
     LONGLONG wsScrollAnimLastQpc_ = 0;
     bool wsScrollAnimActive_ = false;
 
-    // Interactive state on main window
     int hoveredId_ = 0;
     int pressedId_ = 0;
     bool splitHovered_ = false;
     bool draggingSplit_ = false;
-    bool splitDragCompositing_ = false;
+    bool splitDragCompositing_ = false;  // True while child panes are hidden and composited directly on the frame.
     bool splitDragRestoreFocus_ = false;
     bool splitDragPending_ = false;
     double pendingSplitRatio_ = 0.5;
     int pendingSplitPct_ = 50;
     LONGLONG lastSplitDragQpc_ = 0;
 
-    // Top tab bar interactive & animation state
     TabHit hoveredTabHit_{};
     TabHit pressedTabHit_{};
     int middlePressTabIndex_ = -1;
@@ -519,15 +592,17 @@ private:
     double tabScrollAnimVel_ = 0.0;
     bool tabScrollAnimActive_ = false;
 
-    // Floating sidebar navigation indicator transition (0.0 = Edit, 1.0 = Settings)
-    double navAnimPos_ = 0.0;
+    // ----------------------------------------------------------------------------
+    // [SECTION:STATE_ANIMATIONS] Spring-damper animations and offscreen transition snapshot buffers
+    // ----------------------------------------------------------------------------
+
+    double navAnimPos_ = 0.0;            // Floating rail active indicator: 0.0 = Edit, 1.0 = Settings.
     double navAnimTarget_ = 0.0;
     double navAnimVel_ = 0.0;
     bool navAnimActive_ = false;
     LONGLONG navAnimLastQpc_ = 0;
 
-    // Edit <-> Settings main page transition (0.0 = Edit, 1.0 = Settings)
-    double pageAnimPos_ = 0.0;
+    double pageAnimPos_ = 0.0;           // Top-level page transition: 0.0 = Edit, 1.0 = Settings.
     double pageAnimTarget_ = 0.0;
     double pageAnimVel_ = 0.0;
     bool pageAnimActive_ = false;
@@ -548,14 +623,12 @@ private:
     int pageSettingsSnapW_ = 0;
     int pageSettingsSnapH_ = 0;
 
-    // Floating sidebar view-mode segmented thumb transition (0.0 = Editor, 1.0 = Split, 2.0 = Preview)
-    double viewAnimPos_ = 1.0;
+    double viewAnimPos_ = 1.0;           // Segmented control springs (index-space positions).
     double viewAnimTarget_ = 1.0;
     double viewAnimVel_ = 0.0;
     bool viewAnimActive_ = false;
     LONGLONG viewAnimLastQpc_ = 0;
 
-    // Settings page theme-mode segmented thumb transition (0.0 = System, 1.0 = Light, 2.0 = Dark)
     double themeAnimPos_ = 0.0;
     double themeAnimTarget_ = 0.0;
     double themeAnimVel_ = 0.0;
@@ -563,7 +636,6 @@ private:
     bool themeAnimActive_ = false;
     LONGLONG themeAnimLastQpc_ = 0;
 
-    // Settings page language-mode segmented thumb transition (0.0 = System, 1.0 = Chinese, 2.0 = English)
     double langAnimPos_ = 0.0;
     double langAnimTarget_ = 0.0;
     double langAnimVel_ = 0.0;
@@ -571,7 +643,6 @@ private:
     bool langAnimActive_ = false;
     LONGLONG langAnimLastQpc_ = 0;
 
-    // Settings page preview-position segmented thumb transition (0.0 = Left, 1.0 = Right)
     double previewPosAnimPos_ = 0.0;
     double previewPosAnimTarget_ = 0.0;
     double previewPosAnimVel_ = 0.0;
@@ -579,7 +650,6 @@ private:
     bool previewPosAnimActive_ = false;
     LONGLONG previewPosAnimLastQpc_ = 0;
 
-    // Settings page floating-rail-position segmented thumb transition (0.0 = Left, 1.0 = Right, 2.0 = Bottom)
     double railPosAnimPos_ = 2.0;
     double railPosAnimTarget_ = 2.0;
     double railPosAnimVel_ = 0.0;
@@ -587,7 +657,6 @@ private:
     bool railPosAnimActive_ = false;
     LONGLONG railPosAnimLastQpc_ = 0;
 
-    // Settings page hotkey-filter segmented thumb transition (index into hotkeyFilterChips_)
     double hkFilterAnimPos_ = 0.0;
     double hkFilterAnimTarget_ = 0.0;
     double hkFilterAnimVel_ = 0.0;
@@ -595,7 +664,6 @@ private:
     bool hkFilterAnimActive_ = false;
     LONGLONG hkFilterAnimLastQpc_ = 0;
 
-    // Settings page font-category segmented thumb transition (0..3: Chinese, English, Code, Math)
     double fontCatAnimPos_ = 0.0;
     double fontCatAnimTarget_ = 0.0;
     double fontCatAnimVel_ = 0.0;
@@ -603,6 +671,7 @@ private:
     bool fontCatAnimActive_ = false;
     LONGLONG fontCatAnimLastQpc_ = 0;
 
+    // Active view within the Settings child window.
     enum class SettingsSubPage : int {
         Root = 0,
         Palette = 1,
@@ -610,8 +679,7 @@ private:
         Hotkeys = 3,
     };
 
-    // Settings sub-page push/pop transition (0.0 = Root, 1.0 = active sub-page)
-    double subPageAnimPos_ = 0.0;
+    double subPageAnimPos_ = 0.0;        // Settings slide transition: 0.0 = Root, 1.0 = SubPage.
     double subPageAnimTarget_ = 0.0;
     double subPageAnimVel_ = 0.0;
     bool subPageAnimActive_ = false;
@@ -622,7 +690,7 @@ private:
     int settingsSnapW_ = 0;
     int settingsSnapH_ = 0;
 
-    // Settings page toggle switch spring animations (Word Wrap, Sync Scroll & Limit Line Width)
+    // Dual-spring kinematics for toggle switches (thumb travel + tactile press stretch).
     struct SwitchAnimState {
         double pos = 0.0;
         double target = 0.0;
@@ -637,7 +705,10 @@ private:
     bool switchAnimActive_ = false;
     LONGLONG switchAnimLastQpc_ = 0;
 
-    // Settings page interactive state
+    // ----------------------------------------------------------------------------
+    // [SECTION:STATE_SETTINGS_AND_OVERLAYS] Settings page geometry, overlays, tooltips, and IPC queue
+    // ----------------------------------------------------------------------------
+
     SettingsSubPage settingsSubPage_ = SettingsSubPage::Root;
     int settingsScrollY_ = 0;
     int settingsRootScrollY_ = 0;
@@ -645,13 +716,13 @@ private:
     int settingsHoverId_ = 0;
     int settingsPressId_ = 0;
     bool settingsLayoutValid_ = false;
-    // Settings page smooth scrolling (same exponential damping as editor / preview)
     bool settingsSmoothActive_ = false;
     bool settingsSmoothFast_ = false;
     double settingsSmoothCurY_ = 0.0;
     double settingsSmoothTargetY_ = 0.0;
     LONGLONG settingsSmoothLastQpc_ = 0;
     LONGLONG settingsLastWheelQpc_ = 0;
+    // Hit target inside the Settings child window (client physical pixels).
     struct SettingsHit {
         UINT id = 0;
         RECT rect{};
@@ -695,7 +766,6 @@ private:
     RECT settingsSubBackRect_{};
     RECT settingsSubTitleRect_{};
 
-    // Font sub-page interactive state
     FontCategory fontCategory_ = FontCategory::Chinese;
     RECT settingsFontsResetAllRect_{};
     RECT settingsFontPreviewCardRect_{};
@@ -708,7 +778,6 @@ private:
     std::vector<FontListRowLayout> fontRows_;
     std::unique_ptr<FontPreviewSurface> fontPreviewSurface_;
 
-    // Custom Hotkeys sub-page interactive state
     HotkeyFilter hotkeyFilter_ = HotkeyFilter::FileAndTabs;
     HotkeyAction recordingAction_ = HotkeyAction::None;
     uint8_t recordingPreviewMods_ = kModNone;
@@ -724,14 +793,12 @@ private:
     bool draggingSettingsScroll_ = false;
     int settingsScrollDragOffset_ = 0;
 
-    // Toast / Snackbar
     std::wstring toastMessage_;
     bool toastVisible_ = false;
     bool toastUsesDwmRound_ = false;
     int toastW_ = 0;
     int toastH_ = 0;
 
-    // Floating Font-Size Popover (anchored left of rail font button)
     bool fontPopoverVisible_ = false;
     bool fontPopoverUsesDwmRound_ = false;
     int fontPopoverW_ = 0;
@@ -741,7 +808,6 @@ private:
     int fontPopoverHoverId_ = 0;
     int fontPopoverPressId_ = 0;
 
-    // Floating Tab Dropdown Control Panel (anchored below leading 'v' button)
     bool tabDropdownVisible_ = false;
     bool tabDropdownWindowShown_ = false;
     int tabDropdownW_ = 0;
@@ -773,7 +839,6 @@ private:
     px::CachedBuffer tabDropdownContentBuf_;
     px::CachedBuffer tabDropdownFrameBuf_;
 
-    // Floating Hover Tooltip for icon-only right rail
     std::wstring tooltipText_;
     int tooltipTargetId_ = 0;
     int tooltipPendingId_ = 0;
@@ -782,21 +847,23 @@ private:
     int tooltipW_ = 0;
     int tooltipH_ = 0;
 
-    // Cached editor line count, margin widths & style buffer
     int lineCount_ = 1;
     int lastEdMargin0_ = -1;
     int lastEdMargin1_ = -1;
     int lastEdMarginLeft_ = -1;
     int lastEdMarginRight_ = -1;
-    std::vector<unsigned char> styles_;
+    std::vector<unsigned char> styles_;  // Scratch Scintilla style byte buffer reused across restyles.
 
-    // 单实例跨进程打开文件队列与状态
     std::vector<std::wstring> pendingExternalFiles_;
     bool pendingExternalActivate_ = false;
     bool externalOpenReady_ = false;
+    bool confirmingClose_ = false;
     bool windowClosing_ = false;
 
-    // --- Win32 窗口回调与消息分发 ---
+    // ----------------------------------------------------------------------------
+    // [SECTION:WIN32_WNDPROCS] Static window procedures and instance message dispatchers
+    // ----------------------------------------------------------------------------
+
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK settingsProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK toastProc(HWND, UINT, WPARAM, LPARAM);
@@ -804,6 +871,7 @@ private:
     static LRESULT CALLBACK tabDropdownProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK railOverlayProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK tooltipProc(HWND, UINT, WPARAM, LPARAM);
+    // Scintilla subclass tracking paint completion and patching non-client HScroll alpha under Acrylic.
     static LRESULT CALLBACK editorSubclassProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 
     LRESULT handle(HWND, UINT, WPARAM, LPARAM);
@@ -814,16 +882,21 @@ private:
     LRESULT handleRailOverlay(HWND, UINT, WPARAM, LPARAM);
     LRESULT handleTooltip(HWND, UINT, WPARAM, LPARAM);
 
-    // --- 字体/图标初始化、主窗口布局与分区域双缓冲绘制 ---
+    // ----------------------------------------------------------------------------
+    // [SECTION:METHODS_CREATION_AND_LAYOUT] Control creation, DPI metrics, rail/workspace layout, and painting
+    // ----------------------------------------------------------------------------
+
     void updateResolvedFonts();
     void createFonts(int dpi);
     void loadAppIcons(UINT dpi);
+    // Creates Scintilla, MarkdownPreview (graceful Code-only fallback on failure), and railOverlay_.
     bool createControls();
     void ensureSettingsPageWindow();
     void ensureToastWindow();
     void ensureFontPopoverWindow();
     void ensureTabDropdownWindow();
     void ensureTooltipWindow();
+    // Dispatches a Scintilla message via direct function pointer when available, else SendMessageW.
     LRESULT sciSend(UINT msg, WPARAM wParam = 0, LPARAM lParam = 0) const;
     int panelGapPx(int dpi) const;
     int railGutterPx(int dpi) const;
@@ -836,11 +909,13 @@ private:
     int topBarTabTopPx(int dpi) const;
     int topBarTabInsetVPx(int dpi, bool ultraCompact) const;
     int topBarHeightPx(int dpi, bool ultraCompact) const;
+    // Returns cached frame timer interval (7..16 ms) derived from DWM composition / monitor refresh rate.
     UINT animationIntervalMs() const;
     bool isRailVisuallyExpanded() const { return railExpanded_ || railExpandAnimPos_ > 0.01; }
     void invalidateTopBar();
     void paintWindowBackdrop(HDC dc, const RECT& rect);
     bool canDragSplit() const;
+    // Recomputes all top-level regions (top bar, tabs, rail, workspace panes or settings page).
     void layout();
     void layoutRail(int W, int H, int th, int gap, int dpi);
     void repositionRailOverlay();
@@ -863,6 +938,7 @@ private:
     void invalidateSyntaxHeader();
     void layoutWorkspacePanes(bool invalidateOnlyWorkspace = false);
     void flushPendingSplitDrag();
+    // Hides child panes and composites them directly into the parent frame during live split-drag.
     void beginSplitDragCompositing();
     void endSplitDragCompositing(bool restoreVisibility = true);
     void paintCompositedWorkspacePanes(HDC dc, const RECT& dirty);
@@ -871,13 +947,17 @@ private:
     void paintWindowControls(HDC dc, int dpi);
     void paintTopBar(HDC dc, int dpi);
     RECT windowControlHitRect(UINT id) const;
+    void showWindowControlMenu(int screenX, int screenY);
     void paintSingleTab(HDC dc, int index, const RECT& rect, const RECT& closeRect,
         bool isActive, bool isDragged, int dpi, float openProgress = 1.0f);
     void paintClosingTab(HDC dc, const ClosingTabAnim& anim, int dpi);
     void paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty);
     void paintPaneScrollbar(HDC dc, const PaneScrollbarState& sb, int dpi);
 
-    // Font-size popover, tab dropdown control panel & icon-rail hover tooltip
+    // ----------------------------------------------------------------------------
+    // [SECTION:METHODS_OVERLAYS_AND_SCROLLBARS] Popovers, tooltips, and workspace overlay scrollbars
+    // ----------------------------------------------------------------------------
+
     void showFontPopover();
     void hideFontPopover();
     void toggleFontPopover();
@@ -900,7 +980,6 @@ private:
     void hideTooltip();
     std::wstring tooltipLabelForId(int id) const;
 
-    // Independent frameless auto-fading proportional overlay scrollbars (Editor & Preview)
     PaneScrollbarState& paneScrollbar(ScrollPane pane);
     const PaneScrollbarState& paneScrollbar(ScrollPane pane) const;
     ScrollPane activeDraggingScrollPane() const;
@@ -914,14 +993,19 @@ private:
     void stopWorkspaceScrollAnim();
     void invalidatePaneScrollbar(const PaneScrollbarState& sb);
 
-    // Multi-tab management & layout helpers
+    // ----------------------------------------------------------------------------
+    // [SECTION:METHODS_TABS] Tab lifecycle, Scintilla document binding, and tab-strip animations
+    // ----------------------------------------------------------------------------
+
     TabState* activeTabPtr();
     const TabState* activeTabPtr() const;
     bool isActiveDirty() const;
+    bool hasDirtyTabs() const;
     intptr_t createScintillaDoc();
     void configureScintillaDoc();
     void releaseAllTabDocs();
     void saveActiveTabViewState();
+    // Populates tab.document.utf8 from Scintilla when needed (switches doc pointer temporarily for inactive tabs).
     void ensureTabDocumentLoaded(TabState& tab);
     void bindTabToEditor(int index);
     void refreshTabLabels();
@@ -935,7 +1019,12 @@ private:
     int findTabByPath(std::wstring_view path) const;
     int findTabById(uint64_t id) const;
     void activateTab(int index, bool exitSettings = false);
-    int createNewTab(std::string_view initialContent = {}, bool reusablePlaceholder = true, bool activate = true, bool deferHeavyWork = false);
+    int createNewTab(
+        std::string_view initialContent = {},
+        bool reusablePlaceholder = true,
+        bool activate = true,
+        bool deferHeavyWork = false,
+        const std::vector<unsigned char>* preStyled = nullptr);
     bool confirmDiscardTab(int index, bool closingApp = false);
     bool confirmCloseAll();
     bool closeTab(int index);
@@ -947,7 +1036,10 @@ private:
     bool isTabHitInteractive(const TabHit& hit) const;
     std::wstring tabDisplayName(int index) const;
 
-    // --- 设置页布局、绘制与平滑滚动 ---
+    // ----------------------------------------------------------------------------
+    // [SECTION:METHODS_SETTINGS_AND_STARTUP] Settings UI, DWM backdrop, async startup workers, and pane reveal
+    // ----------------------------------------------------------------------------
+
     void layoutSettings(const RECT& client);
     void paintSettings(HDC dc, const RECT& client);
     int settingsMaxScroll() const;
@@ -956,7 +1048,6 @@ private:
     void smoothScrollSettingsBy(double deltaPx, bool fastResponse);
     void stepSettingsSmoothScroll();
 
-    // --- 命中测试、DWM 亚克力、主题语言刷新与视图/页面切换动画 ---
     int hitTestMainId(int x, int y) const;
     int hitTestSettingsId(int x, int y) const;
     RECT rectForMainId(int id) const;
@@ -965,6 +1056,7 @@ private:
     void invalidateSettingsId(int id);
     void invalidateSplitHandle();
     void applyDwmAttributes();
+    // Enables Win11 TransientWindow Acrylic after first reveal so startup paint stays fast.
     void applyDeferredBackdrop();
     void requestAutoHideEdgeQueryAsync(HMONITOR mon, const RECT& monRect);
     void startDeferredFontVerification();
@@ -984,6 +1076,11 @@ private:
     void completePaneReveal(bool isRetry, bool repaintMainFrame = true);
     void applyViewModeLayoutSynced();
     void notifyPreviewUnavailable();
+
+    // ----------------------------------------------------------------------------
+    // [SECTION:METHODS_THEME_EDITOR_AND_COMMANDS] Theme/editor sync, command dispatch, and spring/transition helpers
+    // ----------------------------------------------------------------------------
+
     UiLanguage uiLanguage() const { return resolveUiLanguage(settings_.languageMode); }
     bool isEnglishUi() const { return uiLanguage() == UiLanguage::English; }
     const wchar_t* tr(const wchar_t* zh, const wchar_t* en) const { return isEnglishUi() ? en : zh; }
@@ -991,10 +1088,11 @@ private:
     void refreshTheme(bool showFeedback = false);
     void handleSystemThemeRefresh();
     void applyEditorTheme();
+    void syncEditorTechnology();
     void syncEditorBufferedDraw();
     void setEditorHiddenCacheState(bool hidden);
     void trimMemory(TrimLevel level);
-    void restyleEditor();
+    void restyleEditor(const std::vector<unsigned char>* precomputedStyles = nullptr);
     void updateLineNumberMargin();
     void updateEditorMargins();
     void refreshPreview();
@@ -1066,7 +1164,10 @@ private:
     void repositionToast(bool updateSizeAndRegion = true);
     void moveToastOnly();
 
-    // --- 文档打开/保存与 PDF 导出 ---
+    // ----------------------------------------------------------------------------
+    // [SECTION:METHODS_IO_AND_MARKDOWN_EDITING] File I/O, PDF export, Markdown formatting, and scroll sync
+    // ----------------------------------------------------------------------------
+
     void activateWindowFromExternalRequest();
     void processPendingExternalFiles();
     bool save(bool saveAs, std::wstring* exportedPdfName = nullptr);
@@ -1077,12 +1178,14 @@ private:
         Document&& data,
         ParsedMarkdownDoc* preParsed,
         bool deferHeavyWork,
-        uint64_t* outTabId = nullptr);
+        uint64_t* outTabId = nullptr,
+        const std::vector<unsigned char>* preStyled = nullptr);
+    // Opens COM IFileOpenDialog/IFileSaveDialog (falling back to comdlg32) and handles Markdown save/open or PDF export.
     bool chooseFile(bool saveAs, bool allowPdf = false, std::wstring* exportedPdfName = nullptr);
 
-    // --- 编辑器文本读写、Markdown 快捷排版与双栏同步滚动 ---
     void setEditorText(std::string_view text);
     void readEditor();
+    // Returns a zero-copy UTF-8 view directly into Scintilla's internal gap buffer (valid until next mutation).
     std::string_view activeEditorView() const;
     bool ensureEditorReadyForEdit(bool switchFromPreview = true);
     void deleteSelectedLines();
@@ -1096,6 +1199,10 @@ private:
     void toggleCheckboxLines();
     void insertCodeBlock();
     void insertBlock(std::string_view value);
+    double editorDocLineAtScrollPx(int scrollPx) const;
+    double editorTopDocLine() const;
+    double editorMaxTopDocLine() const;
+    int editorScrollPxForDocLine(double targetDocLine) const;
     void syncPreviewToEditor(bool animate = false);
     void syncEditorToPreview();
     void jumpToSourceLine(int zeroBasedLine);
@@ -1103,4 +1210,4 @@ private:
     void setContent(std::string_view content, bool reusablePlaceholder = false);
 };
 
-} // namespace moying
+}

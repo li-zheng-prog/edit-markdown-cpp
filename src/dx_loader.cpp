@@ -1,4 +1,15 @@
-// 按需动态加载 System32 下的 Direct2D / DirectWrite 工厂入口。
+// ============================================================================
+// @file    src/dx_loader.cpp
+// @module  platform.dx_loader
+// @layer   Platform
+// @brief   Thread-safe System32-pinned LoadLibraryExW wrappers for Direct2D and DirectWrite factories.
+// @deps    dx_loader.h, Win32 (LoadLibraryExW, GetProcAddress), STL (<cstring>, <mutex>).
+// @exports Implements dx_loader.h (createD2D1FactoryDynamic, createDWriteFactoryDynamic).
+// @invariants
+//   - Module handles are intentionally never freed with FreeLibrary to avoid COM teardown ordering races.
+//   - Load failures are cached once per DLL and replayed as HRESULTs on subsequent calls.
+// ============================================================================
+
 #include "dx_loader.h"
 #include <cstring>
 #include <mutex>
@@ -17,6 +28,7 @@ using PfnDWriteCreateFactory = HRESULT(WINAPI*)(
     REFIID,
     IUnknown**);
 
+// Copies FARPROC bits into typed function pointer Fn via memcpy to avoid unsafe cast warnings.
 template <typename Fn>
 Fn loadProc(HMODULE mod, const char* name) noexcept {
     if (!mod) return nullptr;
@@ -28,7 +40,7 @@ Fn loadProc(HMODULE mod, const char* name) noexcept {
     return fn;
 }
 
-} // namespace
+}
 
 HRESULT createD2D1FactoryDynamic(
     D2D1_FACTORY_TYPE factoryType,
@@ -43,6 +55,7 @@ HRESULT createD2D1FactoryDynamic(
     static PfnD2D1CreateFactory s_fn = nullptr;
     static HRESULT s_loadHr = E_FAIL;
 
+    // Win32: Pin d2d1.dll lookup to System32 to block DLL sideloading and cache the export once.
     std::call_once(s_once, []() {
         s_mod = LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!s_mod) {
@@ -75,6 +88,7 @@ HRESULT createDWriteFactoryDynamic(
     static PfnDWriteCreateFactory s_fn = nullptr;
     static HRESULT s_loadHr = E_FAIL;
 
+    // Win32: Pin dwrite.dll lookup to System32 to block DLL sideloading and cache the export once.
     std::call_once(s_once, []() {
         s_mod = LoadLibraryExW(L"dwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!s_mod) {
@@ -95,4 +109,4 @@ HRESULT createDWriteFactoryDynamic(
     return s_fn(factoryType, riid, outFactory);
 }
 
-} // namespace moying
+}

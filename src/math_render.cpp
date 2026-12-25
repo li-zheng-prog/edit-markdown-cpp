@@ -1,13 +1,31 @@
-// ===========================================================================
-// LaTeX 数学公式二维盒模型排版与 Direct2D/DirectWrite 渲染模块
-//
-// 职责：
-// 1. 实现类 TeX 盒模型（MathBox 派生类体系）：文本字形盒、组合容器盒、
-//    分式盒、矢量根号盒、可伸缩定界符盒及各类上下/环绕重音装饰盒。
-// 2. 通过 MathLayouter 将 math_ast.cpp 解析出的 MathNode AST 递归测量并
-//    排布为带统一基线（baseline）、上伸（ascent）和下伸（descent）度量的二维盒树。
-// 3. 在绘制阶段沿基线与数学轴（mathAxis）精确渲染文本与 Direct2D 矢量路径。
-// ===========================================================================
+// ============================================================================
+// @file    src/math_render.cpp
+// @module  render.math
+// @layer   Render
+// @brief   DirectWrite/Direct2D math typography metrics, box layout engine, and draw pass.
+// @deps    math_render.h, pixel_draw.h, Direct2D, DirectWrite, STL (<algorithm>,
+//          <cmath>, <vector>)
+// @exports Implements math_render.h (preferredMathFontFamily, layoutMathAst,
+//          layoutLatexMath) plus internal MathBox subclasses and MathLayouter.
+// @index
+//   [SECTION:D2D_HELPERS_AND_TRANSFORMS] COM wrapper, D2D transform guards, and math axis metric
+//   [SECTION:BASIC_MATH_BOXES] Empty, text leaf, composite, fraction, and radical boxes
+//   [SECTION:SCALABLE_DELIMITER_BOX] Vector stretchy delimiters and fallback-scaled DelimitedBox
+//   [SECTION:ACCENT_AND_ARROW_BOXES] AccentBox vector/primitive draws and ExtArrowBox
+//   [SECTION:COLOR_AND_TYPOGRAPHY_HELPERS] Named/hex color parser and glyph classification helpers
+//   [SECTION:MATH_LAYOUT_CORE] MathLayouter dispatch, format cache, text, and row layout
+//   [SECTION:MATH_LAYOUT_COMPOUNDS] Fractions, radicals, scripts, delimiters, accents, arrows, matrices
+//   [SECTION:PUBLIC_LAYOUT_API] Public font helper and AST/LaTeX layout entry points
+// @invariants
+//   - All box drawing uses D2D Y-down coordinates relative to (originX, baselineY);
+//     mathAxis(em) = 0.28 * em sits at y = -axis above the baseline.
+//   - Transform RAII guards pre-multiply into the active ID2D1RenderTarget
+//     matrix so caller zoom/scroll transforms compose without clobbering.
+//   - Cached ID2D1PathGeometry objects are built in box-local baseline space and
+//     rebuild automatically if ID2D1Factory* changes (device-lost safe).
+//   - MathLayouter::build caps recursion at depth 64 and clamps effective em
+//     to >= 7.5 * dpiScale for legibility.
+// ============================================================================
 
 #include "math_render.h"
 #include "pixel_draw.h"
@@ -18,7 +36,11 @@
 namespace moying {
 namespace {
 
-// 轻量级内部 COM 智能指针，自动管理 IDWrite/ID2D1 接口引用计数
+// ----------------------------------------------------------------------------
+// [SECTION:D2D_HELPERS_AND_TRANSFORMS] COM wrapper, D2D transform guards, and math axis metric
+// ----------------------------------------------------------------------------
+
+// Lightweight intrusive COM smart pointer avoiding ATL/WRL header dependency.
 template <typename T>
 class LocalComPtr {
 public:
@@ -46,8 +68,8 @@ private:
 D2D1_POINT_2F ptF(float x, float y) { return D2D1_POINT_2F{x, y}; }
 D2D1_RECT_F rcF(float l, float t, float r, float b) { return D2D1_RECT_F{l, t, r, b}; }
 
-// 在任意当前渲染变换（如缩放卡片、PDF 打印）下保存并在作用域结束时恢复变换，
-// 同时叠加局部坐标平移 (dx, dy)。
+// RAII guard that pre-multiplies a translation (dx, dy) onto rt and restores
+// the prior transform on scope exit so cached local geometries draw cleanly.
 struct ScopedTranslatedTransform {
     ID2D1RenderTarget* rt = nullptr;
     D2D1_MATRIX_3X2_F prev{};
@@ -67,6 +89,8 @@ struct ScopedTranslatedTransform {
     }
 };
 
+// RAII guard that pre-multiplies a scale (sx, sy) anchored at (anchorX, anchorY)
+// onto rt (used to stretch fallback delimiter glyphs vertically).
 struct ScopedScaledTransform {
     ID2D1RenderTarget* rt = nullptr;
     D2D1_MATRIX_3X2_F prev{};
@@ -75,7 +99,6 @@ struct ScopedScaledTransform {
     ScopedScaledTransform(ID2D1RenderTarget* target, float anchorX, float anchorY, float sx, float sy) : rt(target) {
         if (!rt) return;
         rt->GetTransform(&prev);
-        // Scale around (anchorX, anchorY) in local space before prev
         D2D1_MATRIX_3X2_F next{};
         next._11 = sx * prev._11;
         next._12 = sx * prev._12;
@@ -93,15 +116,15 @@ struct ScopedScaledTransform {
     }
 };
 
-// Math axis height above baseline (~0.28 of font em, aligns fraction bars, +, -, =)
+// Height of the typographic math axis above the baseline (fraction bars,
+// extensible arrow shafts, BigOps, matrices, and delimiters center here).
 float mathAxis(float em) { return em * 0.28f; }
 
-// ---------------------------------------------------------------------------
-// Concrete MathBox subclasses
-// 具体 MathBox 渲染盒模型子类集合
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:BASIC_MATH_BOXES] Empty, text leaf, composite, fraction, and radical boxes
+// ----------------------------------------------------------------------------
 
-// 空白占位盒：用于间距命令（\, \quad 等）及空节点回退
+// Non-drawing spacer/fallback box that only contributes layout dimensions.
 class EmptyBox final : public MathBox {
 public:
     explicit EmptyBox(float w = 0.0f, float a = 0.0f, float d = 0.0f) {
@@ -112,7 +135,7 @@ public:
     void draw(ID2D1RenderTarget*, ID2D1SolidColorBrush*, float, float, D2D1_COLOR_F) const override {}
 };
 
-// 文本字形叶盒：持有一个单行 IDWriteTextLayout，绘制时通过 layoutBaseline 精确对齐到外层基线
+// Leaf box holding a pre-measured IDWriteTextLayout aligned by layoutBaseline.
 class TextLeafBox final : public MathBox {
 public:
     LocalComPtr<IDWriteTextLayout> layout;
@@ -131,10 +154,11 @@ public:
 struct PlacedChild {
     std::shared_ptr<MathBox> box;
     float dx = 0.0f;
-    float dy = 0.0f; // Offset added to baselineY (positive = downward)
+    float dy = 0.0f;
 };
 
-// 组合容器盒：按相对偏移 (dx, dy) 汇聚多个子盒，支持 \phantom 占位不绘制及颜色覆盖透传
+// Container box positioning children at baseline-relative offsets (dx, dy);
+// also implements \phantom (suppresses draw) and \textcolor overrides.
 class CompositeBox final : public MathBox {
 public:
     std::vector<PlacedChild> items;
@@ -151,14 +175,14 @@ public:
     }
 };
 
-// 分式 / 二项式盒：垂直堆叠分子与分母，并在数学轴位置按整数顶部对齐绘制清晰分数线
+// Stacked numerator/denominator box with an optional pixel-snapped fraction bar.
 class FracBox final : public MathBox {
 public:
     std::shared_ptr<MathBox> num;
     std::shared_ptr<MathBox> den;
     float numX = 0.0f, numDy = 0.0f;
     float denX = 0.0f, denDy = 0.0f;
-    float barY = 0.0f; // offset relative to baselineY (negative = above baseline)
+    float barY = 0.0f;
     float barPad = 0.0f;
     float barThick = 1.0f;
     bool hasBar = true;
@@ -175,7 +199,7 @@ public:
     }
 };
 
-// 根式盒：以单一连续 ID2D1PathGeometry（惰性缓存）绘制根号勾与顶横线，消除尖角缺口
+// Radical box drawing an optional root index, radicand, and cached vector surd.
 class SqrtBox final : public MathBox {
 public:
     std::shared_ptr<MathBox> radicand;
@@ -184,8 +208,8 @@ public:
     float radX = 0.0f;
     float hookLeft = 0.0f;
     float hookWidth = 0.0f;
-    float topY = 0.0f;    // negative offset from baselineY
-    float botY = 0.0f;    // positive offset from baselineY
+    float topY = 0.0f;
+    float botY = 0.0f;
     float strokeW = 1.2f;
 
     mutable LocalComPtr<ID2D1PathGeometry> cachedGeom;
@@ -238,7 +262,13 @@ public:
     }
 };
 
-// 向 ID2D1GeometrySink 追加单个可伸缩矢量定界符路径（局部坐标），若符号支持矢量绘制则返回 true
+// ----------------------------------------------------------------------------
+// [SECTION:SCALABLE_DELIMITER_BOX] Vector stretchy delimiters and fallback-scaled DelimitedBox
+// ----------------------------------------------------------------------------
+
+// Appends vector stroke geometry for standard stretchy delimiters (|, ||, [],
+// floor/ceil, angles, slashes, single/double vertical arrows, (), {}). Returns
+// false for unsupported glyphs so DelimitedBox falls back to scaled font draw.
 bool appendScalableDelimiterFigure(
     ID2D1GeometrySink* sink,
     const std::wstring& delim,
@@ -259,7 +289,7 @@ bool appendScalableDelimiterFigure(
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
         return true;
     }
-    if (delim == L"\u2016") { // ‖
+    if (delim == L"\u2016") {
         const float gap = std::max(2.2f, delimW * 0.24f);
         sink->BeginFigure(ptF(cx - gap * 0.5f, topY), D2D1_FIGURE_BEGIN_HOLLOW);
         sink->AddLine(ptF(cx - gap * 0.5f, botY));
@@ -280,7 +310,7 @@ bool appendScalableDelimiterFigure(
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
         return true;
     }
-    if (delim == L"\u230A" || delim == L"\u230B") { // ⌊ ⌋
+    if (delim == L"\u230A" || delim == L"\u230B") {
         const bool left = (delim == L"\u230A");
         const float stemX = left ? (x + pad) : (x + delimW - pad);
         const float tipX = left ? (x + delimW - pad * 0.4f) : (x + pad * 0.4f);
@@ -290,7 +320,7 @@ bool appendScalableDelimiterFigure(
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
         return true;
     }
-    if (delim == L"\u2308" || delim == L"\u2309") { // ⌈ ⌉
+    if (delim == L"\u2308" || delim == L"\u2309") {
         const bool left = (delim == L"\u2308");
         const float stemX = left ? (x + pad) : (x + delimW - pad);
         const float tipX = left ? (x + delimW - pad * 0.4f) : (x + pad * 0.4f);
@@ -300,7 +330,7 @@ bool appendScalableDelimiterFigure(
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
         return true;
     }
-    if (delim == L"\u27E8" || delim == L"\u27E9" || delim == L"<" || delim == L">") { // ⟨ ⟩
+    if (delim == L"\u27E8" || delim == L"\u27E9" || delim == L"<" || delim == L">") {
         const bool left = (delim == L"\u27E8" || delim == L"<");
         const float apexX = left ? (x + pad) : (x + delimW - pad);
         const float openX = left ? (x + delimW - pad * 0.3f) : (x + pad * 0.3f);
@@ -317,10 +347,12 @@ bool appendScalableDelimiterFigure(
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
         return true;
     }
-    if (delim == L"\u2191" || delim == L"\u2193" || delim == L"\u2195") { // ↑ ↓ ↕
+    if (delim == L"\u2191" || delim == L"\u2193" || delim == L"\u2195") {
         const bool upHead = (delim == L"\u2191" || delim == L"\u2195");
         const bool dnHead = (delim == L"\u2193" || delim == L"\u2195");
-        const float head = std::clamp(delimW * 0.42f, 2.8f, h * 0.28f);
+        const float maxHead = h * 0.28f;
+        const float minHead = std::min(2.8f, maxHead);
+        const float head = std::clamp(delimW * 0.42f, minHead, maxHead);
         sink->BeginFigure(ptF(cx, topY + (upHead ? strokeW * 0.4f : 0.0f)), D2D1_FIGURE_BEGIN_HOLLOW);
         sink->AddLine(ptF(cx, botY - (dnHead ? strokeW * 0.4f : 0.0f)));
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
@@ -338,11 +370,13 @@ bool appendScalableDelimiterFigure(
         }
         return true;
     }
-    if (delim == L"\u21D1" || delim == L"\u21D3" || delim == L"\u21D5") { // ⇑ ⇓ ⇕
+    if (delim == L"\u21D1" || delim == L"\u21D3" || delim == L"\u21D5") {
         const bool upHead = (delim == L"\u21D1" || delim == L"\u21D5");
         const bool dnHead = (delim == L"\u21D3" || delim == L"\u21D5");
         const float gap = std::max(2.0f, delimW * 0.22f);
-        const float head = std::clamp(delimW * 0.46f, 3.2f, h * 0.28f);
+        const float maxHead = h * 0.28f;
+        const float minHead = std::min(3.2f, maxHead);
+        const float head = std::clamp(delimW * 0.46f, minHead, maxHead);
         const float y0 = topY + (upHead ? head * 0.45f : 0.0f);
         const float y1 = botY - (dnHead ? head * 0.45f : 0.0f);
         sink->BeginFigure(ptF(cx - gap * 0.5f, y0), D2D1_FIGURE_BEGIN_HOLLOW);
@@ -413,8 +447,8 @@ bool appendScalableDelimiterFigure(
     return false;
 }
 
-// 定界符包裹盒（\left...\right、\middle 及 \big..\Bigg 与矩阵括号）：
-// 局部坐标惰性缓存 ID2D1PathGeometry；不支持矢量路径的定界符回退为缩放字形绘制。
+// Wraps a body box with left, right, and optional \middle delimiters rendered
+// either as cached vector strokes (tall bodies) or normal/scaled text glyphs.
 class DelimitedBox final : public MathBox {
 public:
     struct MiddleDelim {
@@ -433,22 +467,24 @@ public:
     float leftW = 0.0f;
     float rightW = 0.0f;
     float bodyX = 0.0f;
-    float delimTop = 0.0f; // offset from baselineY (negative)
-    float delimBot = 0.0f; // offset from baselineY (positive)
+    float delimTop = 0.0f;
+    float delimBot = 0.0f;
     float strokeW = 1.2f;
     bool useVector = false;
 
     mutable LocalComPtr<ID2D1PathGeometry> cachedGeom;
     mutable ID2D1Factory* cachedFactory = nullptr;
+    mutable bool geomBuilt = false;
     mutable bool leftIsFallback = false;
     mutable bool rightIsFallback = false;
     mutable std::vector<bool> midIsFallback;
 
     void ensureGeometry(ID2D1Factory* factory) const {
         if (!factory) return;
-        if (cachedGeom && cachedFactory == factory) return;
+        if (geomBuilt && cachedFactory == factory) return;
         cachedGeom.reset();
         cachedFactory = factory;
+        geomBuilt = false;
         leftIsFallback = false;
         rightIsFallback = false;
         midIsFallback.assign(middles.size(), false);
@@ -483,11 +519,16 @@ public:
                 }
             }
         }
-        if (SUCCEEDED(sink->Close()) && anyVector) {
-            cachedGeom = std::move(geom);
+        if (SUCCEEDED(sink->Close())) {
+            geomBuilt = true;
+            if (anyVector) {
+                cachedGeom = std::move(geom);
+            }
         }
     }
 
+    // Fallback: vertically stretches a regular font glyph around its midpoint
+    // when appendScalableDelimiterFigure does not define a vector path for it.
     static void drawScaledFallbackGlyph(
         ID2D1RenderTarget* rt,
         ID2D1SolidColorBrush* brush,
@@ -541,7 +582,12 @@ public:
     }
 };
 
-// 重音与装饰盒：局部坐标惰性缓存路径几何体，支持全部上下修饰、花括号、删除线与方框
+// ----------------------------------------------------------------------------
+// [SECTION:ACCENT_AND_ARROW_BOXES] AccentBox vector/primitive draws and ExtArrowBox
+// ----------------------------------------------------------------------------
+
+// Decorates a body box with vector accents (cached path geometry) or direct
+// D2D primitives (bars, dot rows, mathring, boxed border).
 class AccentBox final : public MathBox {
 public:
     MathAccentKind kind = MathAccentKind::Hat;
@@ -679,10 +725,13 @@ public:
         case MathAccentKind::UnderLeftArrow: {
             const bool isUnder = (kind == MathAccentKind::UnderRightArrow || kind == MathAccentKind::UnderLeftArrow);
             const float y = isUnder ? (botY + gap + em * 0.08f) : (topY - gap - em * 0.08f);
-            const float minW = (kind == MathAccentKind::Vec) ? std::max(body->width, em * 0.45f) : body->width;
+            const float head = std::max(2.6f, em * 0.18f);
+            const float minShaft = (kind == MathAccentKind::OverLeftRightArrow)
+                ? std::max(em * 0.85f, head * 2.8f)
+                : std::max(em * 0.55f, head * 2.2f);
+            const float minW = std::max({body->width, em * 0.45f, minShaft});
             const float x0 = bcx - minW * 0.5f;
             const float x1 = bcx + minW * 0.5f;
-            const float head = std::max(2.6f, em * 0.18f);
             sink->BeginFigure(ptF(x0, y), D2D1_FIGURE_BEGIN_HOLLOW);
             sink->AddLine(ptF(x1, y));
             sink->EndFigure(D2D1_FIGURE_END_OPEN);
@@ -709,12 +758,15 @@ public:
             const float bh = std::max(4.0f, em * 0.28f);
             const float yMid = yBase + dir * bh * 0.5f;
             const float yTip = yBase + dir * bh;
-            const float r = std::min(bh * 0.65f, (bx1 - bx0) * 0.22f);
-            sink->BeginFigure(ptF(bx0, yBase), D2D1_FIGURE_BEGIN_HOLLOW);
+            const float braceW = std::max(bx1 - bx0, em * 0.65f);
+            const float ax0 = bcx - braceW * 0.5f;
+            const float ax1 = bcx + braceW * 0.5f;
+            const float r = std::min(bh * 0.65f, braceW * 0.22f);
+            sink->BeginFigure(ptF(ax0, yBase), D2D1_FIGURE_BEGIN_HOLLOW);
             sink->AddBezier(D2D1_BEZIER_SEGMENT{
-                ptF(bx0, yMid),
-                ptF(bx0 + r * 0.35f, yMid),
-                ptF(bx0 + r, yMid),
+                ptF(ax0, yMid),
+                ptF(ax0 + r * 0.35f, yMid),
+                ptF(ax0 + r, yMid),
             });
             sink->AddLine(ptF(bcx - r, yMid));
             sink->AddBezier(D2D1_BEZIER_SEGMENT{
@@ -727,11 +779,11 @@ public:
                 ptF(bcx + r * 0.35f, yMid),
                 ptF(bcx + r, yMid),
             });
-            sink->AddLine(ptF(bx1 - r, yMid));
+            sink->AddLine(ptF(ax1 - r, yMid));
             sink->AddBezier(D2D1_BEZIER_SEGMENT{
-                ptF(bx1 - r * 0.35f, yMid),
-                ptF(bx1, yMid),
-                ptF(bx1, yBase),
+                ptF(ax1 - r * 0.35f, yMid),
+                ptF(ax1, yMid),
+                ptF(ax1, yBase),
             });
             sink->EndFigure(D2D1_FIGURE_END_OPEN);
             break;
@@ -830,7 +882,8 @@ public:
     }
 };
 
-// 可伸展箭头盒（\xrightarrow / \xleftarrow / \xleftrightarrow / \xRightarrow / ...）
+// Draws single or double extensible arrows (\xrightarrow, \xLeftrightarrow,
+// etc.) centered on the math axis with centered over/under script boxes.
 class ExtArrowBox final : public MathBox {
 public:
     std::wstring arrowKind;
@@ -838,7 +891,7 @@ public:
     std::shared_ptr<MathBox> under;
     float shaftX0 = 0.0f;
     float shaftX1 = 0.0f;
-    float shaftY = 0.0f; // relative to baselineY
+    float shaftY = 0.0f;
     float overX = 0.0f, overDy = 0.0f;
     float underX = 0.0f, underDy = 0.0f;
     float strokeW = 1.15f;
@@ -880,10 +933,9 @@ public:
     }
 };
 
-// ---------------------------------------------------------------------------
-// Recursive TeX-style MathBox Builder
-// 递归 TeX 风格二维盒模型排版引擎
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:COLOR_AND_TYPOGRAPHY_HELPERS] Named/hex color parser and glyph classification helpers
+// ----------------------------------------------------------------------------
 
 int parseHexDigit(wchar_t c) {
     if (c >= L'0' && c <= L'9') return c - L'0';
@@ -892,7 +944,8 @@ int parseHexDigit(wchar_t c) {
     return -1;
 }
 
-// 解析 \textcolor{name}{...} 支持的常用命名颜色（大小写不敏感）与 #RGB/#RRGGBB 十六进制色值
+// Resolves #RGB, #RRGGBB, or standard LaTeX/CSS color names for \textcolor.
+// Sets matched = false if unrecognized so the caller retains inherited color.
 D2D1_COLOR_F resolveNamedMathColor(const std::wstring& name, bool& matched) {
     std::wstring low;
     low.reserve(name.size());
@@ -945,9 +998,10 @@ D2D1_COLOR_F resolveNamedMathColor(const std::wstring& name, bool& matched) {
     return D2D1_COLOR_F{0, 0, 0, 1};
 }
 
+// Identifies x-height lowercase Latin and short Greek letters so superscripts
+// and accents sit tightly instead of floating at full ascender height.
 bool isShortLowercaseVarChar(wchar_t ch) {
     if (ch >= L'a' && ch <= L'z') return true;
-    // Short Greek lowercase letters (excluding tall β δ ζ θ λ ξ φ ψ)
     if (ch >= 0x03B1 && ch <= 0x03C9) {
         return ch != 0x03B2 && ch != 0x03B4 && ch != 0x03B6 && ch != 0x03B8 &&
                ch != 0x03BB && ch != 0x03BE && ch != 0x03C6 && ch != 0x03C8;
@@ -964,11 +1018,18 @@ bool isWordOperatorNode(const MathNode& node) {
     return false;
 }
 
-// 核心排版器：维护 DirectWrite 工厂、DPI 缩放与多语种字体配置，递归将 MathNode 转为 MathBox
+// ----------------------------------------------------------------------------
+// [SECTION:MATH_LAYOUT_CORE] MathLayouter dispatch, format cache, text, and row layout
+// ----------------------------------------------------------------------------
+
+// Recursive AST-to-MathBox layout engine holding a per-layout DirectWrite
+// text format cache and resolved math/CJK/Latin/code font families.
 class MathLayouter {
 public:
-    MathLayouter(IDWriteFactory* factory, float dpiScale, const ResolvedFonts* fonts)
-        : dwrite_(factory), scale_(dpiScale) {
+    MathLayouter(IDWriteFactory* factory, float dpiScale, float baseEm, const ResolvedFonts* fonts)
+        : dwrite_(factory),
+          scale_((std::isfinite(dpiScale) && dpiScale > 0.0f) ? std::clamp(dpiScale, 0.1f, 32.0f) : 1.0f),
+          baseEm_((std::isfinite(baseEm) && baseEm > 0.0f) ? std::clamp(baseEm, 1.0f, 10000.0f) : (16.0f * scale_)) {
         const wchar_t* sysFont = px::systemDefaultFontFamily();
         const wchar_t* defMath = preferredMathFontFamily();
         mathFont_ = (fonts && !fonts->math.empty()) ? fonts->math : std::wstring(defMath);
@@ -977,14 +1038,26 @@ public:
         codeFont_ = (fonts && !fonts->code.empty()) ? fonts->code : std::wstring(sysFont);
     }
 
-    // 递归构建入口：带最大深度 64 保护与最小字号下限约束
-    std::shared_ptr<MathBox> build(const MathNode& node, float em, bool displayStyle, int depth = 0) {
-        if (!dwrite_ || depth > 64) return std::make_shared<EmptyBox>(0.0f, em * 0.7f, em * 0.2f);
-        if (node.scriptSizeLevel == 1) em *= 0.72f;
-        else if (node.scriptSizeLevel >= 2) em *= 0.54f;
-        em = std::max(7.5f * scale_, em);
+    void applyNodeStyle(const MathNode& node, float& em, bool& displayStyle) const {
+        if (!std::isfinite(em) || em <= 0.0f) em = baseEm_;
+        if (node.scriptSizeLevel == 1) {
+            em = baseEm_ * 0.72f;
+            displayStyle = false;
+        } else if (node.scriptSizeLevel >= 2) {
+            em = baseEm_ * 0.54f;
+            displayStyle = false;
+        } else if (node.explicitNormalSize) {
+            em = baseEm_;
+        }
+        em = std::clamp(em, 7.5f * scale_, 10000.0f);
         if (node.displayOverride == 1) displayStyle = true;
         else if (node.displayOverride == 0) displayStyle = false;
+    }
+
+    std::shared_ptr<MathBox> build(const MathNode& node, float em, bool displayStyle, int depth = 0) {
+        if (!std::isfinite(em) || em <= 0.0f) em = baseEm_;
+        if (!dwrite_ || depth > 64) return std::make_shared<EmptyBox>(0.0f, em * 0.7f, em * 0.2f);
+        applyNodeStyle(node, em, displayStyle);
 
         switch (node.kind) {
         case MathNodeKind::Space:
@@ -1061,20 +1134,26 @@ private:
 
     IDWriteFactory* dwrite_ = nullptr;
     float scale_ = 1.0f;
+    float baseEm_ = 16.0f;
     std::wstring mathFont_;
     std::wstring zhFont_;
     std::wstring enFont_;
     std::wstring codeFont_;
     std::vector<FormatCacheEntry> formatCache_;
 
+    // Perf: caches IDWriteTextFormat by (family, weight, style, 0.1px quantized
+    // size) with mixed-script font fallback configured once per unique format.
     IDWriteTextFormat* getOrCreateTextFormat(
         const wchar_t* family,
         DWRITE_FONT_WEIGHT weight,
         DWRITE_FONT_STYLE style,
         float fontSize) {
         if (!dwrite_) return nullptr;
+        const float safeSize = (std::isfinite(fontSize) && fontSize > 0.0f)
+            ? std::clamp(fontSize, 1.0f, 10000.0f)
+            : 16.0f;
         const std::wstring_view famView = family ? std::wstring_view(family) : std::wstring_view{};
-        const int sizeTenths = static_cast<int>(std::round(fontSize * 10.0f));
+        const int sizeTenths = static_cast<int>(std::round(safeSize * 10.0f));
         for (const auto& e : formatCache_) {
             if (e.sizeTenths == sizeTenths && e.weight == weight && e.style == style && e.family == famView) {
                 return e.fmt.get();
@@ -1093,7 +1172,8 @@ private:
         return raw;
     }
 
-    // 构造单行文本字形盒：复用缓存 TextFormat、绑定混排字体回退并收缩视觉 ascent/descent
+    // Creates and measures a single TextLeafBox. Scales DirectWrite baseline
+    // and descent to tighter math ink metrics and adds italic overhang padding.
     std::shared_ptr<TextLeafBox> makeGlyphBox(
         const std::wstring& text,
         float fontSize,
@@ -1130,7 +1210,12 @@ private:
         applyMixedScriptFonts(box->layout.get(), text, 0, family ? family : L"", zhFont_);
 
         DWRITE_TEXT_METRICS tm{};
-        box->layout->GetMetrics(&tm);
+        if (FAILED(box->layout->GetMetrics(&tm))) {
+            box->width = padL + padR;
+            box->ascent = fontSize * 0.72f;
+            box->descent = fontSize * 0.22f;
+            return box;
+        }
         UINT32 lineCount = 0;
         DWRITE_LINE_METRICS stackLm[8]{};
         std::vector<DWRITE_LINE_METRICS> heapLm;
@@ -1140,20 +1225,28 @@ private:
             heapLm.resize(needed);
             lmPtr = heapLm.data();
         }
-        box->layout->GetLineMetrics(lmPtr, needed, &lineCount);
+        if (FAILED(box->layout->GetLineMetrics(lmPtr, needed, &lineCount))) {
+            lineCount = 0;
+        }
 
         const float textW = std::max(tm.width, tm.widthIncludingTrailingWhitespace);
-        // Tight italic overhang compensation so italic variables don't clip into scripts/delimiters
         const float italicExtra = (style == DWRITE_FONT_STYLE_ITALIC) ? (fontSize * 0.06f) : 0.0f;
         box->width = padL + textW + italicExtra + padR;
         box->layoutBaseline = (lineCount > 0 && lmPtr[0].baseline > 0.0f) ? lmPtr[0].baseline : (fontSize * 0.78f);
 
-        // Use tight visual ascent/descent around baseline so fractions, roots, and accents hug glyphs tightly
         box->ascent = std::max(fontSize * 0.68f, box->layoutBaseline * 0.86f);
-        const float rawDesc = (lineCount > 0 && lmPtr[0].height > lmPtr[0].baseline)
+        float rawDesc = (lineCount > 0 && lmPtr[0].height > lmPtr[0].baseline)
             ? (lmPtr[0].height - lmPtr[0].baseline)
             : (fontSize * 0.22f);
-        box->descent = std::max(fontSize * 0.16f, rawDesc * 0.82f);
+        float extraLinesH = 0.0f;
+        if (lineCount > 1) {
+            for (UINT32 li = 1; li < lineCount; ++li) {
+                extraLinesH += std::max(0.0f, lmPtr[li].height);
+            }
+        } else if (lineCount == 0 && tm.height > box->layoutBaseline) {
+            rawDesc = std::max(rawDesc, tm.height - box->layoutBaseline);
+        }
+        box->descent = std::max(fontSize * 0.16f, rawDesc * 0.82f) + extraLinesH;
         return box;
     }
 
@@ -1164,7 +1257,6 @@ private:
         return std::clamp(em * 0.44f + span * 0.06f, em * 0.42f, em * 0.85f);
     }
 
-    // 文本/符号叶节点排版：按 MathStyle 与 delimScale 选定字体样式与留白，并居中大型符号算子
     std::shared_ptr<MathBox> buildText(const MathNode& node, float em, bool displayStyle) {
         if (node.delimScale > 0.0f && !node.text.empty()) {
             const float span = em * node.delimScale;
@@ -1186,7 +1278,6 @@ private:
             db->bodyX = padL;
             db->ascent = -db->delimTop;
             db->descent = db->delimBot;
-            // Shift leftDelim drawing by padL via body=EmptyBox and explicit leftGlyph/x? Keep delim flush with pad via CompositeBox if padL > 0:
             if (padL > 0.0f) {
                 db->width = dw;
                 db->bodyX = 0.0f;
@@ -1244,7 +1335,6 @@ private:
         }
 
         auto box = makeGlyphBox(node.text, size, weight, fstyle, font, padL, padR);
-        // Center oversized symbolic BigOp (\sum, \prod, \int) symmetrically on the math axis
         if (node.style == MathStyle::BigOp && !isWordOperatorNode(node)) {
             const float axis = mathAxis(em);
             const float halfH = box->height() * 0.5f;
@@ -1256,7 +1346,9 @@ private:
         return box;
     }
 
-    // 水平行排版：串联子盒并处理一元正负号紧凑间距与正体命名函数（\sin/\log/\Pr 等）前后微距
+    // Lays out a horizontal sequence with context-sensitive unary +/-/pm spacing
+    // and thin spacing around named operators (\sin, \lim). allowLeadingUnary is
+    // false for odd aligned columns (e.g. "&= x") so leading operators keep binary padding.
     std::shared_ptr<MathBox> buildRow(
         const MathNode& node,
         float em,
@@ -1265,6 +1357,8 @@ private:
         bool allowLeadingUnary = true) {
         auto comp = std::make_shared<CompositeBox>();
         float x = 0.0f;
+        float minX = 0.0f;
+        float maxRight = 0.0f;
         float maxA = em * 0.65f;
         float maxD = em * 0.16f;
 
@@ -1273,35 +1367,43 @@ private:
             return base.kind == MathNodeKind::Text && base.isNamedOp;
         };
 
-        auto isOpeningOrOp = [](const MathNode& m) {
+        auto isFixedOpeningOrOp = [](const MathNode& m) {
             if (m.kind == MathNodeKind::Space) return true;
             if (m.kind == MathNodeKind::Text) {
-                if (m.style == MathStyle::Operator || m.style == MathStyle::Punct || m.style == MathStyle::BigOp) {
+                if (m.style == MathStyle::Operator || m.style == MathStyle::Punct ||
+                    m.style == MathStyle::BigOp || m.isNamedOp) {
                     return true;
                 }
                 return m.text == L"(" || m.text == L"[" || m.text == L"{" ||
-                       m.text == L"\u27E8" || m.text == L"\u230A" || m.text == L"\u2308" ||
-                       m.text == L"|" || m.text == L"\u2016";
+                       m.text == L"\u27E8" || m.text == L"\u230A" || m.text == L"\u2308";
+            }
+            if (m.kind == MathNodeKind::Scripts && !m.children.empty()) {
+                const MathNode& base = m.children[0];
+                return base.kind == MathNodeKind::Text && (base.style == MathStyle::BigOp || base.isNamedOp);
             }
             return false;
         };
 
+        bool prevWasOpeningOrOp = allowLeadingUnary;
         for (size_t i = 0; i < node.children.size(); ++i) {
             const auto& childNode = node.children[i];
             if (childNode.kind == MathNodeKind::Space) {
                 x += childNode.spaceEm * em;
+                if (childNode.spaceEm > 0.0f) {
+                    maxRight = std::max(maxRight, x);
+                }
+                prevWasOpeningOrOp = true;
                 continue;
             }
 
-            // Unary minus/plus at start of row (when allowed) or right after operator/open delimiter uses tighter spacing
+            const bool isBarDelim = (childNode.kind == MathNodeKind::Text &&
+                (childNode.text == L"|" || childNode.text == L"\u2016"));
+            const bool isOpenBar = isBarDelim && prevWasOpeningOrOp;
+
             bool unaryOp = false;
             if (childNode.kind == MathNodeKind::Text && childNode.style == MathStyle::Operator &&
                 (childNode.text == L"\u2212" || childNode.text == L"+" || childNode.text == L"\u00B1")) {
-                if (i == 0) {
-                    unaryOp = allowLeadingUnary;
-                } else if (isOpeningOrOp(node.children[i - 1])) {
-                    unaryOp = true;
-                }
+                unaryOp = prevWasOpeningOrOp;
             }
 
             std::shared_ptr<MathBox> cb;
@@ -1313,18 +1415,16 @@ private:
                 cb = build(childNode, em, displayStyle, depth + 1);
             }
 
-            // Thin breathing space BEFORE upright named functions (\sin, \cos^n, \log_2, \exp, \Pr)
-            if (i > 0 && isNamedFunc(childNode) && !isOpeningOrOp(node.children[i - 1])) {
+            if (i > 0 && isNamedFunc(childNode) && !prevWasOpeningOrOp) {
                 x += em * 0.15f;
             }
 
-            // Thin breathing space AFTER upright named functions like \sin x, \cos^3 x, \log n
             if (i > 0 && isNamedFunc(node.children[i - 1])) {
                 const bool nextIsCloseOrOp = (childNode.kind == MathNodeKind::Text &&
                     (childNode.style == MathStyle::Operator || childNode.style == MathStyle::Punct ||
                      childNode.text == L"(" || childNode.text == L"[" ||
                      childNode.text == L")" || childNode.text == L"]" || childNode.text == L"}" ||
-                     childNode.text == L"|" || childNode.text == L"\u2016" ||
+                     (isBarDelim && !isOpenBar) ||
                      childNode.text == L"\u27E9" || childNode.text == L"\u230B" || childNode.text == L"\u2309" ||
                      childNode.text == L".")) ||
                     childNode.kind == MathNodeKind::Space;
@@ -1334,17 +1434,29 @@ private:
             }
 
             comp->items.push_back({cb, x, 0.0f});
+            minX = std::min(minX, x);
+            maxRight = std::max(maxRight, x + cb->width);
             x += cb->width;
             maxA = std::max(maxA, cb->ascent);
             maxD = std::max(maxD, cb->descent);
+            prevWasOpeningOrOp = isFixedOpeningOrOp(childNode) || isOpenBar;
         }
-        comp->width = std::max(0.0f, x);
+        if (minX < 0.0f) {
+            for (auto& it : comp->items) {
+                it.dx -= minX;
+            }
+            maxRight -= minX;
+        }
+        comp->width = std::max(0.0f, maxRight);
         comp->ascent = maxA;
         comp->descent = maxD;
         return comp;
     }
 
-    // 分式排版：根据行间/行内模式缩减分子分母字号，沿数学轴对称排布分子、分数线与分母
+    // ------------------------------------------------------------------------
+    // [SECTION:MATH_LAYOUT_COMPOUNDS] Fractions, radicals, scripts, delimiters, accents, arrows, matrices
+    // ------------------------------------------------------------------------
+
     std::shared_ptr<MathBox> buildFrac(const MathNode& node, float em, bool displayStyle, int depth) {
         const bool isDisplay = (node.displayOverride >= 0) ? (node.displayOverride == 1) : displayStyle;
         const float childEm = isDisplay ? (em * 0.88f) : (em * 0.72f);
@@ -1381,7 +1493,6 @@ private:
         return fb;
     }
 
-    // 根式排版：根据被开方数高度自适应根号钩宽，并在左上侧安放可选的开方次数盒
     std::shared_ptr<MathBox> buildSqrt(const MathNode& node, float em, bool displayStyle, int depth) {
         auto rad = (node.children.size() > 0)
             ? build(node.children[0], em, displayStyle, depth + 1)
@@ -1416,8 +1527,6 @@ private:
         return sb;
     }
 
-    // 上下标排版：区分垂直堆叠上下限（如 display 模式的 \sum/\lim 或上下花括号）与常规右侧上下标；
-    // 右侧上下标同时存在时自动检测并推开纵向重叠。
     std::shared_ptr<MathBox> buildScripts(const MathNode& node, float em, bool displayStyle, int depth) {
         if (node.children.empty()) return std::make_shared<EmptyBox>();
         const MathNode& baseNode = node.children[0];
@@ -1429,14 +1538,13 @@ private:
         auto subBox = hasSub ? build(node.children[1], scriptEm, false, depth + 1) : nullptr;
         auto supBox = hasSup ? build(node.children[2], scriptEm, false, depth + 1) : nullptr;
 
-        // Unwrap single-child Color / Row wrappers when inspecting underlying base node
+        // Unwrap single-child Color/Row wrappers to detect BigOp and brace bases.
         const MathNode* effBase = &baseNode;
         while ((effBase->kind == MathNodeKind::Color || effBase->kind == MathNodeKind::Row) &&
                effBase->children.size() == 1) {
             effBase = &effBase->children[0];
         }
 
-        // Determine stacked limits above/below vs side scripts
         const bool isBigOp = (effBase->kind == MathNodeKind::Text && effBase->style == MathStyle::BigOp);
         const bool isOverUnderBrace = (effBase->kind == MathNodeKind::Accent &&
             (effBase->accent == MathAccentKind::Overbrace || effBase->accent == MathAccentKind::Underbrace));
@@ -1469,7 +1577,6 @@ private:
             return comp;
         }
 
-        // Standard side superscript / subscript
         comp->items.push_back({baseBox, 0.0f, 0.0f});
         const float scriptX = baseBox->width + em * 0.03f;
         const bool isShortVar = (effBase->kind == MathNodeKind::Text &&
@@ -1479,7 +1586,7 @@ private:
         float supDy = isShortVar ? -(em * 0.52f) : -std::max(em * 0.38f, baseBox->ascent - em * 0.28f);
         float subDy = std::max(em * 0.24f, baseBox->descent + em * 0.10f);
 
-        // Prevent overlap between simultaneous sup and sub
+        // Push simultaneous side superscript/subscript apart if their ink boxes collide.
         if (supBox && subBox) {
             const float supBot = supDy + supBox->descent;
             const float subTop = subDy - subBox->ascent;
@@ -1508,7 +1615,6 @@ private:
         return comp;
     }
 
-    // 自动伸缩定界符排版：以数学轴为中心对称延展跨度，高度超过 1.28*em 时改用矢量路径绘制；支持内部 \middle 定界符等高拉伸
     std::shared_ptr<MathBox> buildDelimited(const MathNode& node, float em, bool displayStyle, int depth) {
         auto db = std::make_shared<DelimitedBox>();
         db->leftDelim = node.leftDelim;
@@ -1517,7 +1623,10 @@ private:
 
         std::shared_ptr<MathBox> body;
         bool hasMiddle = false;
-        if (!node.children.empty() && node.children[0].kind == MathNodeKind::Row) {
+        const bool singleMiddle = !node.children.empty() && node.children[0].isMiddleDelim;
+        if (singleMiddle) {
+            hasMiddle = true;
+        } else if (!node.children.empty() && node.children[0].kind == MathNodeKind::Row) {
             for (const auto& ch : node.children[0].children) {
                 if (ch.isMiddleDelim) { hasMiddle = true; break; }
             }
@@ -1534,16 +1643,23 @@ private:
             body = node.children.empty()
                 ? std::make_shared<EmptyBox>(em * 0.2f, em * 0.7f, em * 0.2f)
                 : build(node.children[0], em, displayStyle, depth + 1);
+        } else if (singleMiddle) {
+            segs.push_back({true, node.children[0].text, nullptr});
+            auto comp = std::make_shared<CompositeBox>();
+            comp->ascent = em * 0.65f;
+            comp->descent = em * 0.16f;
+            body = comp;
         } else {
             const auto& row = node.children[0];
+            float segEm = em;
+            bool segDisp = displayStyle;
+            applyNodeStyle(row, segEm, segDisp);
             MathNode curSeg{};
             curSeg.kind = MathNodeKind::Row;
-            curSeg.displayOverride = row.displayOverride;
-            curSeg.scriptSizeLevel = row.scriptSizeLevel;
             for (const auto& ch : row.children) {
                 if (ch.isMiddleDelim) {
                     if (!curSeg.children.empty()) {
-                        segs.push_back({false, {}, buildRow(curSeg, em, displayStyle, depth + 1, segs.empty())});
+                        segs.push_back({false, {}, buildRow(curSeg, segEm, segDisp, depth + 1, true)});
                         curSeg.children.clear();
                     }
                     segs.push_back({true, ch.text, nullptr});
@@ -1552,12 +1668,12 @@ private:
                 }
             }
             if (!curSeg.children.empty()) {
-                segs.push_back({false, {}, buildRow(curSeg, em, displayStyle, depth + 1, true)});
+                segs.push_back({false, {}, buildRow(curSeg, segEm, segDisp, depth + 1, true)});
             }
 
             auto comp = std::make_shared<CompositeBox>();
-            float maxA = em * 0.65f;
-            float maxD = em * 0.16f;
+            float maxA = segEm * 0.65f;
+            float maxD = segEm * 0.16f;
             for (const auto& s : segs) {
                 if (!s.isMiddle && s.segBox) {
                     maxA = std::max(maxA, s.segBox->ascent);
@@ -1657,7 +1773,6 @@ private:
         return db;
     }
 
-    // 重音装饰排版：针对 x-height 较矮的小写单字符下调顶部偏移，并按装饰类型扩展盒体包围范围
     std::shared_ptr<MathBox> buildAccent(const MathNode& node, float em, bool displayStyle, int depth) {
         auto body = node.children.empty()
             ? std::make_shared<EmptyBox>(em * 0.5f, em * 0.7f, em * 0.2f)
@@ -1668,7 +1783,7 @@ private:
         ab->em = em;
         ab->strokeW = std::max(1.05f, em * 0.058f);
 
-        // Lower accent closer to x-height on short lowercase letters (a, c, e, m, n, o, p, q, r, s, u, v, w, x, y, z, short Greek)
+        // Lower top accents onto x-height for single short lowercase/Greek variables.
         if (!node.children.empty() && node.children[0].kind == MathNodeKind::Text && node.children[0].text.size() == 1 &&
             node.accent != MathAccentKind::Underline && node.accent != MathAccentKind::Underbrace &&
             node.accent != MathAccentKind::UnderRightArrow && node.accent != MathAccentKind::UnderLeftArrow &&
@@ -1688,10 +1803,48 @@ private:
             }
         }
 
+        auto minAccentWidth = [](MathAccentKind k, float emVal) -> float {
+            switch (k) {
+            case MathAccentKind::OverLeftRightArrow:
+                return emVal * 0.90f;
+            case MathAccentKind::Vec:
+            case MathAccentKind::OverRightArrow:
+            case MathAccentKind::OverLeftArrow:
+            case MathAccentKind::UnderRightArrow:
+            case MathAccentKind::UnderLeftArrow:
+                return emVal * 0.62f;
+            case MathAccentKind::Overbrace:
+            case MathAccentKind::Underbrace:
+                return emVal * 0.68f;
+            case MathAccentKind::WideHat:
+            case MathAccentKind::WideTilde:
+                return emVal * 0.58f;
+            case MathAccentKind::Hat:
+            case MathAccentKind::Tilde:
+            case MathAccentKind::Check:
+            case MathAccentKind::Breve:
+                return emVal * 0.44f;
+            case MathAccentKind::Ddot:
+                return std::max(2.6f, emVal * 0.16f) + std::max(1.1f, emVal * 0.068f) * 2.0f;
+            case MathAccentKind::Dddot:
+                return std::max(2.6f, emVal * 0.16f) * 2.0f + std::max(1.1f, emVal * 0.068f) * 2.0f;
+            case MathAccentKind::Ddddot:
+                return std::max(2.6f, emVal * 0.16f) * 3.0f + std::max(1.1f, emVal * 0.068f) * 2.0f;
+            case MathAccentKind::Dot:
+            case MathAccentKind::MathRing:
+            case MathAccentKind::Acute:
+            case MathAccentKind::Grave:
+                return emVal * 0.28f;
+            default:
+                return 0.0f;
+            }
+        };
+
         const float padX = (node.accent == MathAccentKind::Boxed) ? std::max(4.0f * scale_, em * 0.26f) : em * 0.04f;
+        const float minW = minAccentWidth(node.accent, em);
         ab->padX = padX;
-        ab->bodyX = padX;
-        ab->width = body->width + padX * 2.0f;
+        ab->width = std::max(body->width, minW) + padX * 2.0f;
+        ab->bodyX = (ab->width - body->width) * 0.5f;
         ab->ascent = body->ascent;
         ab->descent = body->descent;
 
@@ -1797,8 +1950,6 @@ private:
         return comp;
     }
 
-    // 矩阵/分段/多行对齐环境排版：先统计各列最大宽与各行最大上下伸构建网格，再按对齐规则
-    // （显式 colAligns / cases 左对齐 / aligned 偶右奇左交替 / 默认居中）排布并可选包裹矢量括号
     std::shared_ptr<MathBox> buildMatrix(const MathNode& node, float em, bool displayStyle, int depth) {
         const float cellEm = node.isSmall ? (em * 0.72f) : em;
         const size_t numRows = node.rows.size();
@@ -1818,7 +1969,10 @@ private:
                 const bool cellDisp = displayStyle && !node.isSmall;
                 std::shared_ptr<MathBox> cb;
                 if (node.isAligned && (c % 2 == 1) && cellNode.kind == MathNodeKind::Row) {
-                    cb = buildRow(cellNode, cellEm, cellDisp, depth + 1, /*allowLeadingUnary=*/false);
+                    float cellE = cellEm;
+                    bool cellD = cellDisp;
+                    applyNodeStyle(cellNode, cellE, cellD);
+                    cb = buildRow(cellNode, cellE, cellD, depth + 1, false);
                 } else {
                     cb = build(cellNode, cellEm, cellDisp, depth + 1);
                 }
@@ -1831,7 +1985,6 @@ private:
 
         auto gapAfterCol = [&](size_t c) -> float {
             if (node.isAligned) {
-                // Keep r/l equation pair tight (operators already provide symmetric padding), wide gap between pairs
                 return (c % 2 == 0) ? (cellEm * 0.04f) : (cellEm * 1.10f);
             }
             return node.isSmall ? (cellEm * 0.55f) : (cellEm * 0.85f);
@@ -1902,11 +2055,11 @@ private:
     }
 };
 
-} // namespace
+}
 
-// ---------------------------------------------------------------------------
-// 对外接口：首选数学字体查询、AST 排版与 LaTeX 一步排版
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:PUBLIC_LAYOUT_API] Public font helper and AST/LaTeX layout entry points
+// ----------------------------------------------------------------------------
 
 const wchar_t* preferredMathFontFamily() {
     return defaultMathFontFamily();
@@ -1919,8 +2072,14 @@ std::shared_ptr<MathBox> layoutMathAst(
     bool displayStyle,
     float dpiScale,
     const ResolvedFonts* fonts) {
-    MathLayouter layouter(dwriteFactory, dpiScale, fonts);
-    return layouter.build(root, fontSizePx, displayStyle);
+    const float safeDpi = (std::isfinite(dpiScale) && dpiScale > 0.0f)
+        ? std::clamp(dpiScale, 0.1f, 32.0f)
+        : 1.0f;
+    const float safeFontSize = (std::isfinite(fontSizePx) && fontSizePx > 0.0f)
+        ? std::clamp(fontSizePx, 1.0f, 10000.0f)
+        : (16.0f * safeDpi);
+    MathLayouter layouter(dwriteFactory, safeDpi, safeFontSize, fonts);
+    return layouter.build(root, safeFontSize, displayStyle);
 }
 
 std::shared_ptr<MathBox> layoutLatexMath(
@@ -1934,4 +2093,4 @@ std::shared_ptr<MathBox> layoutLatexMath(
     return layoutMathAst(ast, dwriteFactory, fontSizePx, displayStyle, dpiScale, fonts);
 }
 
-} // namespace moying
+}

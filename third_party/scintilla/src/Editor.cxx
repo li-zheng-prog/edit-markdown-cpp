@@ -1956,6 +1956,8 @@ void Editor::Paint(Surface *surfaceWindow, PRectangle rcArea) {
 		// When Direct2D is used, pixmap creation may fail with D2DERR_RECREATE_TARGET so
 		// abandon this paint to avoid further failures.
 		// Main drawing surface and pixmaps should be recreated by next paint.
+		DropGraphics();
+		paintState = PaintState::abandoned;
 		return;
 	}
 
@@ -2848,8 +2850,9 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 		}
 		if (paintState == PaintState::notPainting) {
 			const Sci::Line lineDocTop = pcs->DocFromDisplay(topLine);
-			if (mh.position < pdoc->LineStart(lineDocTop)) {
-				// Styling performed before this view
+			if ((mh.position < pdoc->LineStart(lineDocTop)) ||
+				(FlagSet(mh.modificationType, ModificationFlags::ChangeStyle) && Wrapping() && mh.length > 0)) {
+				// Styling performed before this view, or in wrap mode where wrapping/margins may change
 				Redraw();
 			} else {
 				InvalidateRange(mh.position, mh.position + mh.length);

@@ -1,10 +1,42 @@
 // ============================================================================
-// app.cpp — Edit Markdown 主应用程序实现
-//
-// 负责统筹 Win32 无边框主窗口、DWM 亚克力材质、多标签页与 Scintilla 多文档管理、
-// 响应式双栏/拖拽分栏布局、自绘 UI（侧边浮动导航岛、顶栏标签条、格式工具栏、
-// 设置页及配色/字体/快捷键子页、Toast 浮层）、弹簧动画与页面离屏快照转场、
-// 快捷键录制与分发、文档读写/PDF 导出以及 Markdown 快捷格式化辅助等功能。
+// @file    src/app.cpp
+// @module  app.main
+// @layer   App
+// @brief   Implements Application: borderless DWM/Acrylic Win32 frame, Scintilla multi-tab editor, floating rail/popovers, settings subpages, animations, file I/O, and wWinMain.
+// @deps    app.h, dx_loader.h, file_assoc.h, math_render.h, pixel_dialog.h, syntax.h, Scintilla, Direct2D/DirectWrite, DWM/UxTheme/ComCtl32/Shell32/COM
+// @exports moying::Application, wWinMain
+// @index
+//   [SECTION:CONSTANTS_AND_HELPERS] Control IDs, WM_APP messages, timers, DWM constants, and utilities
+//   [SECTION:FONT_PREVIEW_SURFACE] Software Direct2D/DirectWrite live font preview surface
+//   [SECTION:LIFECYCLE_AND_ENTRY] RuntimeGuard, Application ctor/dtor, icons, and message loop
+//   [SECTION:WNDPROC_THUNKS_AND_EDITOR_SUBCLASS] Static WndProc thunks and Scintilla NC alpha patch
+//   [SECTION:DWM_BACKDROP_AND_PANE_REVEAL] DWM attributes, deferred Acrylic backdrop, and verified pane reveal
+//   [SECTION:DEFERRED_STARTUP_WORKERS_AND_PROFILING] Background I/O/font/appbar workers and startup profiler
+//   [SECTION:MAIN_WNDPROC_HANDLER] Main window message handler (chrome, input, timers, IPC, paint)
+//   [SECTION:CONTROLS_AND_METRICS] Font/control creation, Scintilla setup, and DPI layout metrics
+//   [SECTION:FLOATING_RAIL_OVERLAY] Layered Edit/Settings navigation rail layout, rendering, and spring
+//   [SECTION:SYNTAX_TOOLBAR] Collapsible editor Markdown formatting toolbar and overflow menu
+//   [SECTION:MAIN_LAYOUT_AND_SPLIT_COMPOSITING] Top-level layout, split-drag compositing, and pane placement
+//   [SECTION:MAIN_PAINT_AND_CHROME] Main frame, browser tabs, caption buttons, cards, and scrollbars
+//   [SECTION:SETTINGS_LAYOUT_AND_PAINT] Settings root/palette/fonts/hotkeys layout and rendering
+//   [SECTION:SETTINGS_WNDPROC_AND_SCROLL] Settings window input, smooth scroll, and buffer trim
+//   [SECTION:TOAST_AND_FONT_POPOVER] Non-activating toast banner and compact font-size popover
+//   [SECTION:TAB_DROPDOWN_POPOVER] Layered quick-actions, view switcher, and continuous font slider popover
+//   [SECTION:TOOLTIPS_AND_OVERLAY_SCROLLBARS] Hover tooltips and auto-hiding workspace overlay scrollbars
+//   [SECTION:LANGUAGE_AND_THEME_REFRESH] Runtime UI localization and Material theme rebuild
+//   [SECTION:TAB_LIFECYCLE_AND_STRIP_ANIMATION] Multi-tab Scintilla docs, spring strip layout, close/reopen
+//   [SECTION:EDITOR_STYLING_PREVIEW_AND_MEMORY] Scintilla styling, margins, preview debounce, and memory trim
+//   [SECTION:CONTROL_SPRING_ANIMATIONS_AND_FONT_PREVIEW] Segmented/switch springs and D2D font live preview
+//   [SECTION:PAGE_TRANSITIONS_AND_NAVIGATION] Offscreen Edit/Settings page transitions and view modes
+//   [SECTION:HOTKEYS_AND_COMMANDS] Hotkey recording/dispatch and central command router
+//   [SECTION:FILE_IO_AND_EXTERNAL_IPC] Open/save/PDF COM dialogs and single-instance external file queue
+//   [SECTION:MARKDOWN_EDITING_AND_SCROLL_SYNC] Markdown inline/block edits and bidirectional scroll sync
+//   [SECTION:WINMAIN_ENTRY] Process entry point, CLI parsing, and single-instance handoff
+// @invariants
+//   - Under Acrylic (acrylicBackdrop_ == true), DwmExtendFrameIntoClientArea(-1) makes alpha=0 glass; every opaque child and surface must emit alpha=0xFF (via SCI_WIN_SET_OPAQUE_ALPHA, fixEditorNcHScrollAlpha, previewView_.setRequireOpaqueAlpha, and px::CachedBuffer).
+//   - Scintilla tabs share one HWND and swap refcounted document pointers via SCI_SETDOCPOINTER; tab.document.utf8 is emptied while sciDoc owns the buffer to avoid duplicating large files in RAM.
+//   - All spring-damper animations integrate with fixed 2-step (or 4-step for switches) sub-stepping using QPC delta clamped to 33 ms so motion remains stable across 60-144 Hz displays.
+//   - Heavy startup work (Acrylic glass, COM init, hotkeys.json, CLI file I/O + parsing, file associations, custom font verification) runs after first uncloaked paint so startup frame latency stays minimal.
 // ============================================================================
 
 #include "app.h"
@@ -35,39 +67,34 @@
 #include "Scintilla.h"
 
 namespace moying {
+
+// ----------------------------------------------------------------------------
+// [SECTION:CONSTANTS_AND_HELPERS] Control IDs, WM_APP messages, timers, DWM constants, and utilities
+// ----------------------------------------------------------------------------
+
 namespace {
 
-// ---------------------------------------------------------------------------
-// 控件 ID、命令 ID 与定时器常量
-// ---------------------------------------------------------------------------
-
-// 子窗口控件 ID（Scintilla 编辑器 / 自绘预览视图）
 constexpr int ID_EDITOR = 1001;
 constexpr int ID_PREVIEW = 1002;
 
-// 文件操作命令 ID
 constexpr UINT ID_NEW = 2001;
 constexpr UINT ID_OPEN = 2002;
 constexpr UINT ID_SAVE = 2003;
 constexpr UINT ID_SAVE_AS = 2004;
 
-// 页面导航与主题快捷切换 ID
 constexpr UINT ID_NAV_EDIT = 2010;
 constexpr UINT ID_NAV_SETTINGS = 2011;
 constexpr UINT ID_QUICK_THEME = 2012;
 constexpr UINT ID_RAIL_TOGGLE = 2013;
 
-// 视图模式切换 ID（源码 / 双栏 / 预览）
 constexpr UINT ID_VIEW_EDITOR = 2020;
 constexpr UINT ID_VIEW_SPLIT = 2021;
 constexpr UINT ID_VIEW_PREVIEW = 2022;
 
-// 自绘无边框顶栏窗口控制按钮 ID（最小化 / 最大化还原 / 关闭）
 constexpr UINT ID_WIN_MIN = 2030;
 constexpr UINT ID_WIN_MAX = 2031;
 constexpr UINT ID_WIN_CLOSE = 2032;
 
-// 多标签页栏控制与右键菜单命令 ID
 constexpr UINT ID_TAB_NEW = 2040;
 constexpr UINT ID_TAB_CLOSE = 2041;
 constexpr UINT ID_TAB_NEXT = 2042;
@@ -80,7 +107,6 @@ constexpr UINT ID_TAB_CTX_CLOSE_OTHERS = 2051;
 constexpr UINT ID_TAB_CTX_CLOSE_RIGHT = 2052;
 constexpr UINT ID_TAB_CTX_NEW = 2053;
 
-// 设置项与子页入口命令 ID（换行、同步滚动、限制行宽、字号、主题、语言、配色、字体）
 constexpr UINT ID_WRAP_TOGGLE = 2101;
 constexpr UINT ID_SYNC_TOGGLE = 2102;
 constexpr UINT ID_FONT_DEC = 2103;
@@ -96,7 +122,7 @@ constexpr UINT ID_LANG_ZH = 2116;
 constexpr UINT ID_LANG_EN = 2117;
 constexpr UINT ID_PREVIEW_POS_LEFT = 2118;
 constexpr UINT ID_PREVIEW_POS_RIGHT = 2119;
-constexpr UINT ID_ACCENT_BASE = 2120; // 2120..2126
+constexpr UINT ID_ACCENT_BASE = 2120;
 constexpr UINT ID_SETTINGS_OPEN_PALETTE = 2129;
 constexpr UINT ID_SETTINGS_OPEN_HOTKEYS = 2130;
 constexpr UINT ID_SETTINGS_BACK = 2131;
@@ -105,10 +131,9 @@ constexpr UINT ID_FONT_RESET_ALL = 2133;
 constexpr UINT ID_RAIL_POS_LEFT = 2135;
 constexpr UINT ID_RAIL_POS_RIGHT = 2136;
 constexpr UINT ID_RAIL_POS_BOTTOM = 2137;
-constexpr UINT ID_FONT_CAT_BASE = 2150;    // 2150..2153
-constexpr UINT ID_FONT_ITEM_BASE = 4000;   // 4000 = System Default, 4001+ = installed fonts
+constexpr UINT ID_FONT_CAT_BASE = 2150;
+constexpr UINT ID_FONT_ITEM_BASE = 4000;
 
-// Markdown 快捷格式工具栏按钮 ID
 constexpr UINT ID_FORMAT_H1 = 2201;
 constexpr UINT ID_FORMAT_H2 = 2202;
 constexpr UINT ID_FORMAT_BOLD = 2203;
@@ -121,15 +146,13 @@ constexpr UINT ID_FORMAT_HR = 2209;
 constexpr UINT ID_SYNTAX_TOGGLE = 2210;
 constexpr UINT ID_SYNTAX_OVERFLOW = 2211;
 
-// 快捷键子页分段筛选与行级操作 ID 区间
-constexpr UINT ID_HK_FILTER_BASE = 3000;  // 3000..3005
+constexpr UINT ID_HK_FILTER_BASE = 3000;
 constexpr UINT ID_HK_RESET_ALL = 3020;
-constexpr UINT ID_HK_RECORD_BASE = 3100;  // + HotkeyAction index
-constexpr UINT ID_HK_CLEAR_BASE = 3300;   // + HotkeyAction index
-constexpr UINT ID_HK_RESET_BASE = 3500;   // + HotkeyAction index
-constexpr UINT ID_HK_RESOLVE_BASE = 3700; // + HotkeyAction index
+constexpr UINT ID_HK_RECORD_BASE = 3100;
+constexpr UINT ID_HK_CLEAR_BASE = 3300;
+constexpr UINT ID_HK_RESET_BASE = 3500;
+constexpr UINT ID_HK_RESOLVE_BASE = 3700;
 
-// 自定义消息与动画/节流定时器 ID
 constexpr UINT WM_REFRESH_THEME = WM_APP + 1;
 constexpr UINT WM_OPEN_EXTERNAL_FILES = WM_APP + 2;
 constexpr UINT WM_APPLY_BACKDROP = WM_APP + 3;
@@ -140,9 +163,10 @@ constexpr UINT WM_STARTUP_FILE_READY = WM_APP + 7;
 constexpr UINT WM_STARTUP_PREVIEW_READY = WM_APP + 8;
 constexpr UINT WM_HOTKEYS_LOADED = WM_APP + 9;
 constexpr UINT WM_STARTUP_FILES_DONE = WM_APP + 10;
-constexpr UINT SCI_WIN_SET_OPAQUE_ALPHA = WM_APP + 0x201;
-constexpr UINT SCI_WIN_INIT_DRAGDROP = WM_APP + 0x202;
-constexpr UINT SCI_WIN_TRIM_GRAPHICS = WM_APP + 0x203;
+constexpr UINT WM_UPDATE_EDITOR_MARGINS = WM_APP + 11;
+constexpr UINT SCI_WIN_SET_OPAQUE_ALPHA = WM_APP + 0x201; // Custom Scintilla Win32 msg: force 0xFF alpha under Acrylic.
+constexpr UINT SCI_WIN_INIT_DRAGDROP = WM_APP + 0x202;    // Custom Scintilla Win32 msg: deferred OLE drag-drop registration.
+constexpr UINT SCI_WIN_TRIM_GRAPHICS = WM_APP + 0x203;    // Custom Scintilla Win32 msg: release D2D/GDI surfaces on idle/hide.
 constexpr UINT_PTR TIMER_TOAST = 101;
 constexpr UINT_PTR TIMER_SETTINGS_SCROLL = 102;
 constexpr UINT_PTR TIMER_NAV_ANIM = 103;
@@ -196,18 +220,12 @@ Fn loadSystemProc(HMODULE mod, const char* name) {
     return fn;
 }
 
-// ---------------------------------------------------------------------------
-// 内部辅助函数、DWM 属性及界面常量
-// ---------------------------------------------------------------------------
-
-// 将视图模式映射为侧边滑块动画的逻辑槽位（0: 源码，1: 双栏，2: 预览）
 double viewModeToAnimPos(ViewMode mode) {
     if (mode == ViewMode::Editor) return 0.0;
     if (mode == ViewMode::Split) return 1.0;
     return 2.0;
 }
 
-// 高精度计时器采样与时间差换算（秒），驱动物理弹簧动画与拖拽节流
 LONGLONG qpcNow() {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
@@ -224,8 +242,8 @@ double qpcSeconds(LONGLONG from, LONGLONG to) {
     return static_cast<double>(to - from) / static_cast<double>(freq);
 }
 
-// DWM 窗口属性常量（兼容不同版本 Windows SDK 头文件）
-constexpr DWORD kDwmCloak = 13; // DWMWA_CLOAK
+// Win32: DWM attribute IDs duplicated as constexpr values so builds work against older Windows SDK headers.
+constexpr DWORD kDwmCloak = 13;
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
 constexpr DWORD kDwmBorderColor = 34;
@@ -233,7 +251,7 @@ constexpr DWORD kDwmCaptionColor = 35;
 constexpr DWORD kDwmTextColor = 36;
 constexpr DWORD kDwmSystemBackdropType = 38;
 constexpr DWORD kDwmCornerRound = 2;
-constexpr DWORD kDwmBackdropTransientWindow = 3; // DWMSBT_TRANSIENTWINDOW (Windows 11 native Acrylic backdrop)
+constexpr DWORD kDwmBackdropTransientWindow = 3;
 constexpr COLORREF kDwmColorDefault = 0xFFFFFFFFu;
 
 constexpr int kPanelGap = 8;
@@ -296,7 +314,7 @@ struct FormatSpec {
     UINT id;
     const wchar_t* label;
     px::Icon icon;
-    int group; // 0 = headings, 1 = inline, 2 = block, 3 = insert
+    int group;
     HotkeyAction hotkey;
 };
 
@@ -338,7 +356,6 @@ bool rectEqual(const RECT& a, const RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
-// 在容器矩形内构造严格同心居中的正方形图标区域：通过奇偶对齐消除奇数/偶数尺寸混用带来的 0.5px 偏心。
 RECT centeredSquareRect(const RECT& container, int targetSize) {
     const int cw = static_cast<int>(container.right - container.left);
     const int ch = static_cast<int>(container.bottom - container.top);
@@ -357,12 +374,14 @@ int metricsForDpi(int index, UINT dpi) {
     return GetSystemMetricsForDpi(index, dpi ? dpi : 96u);
 }
 
-} // namespace
+}
 
-// ---------------------------------------------------------------------------
-// 字体设置子页离屏实时预览缓存（Direct2D / DirectWrite -> 32bpp DIB）
-// 通过缓存键比对尺寸、DPI、主题色与字体配置，避免设置页滚动时逐帧重绘 D2D 排版。
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:FONT_PREVIEW_SURFACE] Software Direct2D/DirectWrite live font preview surface
+// ----------------------------------------------------------------------------
+
+// Software D2D DCRenderTarget + 32-bpp DIB cache for the Settings -> Font live preview
+// card; dynamically loads D2D/DWrite on demand so startup avoids DX DLL overhead.
 struct Application::FontPreviewSurface {
     ID2D1Factory* d2dFactory = nullptr;
     IDWriteFactory* dwriteFactory = nullptr;
@@ -376,7 +395,6 @@ struct Application::FontPreviewSurface {
     int capW = 0;
     int capH = 0;
 
-    // Cache key to avoid per-frame D2D redraw during scrolling
     bool valid = false;
     int cachedW = 0;
     int cachedH = 0;
@@ -487,12 +505,11 @@ struct Application::FontPreviewSurface {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Application 生命周期、图标加载、主消息循环与窗口过程路由
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:LIFECYCLE_AND_ENTRY] RuntimeGuard, Application ctor/dtor, icons, and message loop
+// ----------------------------------------------------------------------------
 
 Application::RuntimeGuard::RuntimeGuard(HINSTANCE instance) {
-    // 延迟 COM 初始化到 WM_DEFERRED_STARTUP / 文件对话框 / PDF 导出前，避免建窗前触发 COM/RPC。
     scintillaRegistered = (Scintilla_RegisterClasses(instance) != 0);
 }
 
@@ -523,7 +540,6 @@ LRESULT Application::sciSend(UINT msg, WPARAM wParam, LPARAM lParam) const {
     return editor_ ? SendMessageW(editor_, msg, wParam, lParam) : 0;
 }
 
-// 载入用户配置、默认快捷键、调色板与默认动画状态（COM 与 hotkeys.json 磁盘读取延后至首帧之后）
 Application::Application(HINSTANCE instance, bool profileStartup, LONGLONG entryQpc, LONGLONG argsQpc)
     : runtime_(instance), instance_(instance) {
     if (profileStartup) {
@@ -574,7 +590,6 @@ Application::Application(HINSTANCE instance, bool profileStartup, LONGLONG entry
     }
 }
 
-// 按当前 DPI 加载并更新大/小窗口图标，同 DPI 下跳过重复解码
 void Application::loadAppIcons(UINT dpi) {
     const UINT safeDpi = dpi ? dpi : 96u;
     if (safeDpi == loadedIconDpi_ && iconLarge_ && iconSmall_) {
@@ -645,9 +660,7 @@ Application::~Application() {
     if (iconSmall_) DestroyIcon(iconSmall_);
 }
 
-// 注册核心窗口类、创建主窗口、收敛首帧布局与绘制并进入主消息循环（隐藏浮层/设置页按需懒创建）
 int Application::run(int show, const std::vector<std::wstring>& initialFiles, SingleInstanceLock startupLock) {
-    // Omit CS_HREDRAW | CS_VREDRAW so resizing doesn't force redundant full-client invalidations
     WNDCLASSEXW wc{sizeof(wc), CS_DBLCLKS, wndProc, 0, 0, instance_, iconLarge_,
         LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, windowClass, iconSmall_};
     RegisterClassExW(&wc);
@@ -659,14 +672,18 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     const int sysDpi = std::max(96, static_cast<int>(GetDpiForSystem()));
     RECT workArea{0, 0, 1440, 900};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-    const int waW = static_cast<int>(workArea.right - workArea.left);
-    const int waH = static_cast<int>(workArea.bottom - workArea.top);
-    const int initW = std::min(std::max(960, waW - MulDiv(56, sysDpi, 96)), MulDiv(1340, sysDpi, 96));
-    const int initH = std::min(std::max(620, waH - MulDiv(56, sysDpi, 96)), MulDiv(860, sysDpi, 96));
-    const int initX = static_cast<int>(workArea.left) + (waW - initW) / 2;
-    const int initY = static_cast<int>(workArea.top) + (waH - initH) / 2;
+    const int waW = std::max(320, static_cast<int>(workArea.right - workArea.left));
+    const int waH = std::max(240, static_cast<int>(workArea.bottom - workArea.top));
+    const int initW = std::min(waW, std::max(std::min(960, waW), std::min(waW - MulDiv(56, sysDpi, 96), MulDiv(1340, sysDpi, 96))));
+    const int initH = std::min(waH, std::max(std::min(620, waH), std::min(waH - MulDiv(56, sysDpi, 96), MulDiv(860, sysDpi, 96))));
+    const int initX = std::clamp(static_cast<int>(workArea.left) + (waW - initW) / 2,
+        static_cast<int>(workArea.left), std::max(static_cast<int>(workArea.left), static_cast<int>(workArea.right) - initW));
+    const int initY = std::clamp(static_cast<int>(workArea.top) + (waH - initH) / 2,
+        static_cast<int>(workArea.top), std::max(static_cast<int>(workArea.top), static_cast<int>(workArea.bottom) - initH));
 
     SetLastError(0);
+    // Win32: Omit WS_SYSMENU so Win11 DWM never overlays native caption buttons atop our extended
+    // Acrylic frame; Alt+F4 and Alt+Space are handled explicitly in dispatchHotkeyMessage().
     window_ = CreateWindowExW(0, windowClass, L"Edit Markdown",
         (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU) | WS_CLIPCHILDREN, initX, initY, initW, initH, nullptr, nullptr, instance_, this);
     if (!window_) {
@@ -685,18 +702,16 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
         return 1;
     }
 
-    // 允许跨权限/外部进程投递 WM_COPYDATA，随后释放启动互斥锁以便并发启动的实例立即发现本窗口并转发文件
+    // Win32: Allow lower-integrity Explorer/shell instances to forward file-open WM_COPYDATA payloads.
     ChangeWindowMessageFilterEx(window_, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     startupLock.release();
     if (startupProfile_.enabled) {
         startupProfile_.tCreateWnd = qpcNow();
     }
 
-    // Ensure native titlebar and DWM frame attributes apply cleanly before initial display
     SetWindowPos(window_, nullptr, 0, 0, 0, 0,
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
-    // 在主窗口变为可见前完成空文档状态与布局；空白启动提前就绪空预览态，有初始文件时置预览为纯色加载占位，避免 ShowWindow 后多余重排
     updateTitle();
     updateMetrics();
     pendingStartupFiles_.clear();
@@ -718,9 +733,10 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     if (!initialLayoutDone_) {
         layout();
     }
-    // Acrylic 路径在主窗显示前将目标分层窗格保持为 alpha=0，非 Acrylic 路径不新增分层样式
     preparePaneReveal(false);
 
+    // Win32: Cloak the window during ShowWindow + initial paint so the first visible
+    // frame already contains the custom frame, active tab, and painted child panes.
     struct ScopedWindowCloak {
         HWND hwnd = nullptr;
         bool cloaked = false;
@@ -750,7 +766,6 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     ShowWindow(window_, show);
     inStartupShowWindow_ = false;
 
-    // 跳过最小化启动；窗口可见且非最小化时，按最终客户区尺寸提交主窗背景与可见窗格首帧，解除 Cloak 后再异步挂接材质与悬浮栏
     if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
         RECT client{};
         if (GetClientRect(window_, &client) && client.right > 0 && client.bottom > 0) {
@@ -802,7 +817,6 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
         recordStartupModulesAtMsgLoop();
     }
 
-    // 主消息循环：依次优先拦截快捷键录制、全局快捷键分发，以及页面转场动画中的按键打断
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (recordingAction_ != HotkeyAction::None && handleHotkeyRecordMessage(message)) continue;
@@ -830,7 +844,10 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
     return static_cast<int>(message.wParam);
 }
 
-// 静态窗口过程转发：WM_NCCREATE 绑定 Application*，WM_NCDESTROY 清理用户数据与悬空句柄
+// ----------------------------------------------------------------------------
+// [SECTION:WNDPROC_THUNKS_AND_EDITOR_SUBCLASS] Static WndProc thunks and Scintilla NC alpha patch
+// ----------------------------------------------------------------------------
+
 LRESULT CALLBACK Application::wndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
@@ -939,6 +956,17 @@ LRESULT CALLBACK Application::tooltipProc(HWND hwnd, UINT message, WPARAM wParam
 LRESULT CALLBACK Application::editorSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
     UINT_PTR subclassId, DWORD_PTR refData) {
     auto* app = reinterpret_cast<Application*>(refData);
+    if (app && (msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_VSCROLL || msg == WM_LBUTTONDOWN)) {
+        app->lastProgrammaticEditorScrollPx_ = -1;
+    }
+    if (msg == WM_MOUSEWHEEL && app && !app->settingsPageVisible_ &&
+        (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0) {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        if (delta != 0) {
+            app->applyFontSizePt(app->settings_.fontSizePt + (delta > 0 ? 1 : -1), true);
+        }
+        return 0;
+    }
     if (msg == WM_PAINT && app) {
         RECT rc{};
         GetClientRect(hwnd, &rc);
@@ -985,6 +1013,9 @@ void Application::releaseEditorNcDib() {
     editorNcH_ = 0;
 }
 
+// Win32: Under DWM extended glass (Acrylic), GDI draws the classic horizontal scrollbar
+// with alpha=0, making it punch transparent holes through the editor. Copy the NC strip
+// into a 32-bpp DIB, OR alpha to 0xFF (SSE2 fast path), and blit it back.
 void Application::fixEditorNcHScrollAlpha(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     RECT winRc{};
@@ -1055,13 +1086,10 @@ void Application::fixEditorNcHScrollAlpha(HWND hwnd) {
     ReleaseDC(hwnd, winDc);
 }
 
-// ---------------------------------------------------------------------------
-// DWM 无边框材质与子窗口满不透明输出同步
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:DWM_BACKDROP_AND_PANE_REVEAL] DWM attributes, deferred Acrylic backdrop, and verified pane reveal
+// ----------------------------------------------------------------------------
 
-// 根据当前深浅色主题与系统版本配置无边框窗口暗色模式与 Win11 圆角；
-// 首帧保持纯色背景与 1px 顶部边框扩展，待首帧上屏后再通过 WM_APPLY_BACKDROP 异步挂接 Win11 原生亚克力模糊（DWMSBT_TRANSIENTWINDOW），
-// 同时禁止系统在非客户区绘制标题文字与图标（保留任务栏 / Alt+Tab 标题与图标）。
 void Application::applyDwmAttributes() {
     if (!window_) return;
     const bool needInit = !appliedDwmInit_;
@@ -1091,7 +1119,6 @@ void Application::applyDwmAttributes() {
         const DWORD corner = kDwmCornerRound;
         const HRESULT cornerHr = DwmSetWindowAttribute(window_, kDwmWindowCornerPreference, &corner, sizeof(corner));
         if (FAILED(cornerHr)) {
-            // Windows 10: extend 1px top DWM frame so native shadow and crisp top border remain intact with frameless WM_NCCALCSIZE
             backdropSupported_ = false;
             backdropApplied_ = false;
             acrylicBackdrop_ = false;
@@ -1100,7 +1127,6 @@ void Application::applyDwmAttributes() {
         } else {
             backdropSupported_ = true;
             if (!backdropApplied_) {
-                // 首帧使用纯色背景并保留 1px 顶部边框扩展以维持原生圆角与阴影，避免 ShowWindow 前初始化 DWM 材质着色器
                 acrylicBackdrop_ = false;
                 const MARGINS margins{0, 0, 1, 0};
                 DwmExtendFrameIntoClientArea(window_, &margins);
@@ -1118,12 +1144,12 @@ void Application::applyDwmAttributes() {
     }
 }
 
+// Perf: Defer Win11 TransientWindow Acrylic and full-sheet glass until after the first
+// uncloaked frame is on screen to avoid DWM shader/backdrop stall during cold startup.
 void Application::applyDeferredBackdrop() {
     if (!window_ || !IsWindow(window_) || windowClosing_ || !backdropSupported_ || backdropApplied_) {
         return;
     }
-    // Windows 11 (22H2+): enable native system Acrylic backdrop (DWMSBT_TRANSIENTWINDOW)
-    // seamlessly across the entire frameless client area.
     const DWORD backdrop = kDwmBackdropTransientWindow;
     const HRESULT backdropHr = DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
     if (SUCCEEDED(backdropHr)) {
@@ -1154,7 +1180,6 @@ void Application::applyDeferredBackdrop() {
             UpdateWindow(settingsPage_);
         }
     } else {
-        // Windows 11 21H2 fallback: keep solid canvas & 1px top frame extension
         backdropSupported_ = false;
         acrylicBackdrop_ = false;
         appliedDwmAcrylic_ = false;
@@ -1181,8 +1206,6 @@ bool Application::fillPaneThemeFallback(HWND pane) const {
     return ok;
 }
 
-// 为冷启动首帧或视图模式切换准备窗格呈现门控：
-// 当前视图模式不需要显示的窗格按需静默隐藏；editor_ 与 preview_ 均直接向父表面输出满不透明像素。
 void Application::preparePaneReveal(bool hideUnusedPanes) {
     if (window_) {
         KillTimer(window_, TIMER_PANE_REVEAL);
@@ -1228,7 +1251,6 @@ bool Application::paintAndVerifyPane(HWND pane, bool isPreview) {
         const uint64_t beforeSeq = previewView_.committedPaintSeq();
         const BOOL rwOk = RedrawWindow(pane, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         const bool noPendingUpdate = (GetUpdateRect(pane, nullptr, FALSE) == FALSE);
-        // 不把 RedrawWindow 返回 TRUE 当作像素已成功提交：核实预览控件确已提交当前尺寸的像素帧
         if (rwOk && noPendingUpdate &&
             previewView_.committedPaintSeq() > beforeSeq &&
             previewView_.hasCommittedFrameForSize(curW, curH)) {
@@ -1251,12 +1273,14 @@ bool Application::paintAndVerifyPane(HWND pane, bool isPreview) {
     return false;
 }
 
+// Invariant: Child panes (Scintilla + Direct2D preview) are verified to have committed a
+// paint matching their current client dimensions before clearing paneRevealPending_; on
+// failure, retry up to kMaxPaneRevealRetries with theme-colored fallback fill to prevent white flashes.
 void Application::completePaneReveal(bool isRetry, bool repaintMainFrame) {
     if (!paneRevealPending_) return;
     if (!window_ || !IsWindow(window_) || !IsWindowVisible(window_) || IsIconic(window_)) return;
     KillTimer(window_, TIMER_PANE_REVEAL);
 
-    // 若已切入设置页或页面转场，清理门控且不干扰正常转场逻辑
     if (settingsPageVisible_ || pageAnimActive_) {
         paneRevealPending_ = false;
         paneRevealRetries_ = 0;
@@ -1269,7 +1293,6 @@ void Application::completePaneReveal(bool isRetry, bool repaintMainFrame) {
         layout();
     }
 
-    // 视图切换等需要重绘主窗外壳时先提交主窗主题背景与工作区卡片，冷启动首帧跳过重复全窗重绘
     if (!isRetry && repaintMainFrame) {
         InvalidateRect(window_, nullptr, FALSE);
         UpdateWindow(window_);
@@ -1293,7 +1316,6 @@ void Application::completePaneReveal(bool isRetry, bool repaintMainFrame) {
         }
     };
 
-    // 优先同步完成编辑区，再同步完成预览区，兼顾输入响应与画面完整
     revealVisiblePane(editor_, false, wantEditor, editorRevealDone_);
     revealVisiblePane(preview_, true, wantPreview, previewRevealDone_);
 
@@ -1317,7 +1339,6 @@ void Application::completePaneReveal(bool isRetry, bool repaintMainFrame) {
         }
     }
 
-    // 达到有限重试上限或定时器不可用：执行明确的主题色回退
     auto forceRevealFallback = [this](HWND pane, bool wanted, bool& revealDone) {
         if (!wanted || revealDone) return;
         fillPaneThemeFallback(pane);
@@ -1338,9 +1359,6 @@ void Application::completePaneReveal(bool isRetry, bool repaintMainFrame) {
     }
 }
 
-// 全部视图模式互切（源码 / 双栏 / 预览）的统一无黑闪呈现管线：
-// 先静默隐藏离场窗格并门控目标分层窗格（alpha=0），再预同步预览内容、原子调整布局与滚动位置，
-// 最后同步提交主窗主题底板与所有目标窗格重绘并验证提交后恢复不透明。
 void Application::applyViewModeLayoutSynced() {
     if (!window_ || !IsWindow(window_) || !IsWindowVisible(window_) || IsIconic(window_)) {
         layout();
@@ -1348,7 +1366,7 @@ void Application::applyViewModeLayoutSynced() {
         return;
     }
 
-    preparePaneReveal(/*hideUnusedPanes=*/true);
+    preparePaneReveal(true);
 
     if (settings_.viewMode == ViewMode::Editor) {
         std::vector<unsigned char>().swap(styles_);
@@ -1356,8 +1374,6 @@ void Application::applyViewModeLayoutSynced() {
         std::vector<unsigned char>().swap(styles_);
     }
 
-    // 切换到含预览的视图前先推送文档（此时预览尚未露出或处于 alpha=0），
-    // 使随后的 layout() 直接按最终宽度完成单次排版，避免先画旧内容/空白再二次重绘。
     if (settings_.viewMode != ViewMode::Editor && preview_) {
         KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
         if (TabState* tab = activeTabPtr()) {
@@ -1380,20 +1396,17 @@ void Application::applyViewModeLayoutSynced() {
 
     layout();
 
-    // 按最终客户区宽度对齐预览滚动比例，但暂不单独 UpdateWindow，交由 completePaneReveal 统一帧同步提交
     if (settings_.viewMode != ViewMode::Editor && preview_ && editor_ && settings_.syncScroll) {
-        const bool prevSyncing = syncingScroll_;
-        syncingScroll_ = true;
-        const auto edPosPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
-        const auto edMaxPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0));
-        const double ratio = edMaxPx > 0.5 ? std::clamp(edPosPx / edMaxPx, 0.0, 1.0) : 0.0;
-        previewView_.setScrollRatio(ratio, false);
-        syncingScroll_ = prevSyncing;
+        syncPreviewToEditor(false);
         updateWorkspaceScrollbars(false);
     }
 
     completePaneReveal(false, true);
 }
+
+// ----------------------------------------------------------------------------
+// [SECTION:DEFERRED_STARTUP_WORKERS_AND_PROFILING] Background I/O/font/appbar workers and startup profiler
+// ----------------------------------------------------------------------------
 
 void Application::startDeferredFontVerification() {
     if (!window_ || settings_.fonts.isAllDefault() || shutdownRequested_.load(std::memory_order_acquire)) {
@@ -1432,7 +1445,6 @@ void Application::startDeferredStartupIoWorker() {
     const bool englishUi = isEnglishUi();
 
     startupWorkerThread_ = std::thread([this, targetHwnd, hotkeysPath, legacyHotkeysPath, files = std::move(filesToLoad), englishUi]() {
-        // 1. 后台读取 hotkeys.json，避免构造期冷盘 I/O 阻塞建窗；安装版首次迁移时回退读取同目录旧配置
         if (!hotkeysPath.empty() && !shutdownRequested_.load(std::memory_order_acquire)) {
             HANDLE file = CreateFileW(hotkeysPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1467,17 +1479,17 @@ void Application::startDeferredStartupIoWorker() {
             }
         }
 
-        // 2. 依次异步规范化长路径、读取文件并运行纯 C++ Markdown AST 预解析
         for (size_t i = 0; i < files.size(); ++i) {
             if (shutdownRequested_.load(std::memory_order_acquire)) return;
             StartupFileLoadResult res{};
             res.requestId = static_cast<uint64_t>(i + 1);
             res.rawPath = files[i];
-            res.canonicalPath = resolveLaunchFilePath(files[i], /*expandLongPath=*/true);
+            res.canonicalPath = resolveLaunchFilePath(files[i], true);
             res.ok = readDocument(res.canonicalPath, res.doc, res.error);
             if (shutdownRequested_.load(std::memory_order_acquire)) return;
             if (res.ok) {
                 res.parsed = parseMarkdownDocument(res.doc.utf8, englishUi);
+                highlightInto(res.doc.utf8, res.styles);
             }
             if (shutdownRequested_.load(std::memory_order_acquire)) return;
             {
@@ -1491,7 +1503,6 @@ void Application::startDeferredStartupIoWorker() {
             PostMessageW(targetHwnd, WM_STARTUP_FILES_DONE, 0, 0);
         }
 
-        // 3. 后台幂等同步当前用户（HKCU）Markdown 文件图标与打开方式关联（无需管理员权限，不抢占默认打开方式）
         if (!shutdownRequested_.load(std::memory_order_acquire)) {
             ensureCurrentUserMarkdownFileAssociations(englishUi);
         }
@@ -1522,15 +1533,17 @@ void Application::handleHotkeysLoaded() {
 }
 
 void Application::handleStartupFileReady() {
-    if (windowClosing_) return;
+    if (windowClosing_ || exportingPdf_ || (window_ && !IsWindowEnabled(window_))) return;
     StartupFileLoadResult res{};
     bool hasItem = false;
+    bool hasMore = false;
     {
         std::lock_guard<std::mutex> lock(startupIoMutex_);
         if (!completedStartupFiles_.empty()) {
             res = std::move(completedStartupFiles_.front());
             completedStartupFiles_.pop_front();
             hasItem = true;
+            hasMore = !completedStartupFiles_.empty();
         }
     }
     if (!hasItem) return;
@@ -1543,21 +1556,41 @@ void Application::handleStartupFileReady() {
         PixelDialogSpec errSpec{tr(L"\u6253\u5F00\u5931\u8D25", L"Open Failed"), res.error, px::Icon::Info,
             tr(L"\u77E5\u9053\u4E86", L"OK"), {}, {}, true};
         showPixelDialog(window_, instance_, palette_, errSpec);
+        if (hasMore && window_ && !windowClosing_) {
+            PostMessageW(window_, WM_STARTUP_FILE_READY, 0, 0);
+        }
         return;
     }
 
     const int existingIdx = findTabByPath(res.canonicalPath);
     if (existingIdx >= 0) {
-        activateTab(existingIdx, /*exitSettings=*/false);
+        activateTab(existingIdx, false);
+        if (hasMore && window_ && !windowClosing_) {
+            PostMessageW(window_, WM_STARTUP_FILE_READY, 0, 0);
+        }
         return;
     }
 
-    applyOpenedDocument(res.canonicalPath, std::move(res.doc), &res.parsed, /*deferHeavyWork=*/true, nullptr);
+    applyOpenedDocument(res.canonicalPath, std::move(res.doc), &res.parsed, true, nullptr, &res.styles);
+    if (hasMore && window_ && !windowClosing_) {
+        PostMessageW(window_, WM_STARTUP_FILE_READY, 0, 0);
+    }
+}
+
+static uint64_t hashMarkdownUtf8(std::string_view sv) {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : sv) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ull;
+    }
+    return h;
 }
 
 void Application::handleStartupPreviewReady() {
     if (windowClosing_ || !preview_) {
         pendingStartupPreviewDoc_.reset();
+        pendingStartupPreviewLen_ = 0;
+        pendingStartupPreviewHash_ = 0;
         return;
     }
     TabState* active = activeTabPtr();
@@ -1567,18 +1600,30 @@ void Application::handleStartupPreviewReady() {
             previewView_.setLoadingPlaceholder(false);
         } else {
             previewPendingSync_ = false;
-            previewView_.setFonts(resolvedFonts_);
-            previewView_.setFontSizePt(settings_.fontSizePt);
             std::string_view mdView = activeEditorView();
-            if (mdView.empty()) mdView = active->document.utf8;
-            previewView_.setParsedMarkdown(mdView, std::move(pendingStartupPreviewDoc_));
-            if (settings_.syncScroll) {
-                syncPreviewToEditor();
+            if (mdView.empty() && (!editor_ || sciSend(SCI_GETTEXTLENGTH, 0, 0) == 0)) {
+                mdView = active->document.utf8;
             }
-            InvalidateRect(preview_, nullptr, FALSE);
+            const bool matches = !active->dirty &&
+                mdView.size() == pendingStartupPreviewLen_ &&
+                hashMarkdownUtf8(mdView) == pendingStartupPreviewHash_;
+            if (matches) {
+                previewView_.setFonts(resolvedFonts_);
+                previewView_.setFontSizePt(settings_.fontSizePt);
+                previewView_.setParsedMarkdown(mdView, std::move(pendingStartupPreviewDoc_));
+                if (settings_.syncScroll) {
+                    syncPreviewToEditor();
+                }
+                InvalidateRect(preview_, nullptr, FALSE);
+            } else {
+                pendingStartupPreviewDoc_.reset();
+                refreshPreview();
+            }
         }
     }
     pendingStartupPreviewDoc_.reset();
+    pendingStartupPreviewLen_ = 0;
+    pendingStartupPreviewHash_ = 0;
 }
 
 void Application::handleStartupFilesDone() {
@@ -1692,6 +1737,8 @@ void Application::flushStartupProfileLog() {
     }
 }
 
+// Win32: Querying SHAppBarMessage synchronously inside WM_NCCALCSIZE can stall on Shell IPC;
+// run it asynchronously and trigger SWP_FRAMECHANGED once the edge mask arrives.
 void Application::requestAutoHideEdgeQueryAsync(HMONITOR mon, const RECT& monRect) {
     if (!window_ || !mon || shutdownRequested_.load(std::memory_order_acquire)) return;
     if (autoHideThread_.joinable()) {
@@ -1739,10 +1786,10 @@ void Application::notifyPreviewUnavailable() {
     showToast(msg, 5000);
 }
 
-// ---------------------------------------------------------------------------
-// 主窗口消息分发（无边框自绘一体化顶栏 + 原生 Aero Snap / Win11 Snap Layouts）
-// 涵盖非客户区裁切与拖拽命中、分栏/标签拖拽、文件拖放、Scintilla 变更通知、跨子窗口滚轮转发、动画定时器及双缓冲绘制。
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:MAIN_WNDPROC_HANDLER] Main window message handler (chrome, input, timers, IPC, paint)
+// ----------------------------------------------------------------------------
+
 LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_CREATE:
@@ -1758,6 +1805,9 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_NCCALCSIZE: {
+        // Win32: Remove the standard title bar by preserving origTop when restored; when
+        // maximized, inset top by the hidden sizing border and reserve 1 px on any
+        // auto-hide taskbar edge so the taskbar can still pop up on pointer hover.
         if (wParam == TRUE) {
             auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
             const int origTop = params->rgrc[0].top;
@@ -1772,7 +1822,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 mi.cbSize = sizeof(mi);
                 if (mon && GetMonitorInfoW(mon, &mi)) {
                     top = std::max(top, static_cast<int>(mi.rcWork.top));
-                    // 自动隐藏任务栏时预留 1px 边缘，避免最大化全屏遮挡任务栏唤出热区（缓存命中直接扣减，未命中则异步查询）
                     if (mi.rcWork.left == mi.rcMonitor.left && mi.rcWork.top == mi.rcMonitor.top &&
                         mi.rcWork.right == mi.rcMonitor.right && mi.rcWork.bottom == mi.rcMonitor.bottom) {
                         if (autoHideMon_ == mon) {
@@ -1787,7 +1836,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 }
                 params->rgrc[0].top = top;
             } else {
-                // 去除系统原生标题栏，保留左右下原生外扩缩放热区与 Win11 圆角阴影
                 params->rgrc[0].top = origTop;
             }
             return 0;
@@ -1818,8 +1866,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         const int cy = clientPt.y;
 
         if (!zoomed) {
-            // 三个贴边铺满按钮区域仅保留最顶 1dp 缩放热区（右/右上仍由原生外扩边框提供完整缩放），
-            // 避免鼠标移到关闭/最大化按钮上半部时丢失悬停或误跳缩放箭头。
             const bool overWinCtrlX = (winMinRect_.right > winMinRect_.left && cx >= winMinRect_.left);
             const int topResizeH = overWinCtrlX
                 ? std::max(1, px::dpiScale(1, dpi))
@@ -1833,8 +1879,9 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
 
         if (cy >= 0 && cy < topBarRect_.bottom) {
+            // Win32: Returning HTMAXBUTTON enables native Windows 11 Snap Layouts flyout on hover.
             if (ptIn(windowControlHitRect(ID_WIN_MAX), cx, cy)) {
-                return HTMAXBUTTON; // 启用 Windows 11 原生贴靠布局（Snap Layouts）悬浮窗
+                return HTMAXBUTTON;
             }
             if (ptIn(windowControlHitRect(ID_WIN_MIN), cx, cy) ||
                 ptIn(windowControlHitRect(ID_WIN_CLOSE), cx, cy)) {
@@ -1984,21 +2031,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_NCRBUTTONUP:
         if (wParam == HTCAPTION) {
-            const bool zoomed = IsZoomed(hwnd) != FALSE;
-            const std::wstring maxLbl = zoomed
-                ? tr(L"\u8FD8\u539F", L"Restore")
-                : tr(L"\u6700\u5927\u5316", L"Maximize");
-            const std::wstring minLbl = tr(L"\u6700\u5C0F\u5316", L"Minimize");
-            const std::wstring closeLbl = tr(L"\u5173\u95ED", L"Close");
-            const std::vector<PixelMenuItem> items = {
-                {ID_WIN_MAX, maxLbl, {}, true, zoomed ? px::Icon::Restore : px::Icon::Maximize},
-                {ID_WIN_MIN, minLbl, {}, true, px::Icon::Minimize},
-                {0, {}, {}, false, px::Icon::None},
-                {ID_WIN_CLOSE, closeLbl, L"Alt+F4", true, px::Icon::Close},
-            };
-            const UINT cmd = showPixelMenu(hwnd, instance_, palette_,
-                GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), items);
-            if (cmd != 0) handleCommand(cmd);
+            showWindowControlMenu(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             return 0;
         }
         return DefWindowProcW(hwnd, message, wParam, lParam);
@@ -2008,7 +2041,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         const UINT dpi = static_cast<UINT>(px::windowDpi(hwnd));
         const int fx = metricsForDpi(SM_CXSIZEFRAME, dpi) + metricsForDpi(SM_CXPADDEDBORDER, dpi);
         const int fy = metricsForDpi(SM_CYSIZEFRAME, dpi) + metricsForDpi(SM_CXPADDEDBORDER, dpi);
-        // Compact 420x320 dp minimum client area plus left/right/bottom resize borders (no native caption)
         mmi->ptMinTrackSize.x = px::dpiScale(420, static_cast<int>(dpi)) + fx * 2;
         mmi->ptMinTrackSize.y = px::dpiScale(320, static_cast<int>(dpi)) + fy;
         return 0;
@@ -2066,12 +2098,44 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         } else {
             const bool restoredFromMinimize = wasMinimized_;
             wasMinimized_ = false;
-            if (restoredFromMinimize && !settingsPageVisible_ && settings_.viewMode != ViewMode::Preview) {
-                setEditorHiddenCacheState(false);
+            if (restoredFromMinimize) {
+                if (!settingsPageVisible_ && settings_.viewMode != ViewMode::Preview) {
+                    setEditorHiddenCacheState(false);
+                }
+                if (restylePending_) {
+                    restylePending_ = false;
+                    KillTimer(hwnd, TIMER_RESTYLE_DEBOUNCE);
+                    restyleEditor();
+                }
+                if (previewPendingSync_) {
+                    KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
+                    flushPendingPreview();
+                }
             }
             settingsBufClean_ = false;
             const RECT prevEditorRect = lastEditorRect_;
             layout();
+            if (hoveredId_ == static_cast<int>(ID_WIN_MIN) ||
+                hoveredId_ == static_cast<int>(ID_WIN_MAX) ||
+                hoveredId_ == static_cast<int>(ID_WIN_CLOSE) ||
+                pressedId_ == static_cast<int>(ID_WIN_MIN) ||
+                pressedId_ == static_cast<int>(ID_WIN_MAX) ||
+                pressedId_ == static_cast<int>(ID_WIN_CLOSE)) {
+                POINT curPt{};
+                int syncedHover = 0;
+                if (GetCursorPos(&curPt) && ScreenToClient(hwnd, &curPt)) {
+                    const int hit = hitTestMainId(curPt.x, curPt.y);
+                    if (hit == static_cast<int>(ID_WIN_MIN) ||
+                        hit == static_cast<int>(ID_WIN_MAX) ||
+                        hit == static_cast<int>(ID_WIN_CLOSE)) {
+                        syncedHover = hit;
+                    }
+                }
+                hoveredId_ = syncedHover;
+                if (GetCapture() != hwnd) {
+                    pressedId_ = 0;
+                }
+            }
             const bool editorGeomChanged = (EqualRect(&prevEditorRect, &lastEditorRect_) == FALSE);
             if (!inStartupShowWindow_ && acrylicBackdrop_ && !settingsPageVisible_ && !pageAnimActive_ &&
                 IsWindowVisible(hwnd) && !IsIconic(hwnd) &&
@@ -2161,15 +2225,23 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_DROPFILES: {
         HDROP drop = reinterpret_cast<HDROP>(wParam);
         const UINT fileCount = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-        int openedCount = 0;
-        bool lastSwitched = false;
-        std::wstring lastName;
+        std::vector<std::wstring> droppedFiles;
+        droppedFiles.reserve(fileCount);
         for (UINT i = 0; i < fileCount; ++i) {
             const UINT len = DragQueryFileW(drop, i, nullptr, 0);
             if (len == 0) continue;
             std::wstring dropped(static_cast<size_t>(len) + 1, L'\0');
             DragQueryFileW(drop, i, dropped.data(), len + 1);
             dropped.resize(len);
+            droppedFiles.push_back(std::move(dropped));
+        }
+        DragFinish(drop);
+
+        int openedCount = 0;
+        bool lastSwitched = false;
+        std::wstring lastName;
+        for (const auto& dropped : droppedFiles) {
+            if (windowClosing_) return 0;
             bool switched = false;
             if (openFile(dropped, &switched)) {
                 ++openedCount;
@@ -2177,7 +2249,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 lastName = displayFileName();
             }
         }
-        DragFinish(drop);
         if (openedCount >= 1) {
             if (pageAnimActive_ && !settingsPageVisible_) stopPageAnimation(true, true);
             else if (pageAnimActive_ && settingsPageVisible_) pageEditSnapValid_ = false;
@@ -2231,7 +2302,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 
-    // 处理工作区滚动条拖拽、分栏手柄实时拖拽（带 QPC 节流）、标签页水平拖拽排序及常规悬停命中更新
     case WM_MOUSEMOVE: {
         const ScrollPane draggingPane = activeDraggingScrollPane();
         if (draggingPane != ScrollPane::None) {
@@ -2252,7 +2322,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
 
         if (draggingSplit_) {
-            // 合并排队中的鼠标移动消息，避免高回报率鼠标导致分栏手柄滞后
             MSG nextMsg{};
             while (PeekMessageW(&nextMsg, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
                 lParam = nextMsg.lParam;
@@ -2272,12 +2341,9 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             const double nextRatio = previewRatioFromLeftPaneRatio(settings_.previewPosition, leftPaneRatio);
             const int nextPct = std::clamp(static_cast<int>(std::lround(nextRatio * 100.0)), 20, 80);
-            // 首次产生实际位移时切换为单表面原子合成，避免单击或双击重置触发多余隐藏/显示
             if (!splitDragCompositing_) {
                 beginSplitDragCompositing();
             }
-            // 按显示器刷新周期（4~8ms）节流拖拽重绘，并在单帧绘制结束后更新时间戳，
-            // 防止高回报率鼠标在复杂文档下打满主线程，同时通过短定时器确保最终位置必达。
             const UINT paceMs = std::clamp(animationIntervalMs(), 4u, 8u);
             const double paceSec = static_cast<double>(paceMs) / 1000.0;
             const LONGLONG nowQpc = qpcNow();
@@ -2406,12 +2472,16 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     }
                 }
             }
-            if (hoveredId_ != 0 || pressedId_ != 0 || splitHovered_) {
-                const int oldHover = hoveredId_;
-                const int oldPress = pressedId_;
+            const bool preserveMaxHover = (hoveredId_ == static_cast<int>(ID_WIN_MAX));
+            const bool preserveMaxPress = (pressedId_ == static_cast<int>(ID_WIN_MAX));
+            if ((!preserveMaxHover && hoveredId_ != 0) ||
+                (!preserveMaxPress && pressedId_ != 0) ||
+                splitHovered_) {
+                const int oldHover = preserveMaxHover ? 0 : hoveredId_;
+                const int oldPress = (preserveMaxPress || GetCapture() == hwnd) ? 0 : pressedId_;
                 const bool oldSplit = splitHovered_;
-                hoveredId_ = 0;
-                if (GetCapture() != hwnd) pressedId_ = 0;
+                if (!preserveMaxHover) hoveredId_ = 0;
+                if (!preserveMaxPress && GetCapture() != hwnd) pressedId_ = 0;
                 splitHovered_ = false;
                 invalidateMainItem(oldHover);
                 invalidateMainItem(oldPress);
@@ -2518,8 +2588,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_LBUTTONUP: {
-        // Save interaction state BEFORE ReleaseCapture(), because ReleaseCapture()
-        // synchronously dispatches WM_CAPTURECHANGED which resets active capture fields.
         const ScrollPane wasDraggingScroll = activeDraggingScrollPane();
         const bool wasDraggingSplit = draggingSplit_;
         const bool wasDraggingTab = draggingTab_;
@@ -2684,7 +2752,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         handleCommand(LOWORD(wParam));
         return 0;
 
-    // 接收 Scintilla 编辑通知：同步脏标记、重新高亮语法、刷新预览与双向滚动联动
     case WM_NOTIFY: {
         auto* header = reinterpret_cast<NMHDR*>(lParam);
         if (header && header->hwndFrom == editor_) {
@@ -2739,16 +2806,25 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             } else if (header->code == SCN_UPDATEUI && !initializing_) {
                 if (scn->updated & SC_UPDATE_CONTENT) {
                     updateMetrics();
-                    updateEditorMargins();
+                    if (window_ && !marginUpdatePosted_) {
+                        marginUpdatePosted_ = true;
+                        PostMessageW(window_, WM_UPDATE_EDITOR_MARGINS, 0, 0);
+                    }
                     updatePaneScrollbar(ScrollPane::Editor, false);
                 }
                 if (!syncingScroll_ && !draggingSplit_ && !isDraggingAnyScrollbar() && (scn->updated & SC_UPDATE_V_SCROLL)) {
-                    if (settings_.syncScroll) {
-                        syncPreviewToEditor();
-                    }
-                    updatePaneScrollbar(ScrollPane::Editor, true);
-                    if (settings_.syncScroll) {
-                        updatePaneScrollbar(ScrollPane::Preview, true);
+                    const int curEdPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+                    if (lastProgrammaticEditorScrollPx_ >= 0 && curEdPx == lastProgrammaticEditorScrollPx_) {
+                        lastProgrammaticEditorScrollPx_ = -1;
+                    } else {
+                        lastProgrammaticEditorScrollPx_ = -1;
+                        if (settings_.syncScroll) {
+                            syncPreviewToEditor();
+                        }
+                        updatePaneScrollbar(ScrollPane::Editor, true);
+                        if (settings_.syncScroll) {
+                            updatePaneScrollbar(ScrollPane::Preview, true);
+                        }
                     }
                 }
             }
@@ -2756,7 +2832,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
-    // 滚轮事件路由：顶栏溢出时横向滚动标签条，右侧栏支持字号悬停滚轮微调或矮窗内部滚动，其余转发至内容区
     case WM_MOUSEWHEEL: {
         if (forwardingWheel_) return 0;
         POINT screenPt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -2770,6 +2845,14 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 const int step = static_cast<int>(std::lround(-(static_cast<double>(delta) / WHEEL_DELTA) * px::dpiScale(76, dpi)));
                 scrollTabBarBy(step);
                 hoveredTabHit_ = hitTestTabBarLayout(tabBarLayout_, clientPt.x, clientPt.y);
+            }
+            return 0;
+        }
+
+        if (!settingsPageVisible_ && (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (delta != 0) {
+                applyFontSizePt(settings_.fontSizePt + (delta > 0 ? 1 : -1), true);
             }
             return 0;
         }
@@ -2918,6 +3001,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_FONTCHANGE:
+        ++fontVerifyGen_;
+        {
+            std::lock_guard<std::mutex> lock(fontVerifyMutex_);
+            pendingVerifiedFonts_.reset();
+        }
         invalidateSystemFontCache();
         if (fontPreviewSurface_) fontPreviewSurface_->invalidate();
         themeRefreshForceFull_ = true;
@@ -2987,12 +3075,8 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
             repositionRailOverlay();
         }
-        if (editor_ &&
-            (_wcsicmp(resolvedFonts_.en.c_str(), resolvedFonts_.zh.c_str()) != 0 ||
-             _wcsicmp(resolvedFonts_.code.c_str(), resolvedFonts_.zh.c_str()) != 0) &&
-            sciSend(SCI_GETTECHNOLOGY, 0, 0) == SC_TECHNOLOGY_DEFAULT) {
-            sciSend(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC, 0);
-            syncEditorBufferedDraw();
+        if (editor_) {
+            syncEditorTechnology();
             applyEditorTheme();
             restyleEditor();
             if (IsWindowVisible(editor_)) {
@@ -3023,6 +3107,13 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         handleStartupFilesDone();
         return 0;
 
+    case WM_UPDATE_EDITOR_MARGINS:
+        marginUpdatePosted_ = false;
+        if (!windowClosing_) {
+            updateEditorMargins();
+        }
+        return 0;
+
     case WM_FONT_VERIFY_READY: {
         std::optional<ResolvedFonts> verified;
         {
@@ -3042,14 +3133,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             if (fontPreviewSurface_) fontPreviewSurface_->invalidate();
             if (editor_) {
-                const bool wantDWrite =
-                    (_wcsicmp(resolvedFonts_.en.c_str(), resolvedFonts_.zh.c_str()) != 0 ||
-                     _wcsicmp(resolvedFonts_.code.c_str(), resolvedFonts_.zh.c_str()) != 0);
-                const int targetTech = wantDWrite ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT;
-                if (sciSend(SCI_GETTECHNOLOGY, 0, 0) != targetTech) {
-                    sciSend(SCI_SETTECHNOLOGY, targetTech, 0);
-                }
-                syncEditorBufferedDraw();
+                syncEditorTechnology();
                 applyEditorTheme();
                 restyleEditor();
             }
@@ -3074,8 +3158,8 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (msgGen == autoHideQueryGen_) {
             autoHideMon_ = mon;
             autoHideEdgesMask_ = mask;
-            if (mask != 0 && IsZoomed(hwnd) &&
-                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == mon) {
+            if (IsZoomed(hwnd) &&
+                (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != mon || mask != 0)) {
                 SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -3113,19 +3197,53 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_ENABLE:
-        if (wParam != FALSE && externalOpenReady_ && !windowClosing_ &&
-            (pendingExternalActivate_ || !pendingExternalFiles_.empty())) {
-            PostMessageW(hwnd, WM_OPEN_EXTERNAL_FILES, 0, 0);
+        if (wParam != FALSE && !windowClosing_ && !exportingPdf_) {
+            bool hasStartupReady = false;
+            {
+                std::lock_guard<std::mutex> lock(startupIoMutex_);
+                hasStartupReady = !completedStartupFiles_.empty();
+            }
+            if (hasStartupReady) {
+                PostMessageW(hwnd, WM_STARTUP_FILE_READY, 0, 0);
+            }
+            if (externalOpenReady_ && (pendingExternalActivate_ || !pendingExternalFiles_.empty())) {
+                PostMessageW(hwnd, WM_OPEN_EXTERNAL_FILES, 0, 0);
+            }
         }
         return DefWindowProcW(hwnd, message, wParam, lParam);
 
-    case WM_CLOSE:
-        if (exportingPdf_) return 0;
+    case WM_QUERYENDSESSION:
+        if (exportingPdf_ || hasDirtyTabs()) {
+            ShutdownBlockReasonCreate(hwnd,
+                tr(L"\u5B58\u5728\u672A\u4FDD\u5B58\u7684\u6587\u6863\u6216\u6B63\u5728\u5BFC\u51FA PDF",
+                   L"Unsaved documents or PDF export in progress"));
+            return FALSE;
+        }
+        ShutdownBlockReasonDestroy(hwnd);
+        return TRUE;
+
+    case WM_ENDSESSION:
+        ShutdownBlockReasonDestroy(hwnd);
+        if (wParam != FALSE) {
+            windowClosing_ = true;
+            shutdownRequested_.store(true, std::memory_order_release);
+            DestroyWindow(hwnd);
+        }
+        return 0;
+
+    case WM_CLOSE: {
+        if (exportingPdf_ || confirmingClose_ || windowClosing_) return 0;
+        struct ConfirmCloseGuard {
+            bool& flag;
+            explicit ConfirmCloseGuard(bool& f) : flag(f) { flag = true; }
+            ~ConfirmCloseGuard() { flag = false; }
+        } guard(confirmingClose_);
         if (confirmCloseAll()) {
             windowClosing_ = true;
             DestroyWindow(hwnd);
         }
         return 0;
+    }
 
     case WM_DESTROY:
         windowClosing_ = true;
@@ -3149,6 +3267,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         KillTimer(hwnd, TIMER_PANE_REVEAL);
         KillTimer(hwnd, TIMER_THEME_REFRESH);
         restylePending_ = false;
+        marginUpdatePosted_ = false;
         paneRevealPending_ = false;
         draggingSplit_ = false;
         splitDragPending_ = false;
@@ -3186,7 +3305,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         GetClientRect(hwnd, &client);
         if (targetDc && client.right > 0 && client.bottom > 0) {
             px::CachedBuffer printBuf;
-            HDC dc = printBuf.begin(targetDc, client.right, client.bottom, client, /*alphaAware=*/false);
+            HDC dc = printBuf.begin(targetDc, client.right, client.bottom, client, false);
             const bool prevAcrylic = acrylicBackdrop_;
             acrylicBackdrop_ = false;
             inMainPaint_ = true;
@@ -3199,8 +3318,8 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_PAINT: {
-        // 在 BeginPaint 清空无效区域前先抓取精确的更新区域（可能由多个离散矩形组成，
-        // 如拖拽分栏时的 seam + hdrStrip），避免仅用外接包围盒重绘整块工作区背景。
+        // Perf: Use a tight dirty-sized backing buffer for small partial invalidations
+        // (e.g. button hover, scrollbar fade) instead of reallocating/blitting the full client.
         HRGN updateRgn = CreateRectRgn(0, 0, 0, 0);
         const int rgnType = updateRgn ? GetUpdateRgn(hwnd, updateRgn, FALSE) : ERROR;
         PAINTSTRUCT paint{};
@@ -3227,8 +3346,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     mainBuffer_.excludeRect(cr);
                 }
             };
-            // 非 Acrylic 路径排除 editor_ 与 preview_；Acrylic 路径下 preview_ 已直接输出满不透明像素，
-            // 首绘验证后亦可排除减少重复填充，而 editor_ 保留底层 cardBg 防止缩放缝隙
             if (!acrylicBackdrop_) {
                 excludeChild(editor_);
                 excludeChild(preview_);
@@ -3260,11 +3377,10 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 }
 
-// ---------------------------------------------------------------------------
-// 界面字体创建与子控件初始化
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:CONTROLS_AND_METRICS] Font/control creation, Scintilla setup, and DPI layout metrics
+// ----------------------------------------------------------------------------
 
-// 按指定 DPI 重建主界面各字号等级的 GDI 字体句柄
 void Application::createFonts(int dpi) {
     const int d = std::max(96, dpi);
     auto replace = [](HFONT& target, HFONT next) {
@@ -3380,9 +3496,6 @@ void Application::ensureTooltipWindow() {
     }
 }
 
-// 仅创建首屏必需的 Scintilla 编辑器、预览视图与右侧悬浮条（设置页及 4 个弹窗均按需懒创建），
-// 并初始化 DirectWriteDC 渲染、直调函数指针、Obsidian 风格快捷键映射及初始标签文档。
-// 编辑器创建或初始文档获取失败时记录明确原因并返回 false 以中止窗口创建；预览失败则降级为纯编辑模式。
 bool Application::createControls() {
     createFonts(px::windowDpi(window_));
     lastEditorRect_ = RECT{0, 0, 0, 0};
@@ -3428,14 +3541,12 @@ bool Application::createControls() {
     }
     sciPtr_ = static_cast<intptr_t>(SendMessageW(editor_, SCI_GETDIRECTPOINTER, 0, 0));
 
-    // 冷启动默认使用纯 GDI ClearType（零 D2D/DWrite/D3D11/WARP 依赖）；若配置了独立中英分离字体，首帧后再按需升级 DirectWriteDC。
     sciSend(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DEFAULT, 0);
     syncEditorBufferedDraw();
     sciSend(SCI_SETFONTQUALITY, SC_EFF_QUALITY_LCD_OPTIMIZED, 0);
     const std::string localeUtf8 = wideToUtf8(px::systemDefaultLocaleName());
     sciSend(SCI_SETFONTLOCALE, 0, reinterpret_cast<LPARAM>(localeUtf8.c_str()));
     sciSend(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
-    // Margin 0: 限制行宽时的左侧居中留白（不触发整行选中）；Margin 1: 行号槽
     sciSend(SCI_SETMARGINTYPEN, 0, SC_MARGIN_BACK);
     sciSend(SCI_SETMARGINMASKN, 0, 0);
     sciSend(SCI_SETMARGINCURSORN, 0, SC_CURSORARROW);
@@ -3452,11 +3563,11 @@ bool Application::createControls() {
     sciSend(SCI_SETVSCROLLBAR, 0, 0);
     sciSend(SCI_SETSCROLLWIDTHTRACKING, 1, 0);
     sciSend(SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
-    sciSend(SCI_SETPOSITIONCACHE, 256, 0);
+    sciSend(SCI_SETPOSITIONCACHE, 4096, 0);
+    sciSend(SCI_SETLAYOUTTHREADS,
+        static_cast<WPARAM>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u)), 0);
     sciSend(SCI_SETMOUSEWHEELCAPTURES, 0, 0);
 
-    // Align Scintilla's internal keymap with Obsidian Windows editing defaults and clear
-    // non-Obsidian Ctrl defaults so unbinding a custom hotkey won't trigger unexpected actions.
     auto sciKey = [](int key, int mod) -> WPARAM {
         return static_cast<WPARAM>((key & 0xFFFF) | ((mod & 0xFFFF) << 16));
     };
@@ -3479,7 +3590,6 @@ bool Application::createControls() {
     sciSend(SCI_ASSIGNCMDKEY, sciKey('Y', SCMOD_CTRL), SCI_REDO);
     sciSend(SCI_ASSIGNCMDKEY, sciKey('K', SCMOD_CTRL | SCMOD_SHIFT), SCI_LINEDELETE);
 
-    // 先验证初始 Scintilla 文档指针有效，再生成 Tab 0，绝不创建无有效文档的空壳标签
     const intptr_t initialDoc = static_cast<intptr_t>(sciSend(SCI_GETDOCPOINTER, 0, 0));
     if (initialDoc == 0) {
         tabs_.clear();
@@ -3503,11 +3613,13 @@ bool Application::createControls() {
     initialTab.id = nextTabId_++;
     initialTab.untitledName = tr(L"\u672A\u547D\u540D.md", L"Untitled.md");
     initialTab.reusablePlaceholder = true;
+    initialTab.needsRestyle = true;
     initialTab.sciDoc = initialDoc;
     sciSend(SCI_ADDREFDOCUMENT, 0, initialTab.sciDoc);
     tabs_.push_back(std::move(initialTab));
     activeTab_ = 0;
 
+    // Fallback: If Direct2D preview creation fails, stay usable in Code-only mode and toast the error after reveal.
     SetLastError(0);
     const bool previewCreated = previewView_.create(
         window_, instance_, ID_PREVIEW, palette_, settings_.fontSizePt,
@@ -3533,7 +3645,6 @@ bool Application::createControls() {
             return activeEditorView();
         });
     } else {
-        // 预览创建失败：降级为纯编辑模式（保留用户磁盘配置不覆写），并在窗口显示后提示用户
         preview_ = nullptr;
         previewUnavailable_ = true;
         previewInitErrorCode_ = GetLastError();
@@ -3553,63 +3664,45 @@ bool Application::createControls() {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// 主窗口响应式布局、双栏拖拽分栏、Toast 定位与命中测试
-// ---------------------------------------------------------------------------
-
-// 返回当前侧栏紧凑模式下的统一面板间距（像素）
 int Application::panelGapPx(int dpi) const {
     return px::dpiScale(compactRail_ ? kCompactPanelGap : kPanelGap, dpi);
 }
 
-// 为悬浮导航条（收起态 6dp 粗短条）在停靠边留出独立外边距通道：
-// 短条两侧保持对称留白（常规 7dp + 6dp + 7dp = 20dp，紧凑 5dp + 6dp + 5dp = 16dp），
-// 使短条完全落在白色工作区卡片与滚动条之外。
 int Application::railGutterPx(int dpi) const {
     const int collapsedThick = railStripThickPx(dpi);
     const int sidePad = px::dpiScale(compactRail_ ? 5 : 7, dpi);
     return sidePad + collapsedThick + sidePad;
 }
 
-// 返回悬浮胶囊内边距（实心白边）：三个停靠位统一 4.8dp（小数需走 dpiScaleF 再取整）。
-// 布局与绘制必须共用同一取值，否则内容裁切框会与卡片内缘错位。
 int Application::railIslandPadPx(int dpi) const {
     return static_cast<int>(std::lround(px::dpiScaleF(4.8f, dpi)));
 }
 
-// 收起态短条的厚度（贴停靠窗缘的那根 6dp 粗条）
 int Application::railStripThickPx(int dpi) const {
     return std::max(4, px::dpiScale(6, dpi));
 }
 
-// 收起态短条距停靠窗缘的间距：底部停靠取 5dp（紧凑 4dp）
 int Application::railBottomPadPx(int dpi) const {
     return px::dpiScale(compactRail_ ? 4 : 5, dpi);
 }
 
-// 图标与文字的间距：三个停靠位统一 5dp，布局与绘制共用
 int Application::railIconGapPx(int dpi) const {
     return px::dpiScale(5, dpi);
 }
 
-// 返回顶栏方形按钮（下拉 / 新建 / 窗口控制）统一边长（像素）
 int Application::topBarBtnSizePx(int dpi, bool ultraCompact) const {
     if (ultraCompact) return px::dpiScale(24, dpi);
     return px::dpiScale(compactRail_ ? 26 : 28, dpi);
 }
 
-// 返回标签页栏顶边距无边框窗口上缘的留白（为顶部缩放热区与圆角提供呼吸空间）
 int Application::topBarTabTopPx(int dpi) const {
     return px::dpiScale(compactRail_ ? 5 : 6, dpi);
 }
 
-// 返回顶栏按钮（∨ / + / 窗口控制）相对激活标签页上下两端的对称内缩，使所有按钮与标签内文字/图标严格共轴居中
 int Application::topBarTabInsetVPx(int dpi, bool ultraCompact) const {
     return px::dpiScale((ultraCompact || compactRail_) ? 3 : 4, dpi);
 }
 
-// 返回浏览器风格顶栏总高度：th = tabTop + insetV + btnSz + insetV
-// 保证激活标签 [tabTop, th] 与左右按钮 [tabTop + insetV, th - insetV] 共享同一水平视觉中轴
 int Application::topBarHeightPx(int dpi, bool ultraCompact) const {
     const int tabTop = topBarTabTopPx(dpi);
     const int insetV = topBarTabInsetVPx(dpi, ultraCompact);
@@ -3617,8 +3710,6 @@ int Application::topBarHeightPx(int dpi, bool ultraCompact) const {
     return tabTop + insetV + btnSz + insetV;
 }
 
-// 依据当前所在显示器刷新率返回并缓存合适的动画步进周期（60Hz -> 16ms，90Hz -> 11ms，120Hz+ -> 8ms），
-// 仅在首次调用或 WM_DISPLAYCHANGE / WM_DPICHANGED 后重新查询 DWM。
 UINT Application::animationIntervalMs() const {
     if (cachedAnimIntervalMs_ != 0) {
         return cachedAnimIntervalMs_;
@@ -3646,7 +3737,6 @@ UINT Application::animationIntervalMs() const {
     return interval;
 }
 
-// 刷新顶栏区域并向下多包含 3px，确保激活标签底部与工作区卡片顶边的无缝衔接同步重绘
 void Application::invalidateTopBar() {
     if (!window_ || topBarRect_.right <= topBarRect_.left) return;
     RECT r = topBarRect_;
@@ -3654,7 +3744,6 @@ void Application::invalidateTopBar() {
     InvalidateRect(window_, &r, FALSE);
 }
 
-// 统一绘制窗口背板：Win11 原生透明背板模式下清空为纯透明（保留原 DWM 材质透出），非透明环境回退 canvasBg。
 void Application::paintWindowBackdrop(HDC dc, const RECT& rect) {
     if (acrylicBackdrop_) {
         px::clearTransparent(dc, rect);
@@ -3663,16 +3752,16 @@ void Application::paintWindowBackdrop(HDC dc, const RECT& rect) {
     }
 }
 
-// 仅在双栏编辑且未开启限制行宽时允许拖拽中间实线调整左右比例
 bool Application::canDragSplit() const {
     return !settingsPageVisible_ && !pageAnimActive_ &&
            settings_.viewMode == ViewMode::Split && !settings_.limitLineWidth &&
            splitHandleRect_.right > splitHandleRect_.left;
 }
 
-// 计算悬浮导航胶囊（编辑 / 设置）在左 / 右 / 底三边的几何布局：
-// 常态缩成贴近停靠边的 6dp 粗短条（左右为竖条、底部为横条，不挤压编辑区），
-// 鼠标悬停时以弹簧动画原地弹出完整双按钮胶囊（左右为竖排，底部为横向并排）。
+// ----------------------------------------------------------------------------
+// [SECTION:FLOATING_RAIL_OVERLAY] Layered Edit/Settings navigation rail layout, rendering, and spring
+// ----------------------------------------------------------------------------
+
 void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
     railHitItems_.clear();
     viewSegItemRects_.clear();
@@ -3702,7 +3791,6 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
                 const int editW = px::measureTextWidth(tdc, editLbl, uiSmallFont_);
                 const int setW = px::measureTextWidth(tdc, setLbl, uiSmallFont_);
                 measuredW = std::max(editW, setW);
-                // 竖排（左 / 右停靠）度量：单字最大宽度、单行行高、最大的逐字堆叠行数
                 int widestChar = 0;
                 int tallest = 0;
                 for (const std::wstring_view lbl : {editLbl, setLbl}) {
@@ -3730,15 +3818,12 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
     int expandedItemW = 0;
     int expandedTileH = 0;
     if (isBottom) {
-        // 底栏横排：图标 + 间距 + 文字，按实际内容收紧后整体放宽一档
         const int minExpandedW = px::dpiScale(compactRail_ ? 64 : 72, dpi);
         const int maxExpandedW = px::dpiScale(96, dpi);
         expandedItemW = std::clamp(std::max(minExpandedW, maxLabelW + px::dpiScale(34, dpi)),
             minExpandedW, maxExpandedW);
         expandedTileH = px::dpiScale(compactRail_ ? 34 : 38, dpi);
     } else {
-        // 左右侧栏竖排：汉字不旋转、逐字上下堆叠，图标置于文字上方。
-        // 条目留白按底栏比例取，避免图标 + 两行文字把胶囊塞满（显得逼仄、没有底栏那种从容感）。
         const int iconGapPx = railIconGapPx(dpi);
         const int itemVPadPx = px::dpiScale(9, dpi);
         const int lineHPx = std::max(px::dpiScale(10, dpi), cachedRailLabelLineH_);
@@ -3784,7 +3869,6 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
     const int curH = collapsedH + static_cast<int>(std::lround((expandedH - collapsedH) * animT));
 
     if (isBottom) {
-        // 横条贴近底部停靠边放置，只保留 5dp（紧凑 4dp）呼吸间距，减少窗口底缘的空白
         const int bottomPad = railBottomPadPx(dpi);
         const int cardBottomClient = std::max(expandedH, H - bottomPad);
         const int centerXClient = W / 2;
@@ -3826,7 +3910,6 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
         const int curTop = railExpandedRect_.top + (expandedH - curH) / 2;
 
         if (isLeft) {
-            // 竖条水平居中置于左侧独立留白通道 [0, railGutter] 内（左距窗边 sidePad，右距白卡 sidePad）
             const int cardLeftClient = sidePad;
             railOverlayClientPos_.x = cardLeftClient - railOverlayShadowL_;
             railOverlayClientPos_.y = std::max(railTopBound - railOverlayShadowT_,
@@ -3851,7 +3934,6 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
                 curTop + curH
             };
         } else {
-            // 竖条水平居中置于右侧独立留白通道 [W - railGutter, W] 内（左距白卡 sidePad，右距窗边 sidePad）
             const int cardRightClient = std::max(expandedW, W - sidePad);
             railOverlayClientPos_.x = cardRightClient - expandedW - railOverlayShadowL_;
             railOverlayClientPos_.y = std::max(railTopBound - railOverlayShadowT_,
@@ -3978,7 +4060,6 @@ int Application::hitTestRailOverlay(int x, int y) const {
     return 0;
 }
 
-// 图标入场用的 easeOutBack 曲线：0 -> 1，途中约 6% 过冲，落地即停，形成 Google 相册底栏那种弹入感
 static float railPopEase(float p) {
     const float c = std::clamp(p, 0.0f, 1.0f);
     constexpr float c1 = 1.30f;
@@ -3987,7 +4068,6 @@ static float railPopEase(float p) {
     return 1.0f + c3 * u * u * u + c1 * u * u;
 }
 
-// 逐个入场的分段揭示：delay 越大越晚起跑，返回 0..1 的平滑进度
 static float railStaggerReveal(float base, float delay) {
     const float span = std::max(0.05f, 1.0f - delay);
     const float raw = std::clamp((base - delay) / span, 0.0f, 1.0f);
@@ -4009,7 +4089,7 @@ void Application::renderRailOverlay() {
     if (!screenDc) return;
 
     const RECT fullRc{0, 0, railOverlayW_, railOverlayH_};
-    HDC dc = railOverlayBuf_.begin(screenDc, railOverlayW_, railOverlayH_, fullRc, true);
+    HDC dc = railOverlayBuf_.beginOffscreen(screenDc, railOverlayW_, railOverlayH_, fullRc, true);
     if (!dc) {
         ReleaseDC(nullptr, screenDc);
         return;
@@ -4019,7 +4099,9 @@ void Application::renderRailOverlay() {
 
     const float expandT = std::clamp(static_cast<float>(railExpandAnimPos_), 0.0f, 1.0f);
 
-    // 仅在收缩态短条附近及停靠窗缘保留人眼不可见的 alpha=1 悬停触发垫，主工作区保持 alpha=0 完全穿透
+    // Win32: Layered popups are click-through where pixel alpha == 0; paint an alpha=1
+    // invisible bridge over the collapse gutter so moving the cursor toward the screen
+    // edge reliably triggers WM_MOUSEMOVE without leaving the overlay.
     if (expandT < 0.25f) {
         px::fillSolidAlpha(dc, railHitZoneRect_, palette_.cardBg, 1);
     } else {
@@ -4056,14 +4138,12 @@ void Application::renderRailOverlay() {
         railCollapsedRect_.right - railCollapsedRect_.left,
         railCollapsedRect_.bottom - railCollapsedRect_.top)) * 0.5f;
     const bool isBottom = settings_.railPosition == RailPosition::Bottom;
-    // 外框统一为胶囊：圆角取展开矩形短边的一半（底栏看高度，侧栏看宽度），三处停靠位形状一致
     const float expandedR = (isBottom
         ? static_cast<float>(railExpandedRect_.bottom - railExpandedRect_.top)
         : static_cast<float>(railExpandedRect_.right - railExpandedRect_.left)) * 0.5f;
     const float cardR = std::min(std::min(curW, curH) * 0.5f,
         collapsedR + (expandedR - collapsedR) * expandT);
 
-    // 主色短条在展开时过渡到停靠位置对应的浮层表面。
     const COLORREF expandedBg = palette_.dark ? palette_.toolbarBg : palette_.cardBg;
     const COLORREF collapsedTint = railHovered_
         ? blendColor(palette_.primary, RGB(255, 255, 255), palette_.dark ? 0.14f : 0.12f)
@@ -4078,10 +4158,8 @@ void Application::renderRailOverlay() {
         : palette_.outlineVariant;
     const COLORREF cardRim = blendColor(collapsedRim, expandedRim, expandT);
 
-    // 实心表面：展开态不再采样并模糊底层内容，collapsedTint -> expandedBg 的实色渐变在展开过程中平滑完成
     px::drawFloatingSurface(dc, railCurCardRect_, cardR, cardFill, cardRim, palette_.dark, dpi);
 
-    // 悬停展开达到阈值后平滑浮现完整的两个按钮（编辑 / 设置 + 物理弹簧滑块）
     const float rawContentT = std::clamp((expandT - 0.26f) / 0.74f, 0.0f, 1.0f);
     const float contentT = rawContentT * rawContentT * (3.0f - 2.0f * rawContentT);
     if (contentT > 0.01f) {
@@ -4140,7 +4218,6 @@ void Application::renderRailOverlay() {
             else if (activeHov) indFill = blendColor(indFill, activeFg, 0.06f);
             px::fillRoundRectAlpha(dc, indRect, innerR, indFill, 255);
 
-            // 图标占条目高度的比重刻意压低（19dp / 紧凑 17dp），与文字基线和内边距更平衡
             const int targetIconDp = compactRail_ ? 17 : 19;
             const HFONT labelFont = uiSmallFont_;
             const BYTE fgAlpha = contentAlpha;
@@ -4158,17 +4235,13 @@ void Application::renderRailOverlay() {
                 const int cy = (itemRect.top + itemRect.bottom) / 2;
                 const BYTE itemAlpha = static_cast<BYTE>(std::lround(static_cast<float>(fgAlpha) * itemReveal));
 
-                // 布局进度 layoutT 严格单调（activeWeight 与 itemReveal 都不回弹），文字因此只朝一个方向移动；
-                // 回弹曲线 railPopEase 只作用在图标本体的绘制尺寸上、不参与布局，收尾时不会把文字拽回去。
                 const float layoutT = std::min(activeWeight, itemReveal);
-                // 图标槽位与其后的间距都按 layoutT 等比收缩到 0：跨过 0 时文字不会整块跳位
                 const float slotF = static_cast<float>(iconSz) * layoutT;
                 const int glyphSz = static_cast<int>(std::lround(static_cast<float>(iconSz) * railPopEase(layoutT)));
                 const BYTE iconAlpha = static_cast<BYTE>(std::lround(
                     static_cast<float>(itemAlpha) * std::clamp(layoutT * 1.6f, 0.0f, 1.0f)));
 
                 if (isBottom) {
-                    // 底栏横排：图标在左、文字在右，只有选中项显示图标
                     const int gap = railIconGapPx(dpi);
                     const int labelW = std::min(px::measureTextWidth(dc, label, labelFont),
                         std::max(0, itemW - iconSz - gap - px::dpiScale(10, dpi)));
@@ -4176,7 +4249,6 @@ void Application::renderRailOverlay() {
                     const float leftF = static_cast<float>(cx) -
                         (slotF + gapF + static_cast<float>(labelW)) * 0.5f;
                     if (glyphSz >= 2 && slotF > 0.5f) {
-                        // 图标在槽位内居中绘制，过冲只让它这一帧稍微大一点，不会推动文字
                         const int glyphLeft = static_cast<int>(std::lround(
                             leftF + slotF * 0.5f - static_cast<float>(glyphSz) * 0.5f));
                         const int iconTop = itemRect.top + (itemH - glyphSz) / 2;
@@ -4192,7 +4264,6 @@ void Application::renderRailOverlay() {
                     return;
                 }
 
-                // 左右侧栏竖排：图标在上、文字逐字上下堆叠（汉字保持正向不旋转），只有选中项显示图标
                 const int lineH = std::max(px::dpiScale(10, dpi), cachedRailLabelLineH_);
                 const int lines = static_cast<int>(label.size());
                 if (lines <= 0) return;
@@ -4215,7 +4286,6 @@ void Application::renderRailOverlay() {
                 }
             };
 
-            // 展开入场时两项依次浮现，后者略滞后于前者
             const float editReveal = railStaggerReveal(contentT, 0.0f);
             const float setReveal = railStaggerReveal(contentT, 0.18f);
             drawNavContent(editRc, editWeight, px::Icon::Edit, tr(L"\u7F16\u8F91", L"Edit"), editReveal);
@@ -4358,7 +4428,6 @@ void Application::stopRailExpandAnimation(bool snapToTarget) {
     }
 }
 
-// 统一在单一定时器步进悬浮条展开/收起弹簧与编辑/设置选中指示条弹簧，每帧至多提交一次 UpdateLayeredWindow
 void Application::stepRailAnimations() {
     if (!window_) {
         stopRailExpandAnimation(true);
@@ -4435,10 +4504,10 @@ void Application::stepRailAnimations() {
     }
 }
 
-// 计算编辑器头部占满宽度的宽松 Markdown 格式工具栏布局：
-// 分屏与纯编辑模式下铺满编辑器卡片头部，展开态最左侧为收起开关（‹）并以细竖线与右侧 9 个 34×34dp 分组格式按钮组成单一连续抽屉条，
-// 收起态在相同左侧位置展示与「预览」等高的「语法 ▸」展开芯片，便于原地点击平滑滑出/滑收；
-// 窗格较窄放不下全部按钮时，溢出项自动收纳至「…」更多菜单（带图标与快捷键提示）。
+// ----------------------------------------------------------------------------
+// [SECTION:SYNTAX_TOOLBAR] Collapsible editor Markdown formatting toolbar and overflow menu
+// ----------------------------------------------------------------------------
+
 void Application::layoutSyntaxBar(int dpi) {
     syntaxHitItems_.clear();
     syntaxGroupDividerXs_.clear();
@@ -4459,7 +4528,7 @@ void Application::layoutSyntaxBar(int dpi) {
     if (hostPane.right <= hostPane.left || hostPane.bottom <= hostPane.top) return;
 
     const int hdrH = px::dpiScale(kCardHeaderH, dpi);
-    const int padX = px::dpiScale(apple::kCardHeaderPadDp, dpi); // 8dp, aligned with preview badge & card padding
+    const int padX = px::dpiScale(apple::kCardHeaderPadDp, dpi);
     syntaxHeaderRect_ = RECT{hostPane.left, hostPane.top, hostPane.right, hostPane.top + hdrH};
 
     const int availLeft = hostPane.left + padX;
@@ -4469,7 +4538,6 @@ void Application::layoutSyntaxBar(int dpi) {
         return;
     }
 
-    // 1. Collapsed state toggle chip on the left ("语法 ▸" / "Syntax ▸"), aligned with left pane's "预览" badge
     const bool eng = isEnglishUi();
     if (cachedSyntaxToggleDpi_ != dpi || cachedSyntaxToggleEng_ != eng || cachedSyntaxToggleTextW_ <= 0) {
         HDC tdc = window_ ? GetDC(window_) : nullptr;
@@ -4486,7 +4554,6 @@ void Application::layoutSyntaxBar(int dpi) {
     const int chipW = std::clamp(fullChipW, std::min(chipH, availW), availW);
     syntaxCollapsedToggleRect_ = RECT{availLeft, chipTop, availLeft + chipW, chipTop + chipH};
 
-    // 2. Expanded state compact collapse toggle button anchored at far left (same side as collapsed chip)
     const int toggleSz = std::min(hdrH - px::dpiScale(10, dpi), px::dpiScale(30, dpi));
     const int toggleTop = hostPane.top + (hdrH - toggleSz) / 2;
     const int leftToggleSz = std::min(toggleSz, availW);
@@ -4495,8 +4562,6 @@ void Application::layoutSyntaxBar(int dpi) {
 
     syntaxToggleRect_ = syntaxBarExpanded_ ? syntaxExpandedToggleRect_ : syntaxCollapsedToggleRect_;
 
-    // 3. Always precompute full expanded toolbar geometry so unified drawer expand/collapse
-    //    never reallocates mid-flight or clips abruptly at the start/end of motion.
     const int btnSz = std::min(hdrH - px::dpiScale(10, dpi), px::dpiScale(34, dpi));
     const int btnTop = hostPane.top + (hdrH - btnSz) / 2;
     const int intraGap = px::dpiScale(4, dpi);
@@ -4525,7 +4590,6 @@ void Application::layoutSyntaxBar(int dpi) {
     }
 
     if (fullW <= stripAvailW) {
-        // All 9 format buttons fit comfortably with semantic group dividers
         int bx = buttonsStartX;
         for (size_t i = 0; i < kCount; ++i) {
             if (i > 0) {
@@ -4546,7 +4610,6 @@ void Application::layoutSyntaxBar(int dpi) {
         return;
     }
 
-    // Narrow pane overflow: pack as many buttons as fit while reserving room for the "..." More button
     const int overflowReserve = overflowGap + btnSz;
     int bx = buttonsStartX;
     size_t visibleCount = 0;
@@ -4616,7 +4679,6 @@ std::wstring Application::formatItemLabel(UINT id) const {
     }
 }
 
-// 窄屏时点击「…」按钮弹出带矢量图标与快捷键提示的分组溢出菜单
 void Application::showSyntaxOverflowMenu() {
     if (!window_ || syntaxOverflowIndices_.empty() || syntaxOverflowRect_.right <= syntaxOverflowRect_.left) return;
     hideTooltip();
@@ -4740,8 +4802,10 @@ void Application::invalidateSyntaxHeader() {
     InvalidateRect(window_, &dirty, FALSE);
 }
 
-// 统一计算主窗口所有区域几何：右侧纯图标统一竖栏（含语法与字号按钮）、顶栏标签条与窗口按钮，
-// 以及全高合并工作区卡片或设置子窗口位置，适配不同窗口宽度断点。
+// ----------------------------------------------------------------------------
+// [SECTION:MAIN_LAYOUT_AND_SPLIT_COMPOSITING] Top-level layout, split-drag compositing, and pane placement
+// ----------------------------------------------------------------------------
+
 void Application::layout() {
     if (!window_) return;
     RECT rc{};
@@ -4755,27 +4819,21 @@ void Application::layout() {
     const int dpi = px::windowDpi(window_);
     const int wDp = MulDiv(W, 96, dpi);
 
-    // Responsive breakpoints for Windows 11 Snap Layouts (1/2, 1/3, 2x2 quadrants)
     compactRail_ = (wDp < 760);
     const bool ultraCompact = (wDp < 540);
 
-    // Unified spacing between all panels and outer edges (8dp normal, 6dp compact)
     const int gap = panelGapPx(dpi);
     const int tabTop = topBarTabTopPx(dpi);
     const int th = topBarHeightPx(dpi, ultraCompact);
 
     hitItems_.clear();
 
-    // 1. Floating Navigation Capsule Overlay on Left / Right / Bottom (collapses into thick edge bar; never squeezes workspace)
     layoutRail(W, H, th, gap, dpi);
 
-    // 2. Workspace Horizontal & Bottom Bounds (only the docked rail edge reserves railGutterPx; other edges use panelGap)
     const WorkspaceInsets insets = computeWorkspaceInsets(settings_.railPosition, gap, railGutterPx(dpi));
     workLeft_ = insets.left;
     workRight_ = std::max(workLeft_ + px::dpiScale(140, dpi), W - insets.right);
     cardsTop_ = th;
-    // 底部停靠：收起短条上下留白必须等宽 —— 距窗缘 bottomPad，距卡片底边同样 bottomPad，
-    // 因此卡片底边让出 2×bottomPad + 短条厚度；展开态胶囊仍按设计浮在页面之上。左右停靠沿用 railGutter 通道。
     const int railBottomPad = railBottomPadPx(dpi);
     const int bottomInset = settings_.railPosition == RailPosition::Bottom
         ? std::max(gap, railBottomPad * 2 + railStripThickPx(dpi))
@@ -4785,9 +4843,9 @@ void Application::layout() {
     topBarRect_ = RECT{0, 0, W, th};
     ultraCompactTopBar_ = ultraCompact;
 
-    // 顶栏右侧三个窗口控制按钮采用 Win11 贴边铺满风格：上/右/下及按钮间 0 空隙，直抵窗口右上边与工作区顶边
-    const int winBtnW = px::dpiScale(ultraCompact ? 36 : (compactRail_ ? 40 : 46), dpi);
-    const int winRight = std::max(workLeft_ + winBtnW * 3, W);
+    const int maxWinBtnW = std::max(1, W / 3);
+    const int winBtnW = std::min(maxWinBtnW, px::dpiScale(ultraCompact ? 36 : (compactRail_ ? 40 : 46), dpi));
+    const int winRight = W;
     winCloseRect_ = RECT{winRight - winBtnW, 0, winRight, th};
     winMaxRect_ = RECT{winCloseRect_.left - winBtnW, 0, winCloseRect_.left, th};
     winMinRect_ = RECT{winMaxRect_.left - winBtnW, 0, winMaxRect_.left, th};
@@ -4802,7 +4860,6 @@ void Application::layout() {
     tabBarBounds_ = RECT{workLeft_, tabTop, std::max(workLeft_ + px::dpiScale(96, dpi), tabRightLimit), th};
     layoutTabBar(false);
 
-    // 4. Editor & Preview Rounded Cards OR Settings Page
     const bool hideChildrenForTransition = pageAnimActive_ || capturingPageSnap_;
     if (!settingsPageVisible_) {
         layoutWorkspacePanes(false);
@@ -4872,7 +4929,6 @@ void Application::layout() {
         }
     }
 
-    // 5. Reposition floating popups if visible
     if (toastVisible_) repositionToast(false);
     if (fontPopoverVisible_) {
         if (settingsPageVisible_ || fontBtnRect_.right <= fontBtnRect_.left) {
@@ -4898,7 +4954,6 @@ void Application::layout() {
     }
 }
 
-// 提交拖拽分栏节流期间暂存的最新比例并立即刷新工作区布局
 void Application::flushPendingSplitDrag() {
     if (window_) KillTimer(window_, TIMER_SPLIT_DRAG);
     if (!splitDragPending_) return;
@@ -4909,8 +4964,9 @@ void Application::flushPendingSplitDrag() {
     lastSplitDragQpc_ = qpcNow();
 }
 
-// 进入分栏拖拽单表面原子合成模式：先将当前完整工作区（含编辑与预览内容）无裁剪写入主窗底层，
-// 再以 SWP_NOREDRAW 原子隐藏 editor_/preview_，避免高频拖拽期间 Win11 WS_EX_LAYERED 子窗重分配重定向表面导致黑块/残缺。
+// Win32: Live-resizing two sibling child HWNDs (Scintilla + Direct2D preview) during split
+// drag causes visible inter-window tearing. Hide both children atomically and composite
+// them directly into the parent frame backbuffer until the drag ends.
 void Application::beginSplitDragCompositing() {
     if (splitDragCompositing_ || !window_ || settingsPageVisible_ || pageAnimActive_ ||
         settings_.viewMode != ViewMode::Split || !IsWindowVisible(window_) || IsIconic(window_)) {
@@ -4956,8 +5012,6 @@ void Application::beginSplitDragCompositing() {
     }
 }
 
-// 退出分栏拖拽单表面合成模式：在 Acrylic 下先以 alpha=0 门控同步完成子窗最终尺寸首绘再恢复不透明，
-// 并刷新主窗卡片外壳以还原静止分割手柄与干净的 cardBg 底层。
 void Application::endSplitDragCompositing(bool restoreVisibility) {
     if (!splitDragCompositing_) return;
     splitDragCompositing_ = false;
@@ -5011,8 +5065,6 @@ void Application::endSplitDragCompositing(bool restoreVisibility) {
     }
 }
 
-// 在分栏拖拽单表面合成期间将预览与源码直接离屏绘制到主窗口的 mainBuffer_，
-// 使工作区卡片、双栏内容与分割线在单次 BitBlt 中帧同步呈现。
 void Application::paintCompositedWorkspacePanes(HDC dc, const RECT& dirty) {
     if (!splitDragCompositing_ || capturingPageSnap_ || !window_ || !dc) return;
 
@@ -5062,14 +5114,10 @@ void Application::paintCompositedWorkspacePanes(HDC dc, const RECT& dirty) {
         }
     }
     if (blittedAny) {
-        // 确保 GDI BitBlt 写入 mainBuffer_ DIB 内存全部刷新后再由 GDI+ 叠加绘制分割线与滚动条
         GdiFlush();
     }
 }
 
-// 根据当前视图模式与 splitRatio_ 布局合并后的工作区卡片及子窗口，
-// 双栏模式共享同一圆角区域并以中间实线分割（开启限制行宽时锁定 50/50 且不可拖拽），
-// 使用 DeferWindowPos 原子移动并在仅更新工作区时做局部无缝重绘。
 void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
     if (!window_ || settingsPageVisible_) return;
     const int dpi = px::windowDpi(window_);
@@ -5098,7 +5146,6 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
             settings_.previewPosition, splitRatio_, settings_.limitLineWidth);
         const int leftW = std::clamp(static_cast<int>(std::lround(avail * leftPaneRatio)), minPane, maxPane);
         const int splitX = workLeft_ + leftW;
-        // 双栏共享同一卡片区域：按 previewPosition 决定预览与语法编辑的左右顺序，中间以实线分割
         const RECT leftPaneRect{workLeft_, cardsTop_, splitX, cardsTop_ + cardH};
         const RECT rightPaneRect{splitX + dividerW, cardsTop_, workRight_, cardsTop_ + cardH};
         if (previewOnLeft) {
@@ -5196,8 +5243,6 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
     }
 
     if (moveEditor || movePreview) {
-        // 批量调整子窗口期间屏蔽同步滚动回环，防止 Scintilla WM_SIZE 触发额外的一次预览重绘；
-        // 仅在 EndDeferWindowPos 或回退 SetWindowPos 实际成功后才更新几何缓存，避免失败后永久跳过定位。
         const bool prevSyncing = syncingScroll_;
         syncingScroll_ = true;
         const bool suppressChildRedraw = paneRevealPending_ || splitDragCompositing_;
@@ -5286,7 +5331,6 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
             return;
         }
         if (splitDragCompositing_) {
-            // 拖拽分栏单表面原子合成：一次性在 mainBuffer_ 中绘制卡片、双栏与分割线并单次 BitBlt 上屏
             InvalidateRect(window_, &workspaceCardRect_, FALSE);
             UpdateWindow(window_);
         } else if (oldDividerRect.right > oldDividerRect.left && splitDividerRect_.right > splitDividerRect_.left) {
@@ -5300,7 +5344,6 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
             RECT hdrStrip{workLeft_, cardsTop_, workRight_, cardsTop_ + hdrH + px::dpiScale(6, dpi)};
             InvalidateRect(window_, &seam, FALSE);
             InvalidateRect(window_, &hdrStrip, FALSE);
-            // 非拖拽分栏跳变（如双击恢复 50/50）：确保双栏完整重绘（含编辑器非客户区），再同步刷新父窗
             if (showPreview && preview_) {
                 RedrawWindow(preview_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
             }
@@ -5315,7 +5358,10 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
     }
 }
 
-// 计算底部居中 Toast 浮层顶部 client Y：底部停靠悬浮栏时自动上移到展开胶囊上方，避免与收起/展开悬浮栏重叠
+// ----------------------------------------------------------------------------
+// [SECTION:MAIN_PAINT_AND_CHROME] Main frame, browser tabs, caption buttons, cards, and scrollbars
+// ----------------------------------------------------------------------------
+
 int Application::toastTopClientY(int dpi) const {
     int anchorBottom = bodyBottom_ - px::dpiScale(18, dpi);
     if (settings_.railPosition == RailPosition::Bottom && railExpandedRect_.bottom > railExpandedRect_.top) {
@@ -5325,7 +5371,6 @@ int Application::toastTopClientY(int dpi) const {
     return std::max(cardsTop_ + px::dpiScale(8, dpi), anchorBottom - toastH_);
 }
 
-// 计算底部居中 Toast 浮层尺寸与屏幕坐标（Win10 降级使用圆角 HRGN 裁剪）
 void Application::repositionToast(bool updateSizeAndRegion) {
     if (!toastVisible_ || !toast_ || !window_ || IsIconic(window_)) return;
     RECT rc{};
@@ -5342,7 +5387,6 @@ void Application::repositionToast(bool updateSizeAndRegion) {
         POINT pt{workLeft_ + (workW - toastW_) / 2, toastTopClientY(dpi)};
         ClientToScreen(window_, &pt);
         SetWindowPos(toast_, HWND_TOP, pt.x, pt.y, toastW_, toastH_, SWP_NOACTIVATE);
-        // On Windows 11, let native DWMWCP_ROUND render smooth AA corners & drop shadow without jagged HRGN clipping.
         if (!toastUsesDwmRound_) {
             const int diam = px::dpiScale(static_cast<int>(apple::kWin11DwmRadiusDp * 2.0f), dpi);
             HRGN rgn = CreateRoundRectRgn(0, 0, toastW_ + 1, toastH_ + 1, diam, diam);
@@ -5362,7 +5406,6 @@ void Application::moveToastOnly() {
     SetWindowPos(toast_, nullptr, pt.x, pt.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-// 返回顶栏窗口控制按钮的有效命中矩形：最大化时向上外延至屏幕顶边（关闭按钮并向右延至屏幕右上角），符合费茨定律。
 RECT Application::windowControlHitRect(UINT id) const {
     RECT r{};
     if (id == ID_WIN_MIN) r = winMinRect_;
@@ -5381,7 +5424,24 @@ RECT Application::windowControlHitRect(UINT id) const {
     return r;
 }
 
-// 主窗口客户区交互元素命中测试（返回控件命令 ID，未命中返回 0）
+void Application::showWindowControlMenu(int screenX, int screenY) {
+    if (!window_) return;
+    const bool zoomed = IsZoomed(window_) != FALSE;
+    const std::wstring maxLbl = zoomed
+        ? tr(L"\u8FD8\u539F", L"Restore")
+        : tr(L"\u6700\u5927\u5316", L"Maximize");
+    const std::wstring minLbl = tr(L"\u6700\u5C0F\u5316", L"Minimize");
+    const std::wstring closeLbl = tr(L"\u5173\u95ED", L"Close");
+    const std::vector<PixelMenuItem> items = {
+        {ID_WIN_MAX, maxLbl, {}, true, zoomed ? px::Icon::Restore : px::Icon::Maximize},
+        {ID_WIN_MIN, minLbl, {}, true, px::Icon::Minimize},
+        {0, {}, {}, false, px::Icon::None},
+        {ID_WIN_CLOSE, closeLbl, L"Alt+F4", true, px::Icon::Close},
+    };
+    const UINT cmd = showPixelMenu(window_, instance_, palette_, screenX, screenY, items);
+    if (cmd != 0) handleCommand(cmd);
+}
+
 int Application::hitTestMainId(int x, int y) const {
     if (ptIn(windowControlHitRect(ID_WIN_CLOSE), x, y)) return ID_WIN_CLOSE;
     if (ptIn(windowControlHitRect(ID_WIN_MAX), x, y)) return ID_WIN_MAX;
@@ -5443,12 +5503,6 @@ void Application::invalidateSplitHandle() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 主界面各区域自绘（背景、侧边浮动岛、顶栏多标签条、格式工具栏、工作区卡片）
-// ---------------------------------------------------------------------------
-
-// 主窗口绘制总入口：页面转场时由统一离屏快照将顶栏标签条与编辑区作为整体同步淡入淡出，
-// 非转场时按脏矩形绘制工作区卡片与顶栏标签条，最后始终绘制固定于右上角的窗口控制按钮。
 void Application::paintMain(HDC dc, const RECT& client, const RECT& dirty) {
     const int dpi = px::windowDpi(window_);
     paintWindowBackdrop(dc, dirty);
@@ -5481,10 +5535,6 @@ void Application::paintMain(HDC dc, const RECT& client, const RECT& dirty) {
     }
 }
 
-// 绘制单个浏览器风格标签页：统一采用 Apple 连续曲率圆角（Squircle）并严格遵循同心圆法则：
-// 激活态顶部 11dp（紧凑 9dp）+ 底部外扩 9dp（紧凑 7dp）连续曲率凹弧无缝衔接工作区卡片；
-// 未激活悬停胶囊统一内缩 3dp（紧凑 2dp）得 8dp（紧凑 7dp）同心圆角，关闭按钮内缩 7dp（紧凑 6dp）得 4dp（紧凑 3dp）同心圆角；
-// 支持 openProgress 驱动的新建展开/平滑过渡动画。
 void Application::paintSingleTab(HDC dc, int index, const RECT& rect, const RECT& closeRect,
     bool isActive, bool isDragged, int dpi, float openProgress) {
     if (index < 0 || index >= static_cast<int>(tabs_.size())) return;
@@ -5521,7 +5571,6 @@ void Application::paintSingleTab(HDC dc, int index, const RECT& rect, const RECT
 
     const COLORREF activeBg = palette_.tabActiveBg;
     if (isActive) {
-        // Scale concave feet gracefully while tab is expanding from narrow widths so corners stay distortion-free
         const float footWidthGate = std::clamp(
             (static_cast<float>(w) - topR) / std::max(1.0f, topR * 2.0f), 0.0f, 1.0f);
         const float effFootR = footR * footWidthGate;
@@ -5549,7 +5598,6 @@ void Application::paintSingleTab(HDC dc, int index, const RECT& rect, const RECT
         }
         px::drawBrowserTab(dc, rect, topR, effFootR, activeBg, rimCol, rimAlpha, 1.0f, bridgePx, bgAlpha);
     } else if (tabPressed || tabHovered) {
-        // 严格对齐顶栏 ∨ / + 按钮的垂直区间 [rect.top + tabInsetV, rect.bottom - tabInsetV]，与激活标签共享同一水平中轴
         RECT pillRect{rect.left, rect.top + tabInsetV, rect.right, rect.bottom - tabInsetV};
         if (pillRect.right > pillRect.left + 4 && pillRect.bottom > pillRect.top + 4) {
             if (acrylicBackdrop_) {
@@ -5636,7 +5684,6 @@ void Application::paintSingleTab(HDC dc, int index, const RECT& rect, const RECT
     }
 }
 
-// 绘制正在关闭收缩中的幽灵标签槽位（柔和淡出并保持标签内容不挤压重排）
 void Application::paintClosingTab(HDC dc, const ClosingTabAnim& anim, int dpi) {
     const RECT& rect = anim.rect;
     const int w = static_cast<int>(rect.right - rect.left);
@@ -5692,14 +5739,11 @@ void Application::paintClosingTab(HDC dc, const ClosingTabAnim& anim, int dpi) {
     }
 }
 
-// 仅绘制编辑视图归属的顶栏标签条（左侧下拉按钮 ∨、左右滚动按钮、多标签页、新建按钮 +）；
-// 该区域会被纳入编辑页离屏快照，使编辑 <-> 设置切换时标签栏与编辑区作为完整整体同步消失/出现。
 void Application::paintTopTabStrip(HDC dc, int dpi) {
     const COLORREF stripFgMuted = acrylicBackdrop_
         ? blendColor(palette_.onSurfaceVariant, palette_.onSurface, 0.35f)
         : palette_.onSurfaceVariant;
 
-    // Unified Apple Squircle & concentric corner tokens for the entire top bar
     const float topTabR = px::dpiScaleF(ultraCompactTopBar_ ? apple::kTabCompactRadiusDp : apple::kTabRadiusDp, dpi);
     const int tabInsetPad = px::dpiScale(ultraCompactTopBar_ ? apple::kTabCompactInsetPadDp : apple::kTabInsetPadDp, dpi);
     const float barControlR = apple::concentricRadius(topTabR, static_cast<float>(tabInsetPad),
@@ -5728,9 +5772,6 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
         px::drawIcon(dc, centeredSquareRect(r, px::dpiScale(15, dpi)), icon, fg, 1.8f, fgAlpha);
     };
 
-    // 1. Clipped Multi-Tab Viewport (expanded laterally so active tab's outward continuous concave feet render intact,
-    //    and extended 4px downward so active tab seamlessly bridges over the workspace card's top border).
-    //    在非溢出状态下，∨ / + 按钮与激活标签共轴居中并保留底部留白，仅裁剪到顶栏边界即可完整呈现底部外翻凹弧。
     const RECT& vp = tabBarLayout_.viewportRect;
     if (vp.right > vp.left && vp.bottom > vp.top && (!tabBarLayout_.tabs.empty() || !closingTabs_.empty())) {
         const float footR = px::dpiScaleF(ultraCompactTopBar_ ? apple::kTabCompactFootRadiusDp : apple::kTabFootRadiusDp, dpi);
@@ -5753,7 +5794,6 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
         const int tabCount = static_cast<int>(tabBarLayout_.tabs.size());
         const int draggedIdx = (draggingTab_ && dragTabIndex_ >= 0 && dragTabIndex_ < tabCount) ? dragTabIndex_ : -1;
 
-        // Subtle vertical dividers between adjacent inactive, non-hovered tabs (centered with top-bar icons & tab text)
         const int sepH = px::dpiScale(16, dpi);
         const int sepTop = vp.top + (static_cast<int>(vp.bottom - vp.top) - sepH) / 2;
         const COLORREF sepSolidCol = blendColor(palette_.canvasBg, palette_.outlineVariant, 0.85f);
@@ -5778,13 +5818,11 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
             }
         }
 
-        // Draw closing ghost tabs behind surviving active tab
         for (const auto& closing : closingTabs_) {
             if (closing.rect.right <= vp.left || closing.rect.left >= vp.right) continue;
             paintClosingTab(dc, closing, dpi);
         }
 
-        // Draw inactive tabs first so active tab's outward concave feet render cleanly above neighbors
         for (int i = 0; i < tabCount; ++i) {
             if (i == activeTab_ || i == draggedIdx) continue;
             const auto& slot = tabBarLayout_.tabs[static_cast<size_t>(i)];
@@ -5793,7 +5831,6 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
             paintSingleTab(dc, i, slot.rect, slot.closeRect, false, false, dpi, openP);
         }
 
-        // Draw active non-dragged tab on top of inactive neighbors
         if (activeTab_ >= 0 && activeTab_ < tabCount && activeTab_ != draggedIdx) {
             const auto& slot = tabBarLayout_.tabs[static_cast<size_t>(activeTab_)];
             if (slot.rect.right > clipLeft && slot.rect.left < clipRight) {
@@ -5802,7 +5839,6 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
             }
         }
 
-        // Draw the actively dragged tab floating on top at its clamped cursor-tracked X
         if (draggedIdx >= 0) {
             const auto& slot = tabBarLayout_.tabs[static_cast<size_t>(draggedIdx)];
             const int dragW = slot.width;
@@ -5818,8 +5854,6 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
         }
     }
 
-    // 2. Leading Dropdown Button ('v'), Overflow Scroll Buttons (< / >), and New Tab Button (+)
-    //    在标签视口之后绘制，确保紧凑模式下圆角按钮边缘锐利不被底部凹弧抗锯齿边缘侵入。
     if (tabBarLayout_.dropdownBtnRect.right > tabBarLayout_.dropdownBtnRect.left) {
         const RECT& dr = tabBarLayout_.dropdownBtnRect;
         const bool hov = hoveredTabHit_.part == TabHitPart::DropdownButton;
@@ -5863,14 +5897,10 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
     }
 }
 
-// 绘制固定于无边框顶栏右上角的 Win11 贴边铺满窗口控制按钮（最小化 / 最大化还原 / 关闭）：
-// 按钮与窗口顶边、右边、下缘及相互之间保持 0 空隙直角无缝铺满（右上窗口圆角由 Win11 DWM 自然裁切），
-// 关闭按钮悬停/按压铺满标准警示红底白叉。
 void Application::paintWindowControls(HDC dc, int dpi) {
-    const COLORREF restingFg = acrylicBackdrop_
-        ? blendColor(palette_.onSurfaceVariant, palette_.onSurface, 0.35f)
-        : palette_.onSurfaceVariant;
-    const BYTE restingAlpha = windowActive_ ? static_cast<BYTE>(255) : static_cast<BYTE>(155);
+    const COLORREF restingFg = blendColor(palette_.onSurfaceVariant, palette_.onSurface,
+        acrylicBackdrop_ ? 0.72f : 0.55f);
+    const BYTE restingAlpha = windowActive_ ? static_cast<BYTE>(245) : static_cast<BYTE>(135);
     const int iconSz = px::dpiScale(ultraCompactTopBar_ ? 16 : 18, dpi);
 
     auto drawWinBtn = [&](const RECT& r, UINT id, px::Icon icon, bool danger) {
@@ -5905,7 +5935,7 @@ void Application::paintWindowControls(HDC dc, int dpi) {
                 fgAlpha = 255;
             }
         }
-        px::drawIcon(dc, centeredSquareRect(r, iconSz), icon, fg, 1.55f, fgAlpha);
+        px::drawIcon(dc, centeredSquareRect(r, iconSz), icon, fg, 1.5f, fgAlpha);
     };
 
     const bool zoomed = window_ && IsZoomed(window_);
@@ -5914,14 +5944,10 @@ void Application::paintWindowControls(HDC dc, int dpi) {
     drawWinBtn(winCloseRect_, ID_WIN_CLOSE, px::Icon::Close, true);
 }
 
-// 绘制一体化无边框顶栏中的多标签条（窗口三键由 paintWindowControls 在最顶层独立绘制）
 void Application::paintTopBar(HDC dc, int dpi) {
     paintTopTabStrip(dc, dpi);
 }
 
-// 绘制编辑器头部占满宽度的宽松 Markdown 格式工具栏：
-// 展开与回收均以单一连续抽屉容器在「语法 ▸」芯片与完整格式条之间平滑插值并统一裁切，
-// 收起开关（‹）、分组竖线与所有格式按钮作为同一刚体同步滑移与淡入淡出，彻底避免视觉割裂或叠影。
 void Application::paintSyntaxBar(HDC dc, int dpi) {
     if (syntaxHeaderRect_.right <= syntaxHeaderRect_.left || syntaxHeaderRect_.bottom <= syntaxHeaderRect_.top) return;
 
@@ -5941,10 +5967,9 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
         return c * c * (3.0 - 2.0 * c);
     };
 
-    const float btnR = px::dpiScaleF(apple::kButtonRadiusDp, dpi); // 14dp card - 6dp inset = 8dp concentric squircle
+    const float btnR = px::dpiScaleF(apple::kButtonRadiusDp, dpi);
     const float badgeR = px::dpiScaleF(apple::kChipRadiusDp, dpi);
 
-    // 1. 单一连续抽屉容器几何（在收起态芯片与展开态完整工具条之间平滑插值）
     const int drawerL = static_cast<int>(std::lround(collapsedRc.left + (expandedRc.left - collapsedRc.left) * animT));
     const int drawerT = static_cast<int>(std::lround(collapsedRc.top + (expandedRc.top - collapsedRc.top) * animT));
     const int drawerR = static_cast<int>(std::lround(collapsedRc.right + (expandedRc.right - collapsedRc.right) * animT));
@@ -5952,7 +5977,6 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
     const RECT drawerRc{drawerL, drawerT, std::max(drawerL + 1, drawerR), std::max(drawerT + 1, drawerB)};
     const float drawerRadius = static_cast<float>(badgeR + (btnR - badgeR) * animT);
 
-    // 2. 抽屉背景胶囊：收起态为完整「语法 ▸」芯片底色，展开过程中随容器拉宽柔和过渡为浅中性托盘并无痕融入顶栏
     const double capsuleFade = std::pow(1.0 - animT, 1.35);
     const BYTE capsuleAlpha = static_cast<BYTE>(std::lround(std::clamp(capsuleFade, 0.0, 1.0) * 255.0));
     if (capsuleAlpha > 1) {
@@ -5969,7 +5993,6 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
         px::fillRoundRectAlpha(dc, drawerRc, drawerRadius, capsuleBg, capsuleAlpha);
     }
 
-    // 3. 全局唯一水平抽屉裁切：所有内容严格在连续抽屉边界内呈现，绝不在中段切割出两半
     const RECT clipRc{
         std::max(static_cast<int>(syntaxHeaderRect_.left), static_cast<int>(drawerRc.left)),
         syntaxHeaderRect_.top,
@@ -5979,7 +6002,6 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
     if (clipRc.right <= clipRc.left || clipRc.bottom <= clipRc.top) return;
     px::ScopedClip drawerClip(dc, clipRc);
 
-    // 4. 收起态芯片内容（「语法 ▸」）：仅在抽屉接近闭合段显现，与抽屉同向轻柔滑入/滑出，避免与展开态图标叠影
     const double chipVis = smoothstep(1.0 - animT / 0.42);
     const BYTE chipAlpha = static_cast<BYTE>(std::lround(chipVis * 255.0));
     if (chipAlpha > 2) {
@@ -6010,8 +6032,6 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
         }
     }
 
-    // 5. 展开态整条格式工具栏（收起按钮 ‹ + 所有分组竖线 + 全部格式图标 + 溢出按钮 …）：
-    //    作为同一刚体共享完全一致的平移量与透明度曲线，在抽屉边界内整体滑收/滑出
     const double barVis = smoothstep((animT - 0.24) / 0.68);
     const BYTE barAlpha = static_cast<BYTE>(std::lround(barVis * 255.0));
     if (barAlpha <= 2) return;
@@ -6028,7 +6048,6 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
     const COLORREF hoverFill = blendColor(palette_.cardBg, palette_.onSurface,
         palette_.dark ? 0.11f : 0.075f);
 
-    // 5a. 左侧收起开关（‹）：随整个格式栏刚体同步滑移，不再原地滞留造成“分两半”感
     if (syntaxExpandedToggleRect_.right > syntaxExpandedToggleRect_.left &&
         syntaxExpandedToggleRect_.bottom > syntaxExpandedToggleRect_.top) {
         RECT trc = syntaxExpandedToggleRect_;
@@ -6045,7 +6064,6 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
         px::drawIcon(dc, centeredSquareRect(trc, px::dpiScale(15, dpi)), px::Icon::ChevronLeft, fg, 1.8f, barAlpha);
     }
 
-    // 5b. 分组细竖线（与所有图标严格同速、同透明度曲线淡入淡出）
     const int hdrH = static_cast<int>(syntaxHeaderRect_.bottom - syntaxHeaderRect_.top);
     const int divH = std::min(std::max(px::dpiScale(12, dpi), hdrH - px::dpiScale(24, dpi)), px::dpiScale(18, dpi));
     const int divTop = syntaxHeaderRect_.top + (hdrH - divH) / 2;
@@ -6060,7 +6078,6 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
         }
     }
 
-    // 5c. 34×34dp 宽松格式化大图标按钮（18dp 光学校准矢量图标）
     const int targetIconSz = px::dpiScale(18, dpi);
     for (const auto& item : syntaxHitItems_) {
         RECT drawRc = item.rect;
@@ -6080,7 +6097,6 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
         px::drawIcon(dc, centeredSquareRect(drawRc, iconSz), item.icon, fg, 1.85f, barAlpha);
     }
 
-    // 5d. 窄屏溢出「…」更多按钮（点击展开带图标与快捷键提示的分组菜单）
     if (syntaxOverflowRect_.right > syntaxOverflowRect_.left && syntaxOverflowRect_.bottom > syntaxOverflowRect_.top) {
         RECT moreRc = syntaxOverflowRect_;
         if (barSlideX != 0) OffsetRect(&moreRc, barSlideX, 0);
@@ -6100,12 +6116,10 @@ void Application::paintSyntaxBar(HDC dc, int dpi) {
     }
 }
 
-// 绘制合并后的单一工作区圆角卡片外壳（顶栏含预览徽章与宽松格式工具栏，双栏中间以实线分割，预览与语法区右侧各自绘无底框浮现滚动条）
 void Application::paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty) {
     if (workspaceCardRect_.right <= workspaceCardRect_.left || workspaceCardRect_.bottom <= workspaceCardRect_.top) return;
     if (!rectsIntersect(dirty, workspaceCardRect_)) return;
 
-    // Classic macOS pane card (14dp) + vertically centered 28dp preview badge matching collapsed syntax badge
     const float cardR = px::dpiScaleF(apple::kWorkspaceCardRadiusDp, dpi);
     const int hdrH = px::dpiScale(kCardHeaderH, dpi);
     const int hdrPad = px::dpiScale(apple::kCardHeaderPadDp, dpi);
@@ -6160,7 +6174,6 @@ void Application::paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty) {
         paintCompositedWorkspacePanes(dc, dirty);
     }
 
-    // 中间实线分割（开启限制行宽时为静态细实线；关闭限制行宽时在正文区垂直居中绘制常驻圆角加粗短条以暗示可拖拽，悬停/拖拽时高亮并微幅加宽）
     if (settings_.viewMode == ViewMode::Split && splitDividerRect_.right > splitDividerRect_.left) {
         const bool draggable = !settings_.limitLineWidth;
         const bool active = draggable && (draggingSplit_ || splitHovered_);
@@ -6208,7 +6221,6 @@ void Application::paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty) {
         }
     }
 
-    // 预览与语法双栏各自的无底框自动淡出比例滚动条（仅绘胶囊滑块，无灰色轨道方框）
     if (previewScroll_.canScroll && rectsIntersect(dirty, previewScroll_.trackRect)) {
         paintPaneScrollbar(dc, previewScroll_, dpi);
     }
@@ -6243,11 +6255,10 @@ void Application::paintPaneScrollbar(HDC dc, const PaneScrollbarState& sb, int d
     px::fillRoundRect(dc, pill, thumbR, thumbCol);
 }
 
-// ---------------------------------------------------------------------------
-// Pixel Settings Page (MoyingPixelSettings)
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:SETTINGS_LAYOUT_AND_PAINT] Settings root/palette/fonts/hotkeys layout and rendering
+// ----------------------------------------------------------------------------
 
-// 计算设置页根页及各子页（配色 / 字体 / 快捷键）卡片、控件与悬浮滚动条布局，并更新命中表
 void Application::layoutSettings(const RECT& client) {
     const int dpi = px::windowDpi(settingsPage_ ? settingsPage_ : window_);
     const int W = client.right;
@@ -6331,35 +6342,29 @@ void Application::layoutSettings(const RECT& client) {
     int y = -settingsScrollY_;
 
     if (settingsSubPage_ == SettingsSubPage::Root) {
-        y += px::dpiScale(38, dpi) + cardGap; // Page headline ("设置" / "Settings") + unified panel gap
+        y += px::dpiScale(38, dpi) + cardGap;
 
-        // Card 1: Theme, Language, Color, Font & Font Size
         const int card1Top = y;
         const int rowGap = px::dpiScale(2, dpi);
         const int segW = std::min(px::dpiScale(236, dpi), std::max(px::dpiScale(164, dpi), colW - px::dpiScale(120, dpi)));
         const int segH = px::dpiScale(34, dpi);
 
-        // Row 1: Theme Mode (主题)
         const int row1Y = card1Top + rowInset;
         settingsThemeSegRect_ = RECT{colR - cardPad - segW, row1Y + (rowH - segH) / 2,
             colR - cardPad, row1Y + (rowH - segH) / 2 + segH};
         settingsThemeSegItems_ = px::computeSegmentRects(settingsThemeSegRect_, 3);
 
-        // Row 2: Language (语言 — 跟随系统 / 中文 / 英文)
         const int row2Y = row1Y + rowH + rowGap;
         settingsLangSegRect_ = RECT{colR - cardPad - segW, row2Y + (rowH - segH) / 2,
             colR - cardPad, row2Y + (rowH - segH) / 2 + segH};
         settingsLangSegItems_ = px::computeSegmentRects(settingsLangSegRect_, 3);
 
-        // Row 3: Color (配色 — navigation entry into Palette sub-page)
         const int row3Y = row2Y + rowH + rowGap;
         settingsPaletteEntryRowRect_ = RECT{colL + rowInset, row3Y, colR - rowInset, row3Y + rowH};
 
-        // Row 4: Font (字体 — navigation entry into Fonts sub-page)
         const int row4Y = row3Y + rowH + rowGap;
         settingsFontsEntryRowRect_ = RECT{colL + rowInset, row4Y, colR - rowInset, row4Y + rowH};
 
-        // Row 5: Font Size Stepper (字号)
         const int row5Y = row4Y + rowH + rowGap;
         const int stepSz = px::dpiScale(34, dpi);
         const int stepY = row5Y + (rowH - stepSz) / 2;
@@ -6376,7 +6381,6 @@ void Application::layoutSettings(const RECT& client) {
         settingsRow5Y_ = row5Y;
         y = card1Top + card1H + cardGap;
 
-        // Card 2: Switches (uniform 8dp inset on all 4 sides -> concentric 8dp hover row inside 16dp card)
         const int card2Top = y;
         const int swW = px::dpiScale(52, dpi);
         const int swH = px::dpiScale(32, dpi);
@@ -6399,7 +6403,6 @@ void Application::layoutSettings(const RECT& client) {
         settingsCard2Rect_ = RECT{colL, card2Top, colR, card2Top + card2H};
         y = card2Top + card2H + cardGap;
 
-        // Position Card: "预览"模块位置 (居左 / 居右) + "悬浮栏"位置 (居左 / 居右 / 底部)
         const int previewPosCardTop = y;
         const int previewPosRowY = previewPosCardTop + rowInset;
         const int posSegW = std::min(px::dpiScale(160, dpi),
@@ -6421,7 +6424,6 @@ void Application::layoutSettings(const RECT& client) {
         settingsPreviewPosCardRect_ = RECT{colL, previewPosCardTop, colR, previewPosCardTop + previewPosCardH};
         y = previewPosCardTop + previewPosCardH + cardGap;
 
-        // Card 3: Hotkeys (single-row navigation entry into Hotkeys sub-page)
         const int card3Top = y;
         const int entryRowY = card3Top + rowInset;
         settingsHotkeysEntryRowRect_ = RECT{colL + rowInset, entryRowY, colR - rowInset, entryRowY + rowH};
@@ -6469,7 +6471,6 @@ void Application::layoutSettings(const RECT& client) {
         }
         settingsHits_.push_back({ID_SETTINGS_OPEN_HOTKEYS, settingsHotkeysEntryRowRect_});
     } else if (settingsSubPage_ == SettingsSubPage::Palette) {
-        // Sub-page: Color (配色)
         const int hdrTop = y;
         const int hdrH = px::dpiScale(38, dpi);
         const int backSz = px::dpiScale(32, dpi);
@@ -6494,7 +6495,6 @@ void Application::layoutSettings(const RECT& client) {
         settingsSubTitleRect_ = RECT{titleL, hdrTop, std::max(titleL, titleR), hdrTop + hdrH};
         y = hdrTop + hdrH + cardGap;
 
-        // Preset Gallery Card (responsive 4 / 3 / 2-column continuous-corner swatch tiles)
         const int galleryTop = y;
         const int gridPad = px::dpiScale(wDp < 540 ? 12 : 16, dpi);
         const int tileGap = px::dpiScale(wDp < 540 ? 8 : 12, dpi);
@@ -6523,7 +6523,6 @@ void Application::layoutSettings(const RECT& client) {
         settingsCard3Rect_ = RECT{colL, galleryTop, colR, galleryTop + galleryH};
         y = galleryTop + galleryH + cardGap;
 
-        // Live Material You Tonal Preview Card
         const int previewCardH = px::dpiScale(112, dpi);
         settingsPalettePreviewCardRect_ = RECT{colL, y, colR, y + previewCardH};
         settingsContentH_ = (y + settingsScrollY_) + previewCardH + cardGap;
@@ -6537,8 +6536,8 @@ void Application::layoutSettings(const RECT& client) {
             }
         }
     } else if (settingsSubPage_ == SettingsSubPage::Fonts) {
-        // Sub-page: Font (字体)
-        const auto& catalog = cachedSystemFonts();
+        const auto catalogPtr = cachedSystemFonts();
+        const auto& catalog = *catalogPtr;
         const int hdrTop = y;
         const int hdrH = px::dpiScale(38, dpi);
         const int backSz = px::dpiScale(32, dpi);
@@ -6556,7 +6555,6 @@ void Application::layoutSettings(const RECT& client) {
         settingsSubTitleRect_ = RECT{titleL, hdrTop, std::max(titleL, titleR), hdrTop + hdrH};
         y = hdrTop + hdrH + cardGap;
 
-        // Card 1: Live Mixed-Typography Preview (Direct2D / DirectWrite, headerless concentric inset)
         const int prevTop = y;
         const int prevCanvasH = px::dpiScale(132, dpi);
         settingsFontPreviewCanvasRect_ = RECT{
@@ -6569,7 +6567,6 @@ void Application::layoutSettings(const RECT& client) {
         settingsFontPreviewCardRect_ = RECT{colL, prevTop, colR, prevTop + prevCardH};
         y = prevTop + prevCardH + cardGap;
 
-        // Card 2: Category Segmented Switcher + Installed System Font List
         const int listCardTop = y;
         const int segTop = listCardTop + px::dpiScale(wDp < 540 ? 12 : 16, dpi);
         const int catSegH = px::dpiScale(34, dpi);
@@ -6639,7 +6636,6 @@ void Application::layoutSettings(const RECT& client) {
         const int fRowGap = px::dpiScale(2, dpi);
         fontRows_.reserve(catFonts.size() + 1);
 
-        // Row 0: Follow System Default
         {
             FontListRowLayout defRow{};
             defRow.familyName.clear();
@@ -6698,7 +6694,6 @@ void Application::layoutSettings(const RECT& client) {
             settingsHits_.push_back({fr.id, fr.rowRect});
         }
     } else {
-        // Sub-page: Shortcuts (快捷键)
         if (hotkeyFilter_ == HotkeyFilter::Customized && customCount == 0) {
             hotkeyFilter_ = HotkeyFilter::FileAndTabs;
         }
@@ -6739,7 +6734,6 @@ void Application::layoutSettings(const RECT& client) {
 
         const int card3Top = y;
 
-        // Category filter segmented control (matches Theme Mode segmented control height, radii & proportions)
         auto pushFilter = [&](HotkeyFilter f, std::wstring lbl) {
             hotkeyFilterChips_.push_back({f, static_cast<UINT>(ID_HK_FILTER_BASE + static_cast<int>(f)), std::move(lbl), RECT{}});
         };
@@ -6805,7 +6799,6 @@ void Application::layoutSettings(const RECT& client) {
             hkFilterAnimFromIndex_ = std::clamp(hkFilterAnimFromIndex_, 0, maxIdx);
         }
 
-        // Filtered hotkey command rows
         int listY = fy + hkSegH + px::dpiScale(12, dpi);
 
         const bool showGroups = (hotkeyFilter_ == HotkeyFilter::Customized || hotkeyFilter_ == HotkeyFilter::Conflicts);
@@ -6936,7 +6929,6 @@ void Application::layoutSettings(const RECT& client) {
 
     if (dc) ReleaseDC(dcWnd, dc);
 
-    // Overlay vertical scrollbar geometry
     const int maxScroll = std::max(0, settingsContentH_ - H);
     if (maxScroll > 0 && H > px::dpiScale(48, dpi)) {
         const int trackTop = px::dpiScale(8, dpi);
@@ -6959,7 +6951,6 @@ void Application::layoutSettings(const RECT& client) {
     settingsLayoutValid_ = true;
 }
 
-// 设置页视口内交互项命中测试
 int Application::hitTestSettingsId(int x, int y) const {
     for (const auto& h : settingsHits_) {
         if (ptIn(h.rect, x, y)) return static_cast<int>(h.id);
@@ -6989,7 +6980,6 @@ void Application::invalidateSettingsId(int id) {
     }
 }
 
-// 绘制设置页当前页面（根页卡片 / 配色预览图库 / 字体实时预览与列表 / 快捷键筛选与按键帽）及悬浮滚动条
 void Application::paintSettings(HDC dc, const RECT& client) {
     const int dpi = px::windowDpi(settingsPage_ ? settingsPage_ : window_);
     paintWindowBackdrop(dc, client);
@@ -7059,15 +7049,12 @@ void Application::paintSettings(HDC dc, const RECT& client) {
     };
 
     if (settingsSubPage_ == SettingsSubPage::Root) {
-        // Page Headline ("设置" / "Settings")
         const int titleY = -settingsScrollY_;
         px::drawText(dc, RECT{colL + px::dpiScale(4, dpi), titleY, colR, titleY + px::dpiScale(36, dpi)},
             tr(L"\u8BBE\u7F6E", L"Settings"), palette_.onSurface, displayFont_, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-        // --- Card 1 ---
         px::drawCard(dc, settingsCard1Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
 
-        // Row 1: Theme Mode
         drawRowLabel(settingsRow1Y_, rowH, settingsThemeSegRect_.left - px::dpiScale(12, dpi),
             tr(L"\u4E3B\u9898", L"Theme"));
         {
@@ -7088,7 +7075,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
 
         drawRowDivider(settingsRow2Y_ - 1);
 
-        // Row 2: Language (语言 — 跟随系统 / 中文 / 英文)
         drawRowLabel(settingsRow2Y_, rowH, settingsLangSegRect_.left - px::dpiScale(12, dpi),
             tr(L"\u8BED\u8A00", L"Language"));
         {
@@ -7109,7 +7095,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
 
         drawRowDivider(settingsRow3Y_ - 1);
 
-        // Row 3: Color (配色 — navigation entry into Palette sub-page)
         {
             const bool hov = settingsHoverId_ == static_cast<int>(ID_SETTINGS_OPEN_PALETTE);
             const bool pre = settingsPressId_ == static_cast<int>(ID_SETTINGS_OPEN_PALETTE) && hov;
@@ -7158,7 +7143,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
 
         drawRowDivider(settingsRow4Y_ - 1);
 
-        // Row 4: Font (字体 — navigation entry into Fonts sub-page)
         {
             const bool hov = settingsHoverId_ == static_cast<int>(ID_SETTINGS_OPEN_FONTS);
             const bool pre = settingsPressId_ == static_cast<int>(ID_SETTINGS_OPEN_FONTS) && hov;
@@ -7191,7 +7175,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
 
         drawRowDivider(settingsRow5Y_ - 1);
 
-        // Row 5: Editor Font Size Stepper
         drawRowLabel(settingsRow5Y_, rowH, settingsFontMinusRect_.left - px::dpiScale(12, dpi),
             tr(L"\u5B57\u53F7", L"Font Size"));
 
@@ -7215,7 +7198,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             settingsFontPlusRect_.left, settingsFontMinusRect_.bottom},
             sizeText, palette_.onSurface, uiMediumFont_, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
-        // --- Card 2 ---
         px::drawCard(dc, settingsCard2Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
 
         auto drawSwitchRow = [&](const RECT& rowRect, const RECT& swRect, UINT id,
@@ -7244,7 +7226,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
         drawSwitchRow(settingsLineWidthRowRect_, settingsLineWidthSwitchRect_, ID_LINE_WIDTH_TOGGLE,
             tr(L"\u9650\u5236\u884C\u5BBD", L"Limit Line Width"), settings_.limitLineWidth, lineWidthSwitchAnim_);
 
-        // --- Preview Position Card: "预览"模块位置 ---
         px::drawCard(dc, settingsPreviewPosCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
         drawRowLabel(settingsPreviewPosRowY_, rowH, settingsPreviewPosSegRect_.left - px::dpiScale(12, dpi),
             tr(L"\u201C\u9884\u89C8\u201D\u6A21\u5757\u4F4D\u7F6E", L"Preview Position"));
@@ -7267,7 +7248,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
 
         drawRowDivider(settingsRailPosRowY_ - 1);
 
-        // Row 2: "悬浮栏"位置 (居左 / 居右 / 底部)
         drawRowLabel(settingsRailPosRowY_, rowH, settingsRailPosSegRect_.left - px::dpiScale(12, dpi),
             tr(L"\u201C\u60AC\u6D6E\u680F\u201D\u4F4D\u7F6E", L"Floating Bar"));
         {
@@ -7288,7 +7268,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                 -1.0f, -1, static_cast<float>(railPosAnimPos_), railPosAnimFromIndex_);
         }
 
-        // --- Card 3: Shortcuts (navigation entry into sub-page) ---
         px::drawCard(dc, settingsCard3Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
         {
             const bool hov = settingsHoverId_ == static_cast<int>(ID_SETTINGS_OPEN_HOTKEYS);
@@ -7313,7 +7292,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                 labelRight, tr(L"\u5FEB\u6377\u952E", L"Shortcuts"));
         }
     } else if (settingsSubPage_ == SettingsSubPage::Palette) {
-        // --- Sub-page Header: [<] 配色 [Active Preset Badge] ---
         const auto& presets = accentPresets();
         const size_t activeIdx = std::min(static_cast<size_t>(std::max(0, settings_.accentIndex)), kAccentPresetCount - 1);
         const std::wstring_view activeName = accentPresetName(presets[activeIdx], uiLanguage());
@@ -7331,7 +7309,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             }
         }
 
-        // --- Card 1: Preset Swatch Gallery ---
         px::drawCard(dc, settingsCard3Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
         if (!sysAccentPreviewValid_) {
             sysAccentPreview_ = buildMaterialPalette(readSystemAccent(), false);
@@ -7379,7 +7356,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                 sel ? uiSmallBoldFont_ : uiSmallFont_, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
 
-        // --- Card 2: Live Material You Tonal Preview ---
         if (settingsPalettePreviewCardRect_.bottom >= 0 && settingsPalettePreviewCardRect_.top <= client.bottom) {
             px::drawCard(dc, settingsPalettePreviewCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
             const int innerPad = px::dpiScale(wDp < 540 ? 14 : 20, dpi);
@@ -7421,7 +7397,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             }
         }
     } else if (settingsSubPage_ == SettingsSubPage::Fonts) {
-        // --- Sub-page Header: [<] 字体   [恢复默认] ---
         if (settingsSubTitleRect_.bottom >= 0 && settingsSubTitleRect_.top <= client.bottom) {
             drawSubPageBackButton();
             if (settingsSubTitleRect_.right > settingsSubTitleRect_.left) {
@@ -7456,13 +7431,11 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             }
         }
 
-        // --- Card 1: Live Mixed-Typography Preview (Direct2D / DirectWrite) ---
         if (settingsFontPreviewCardRect_.bottom >= 0 && settingsFontPreviewCardRect_.top <= client.bottom) {
             px::drawCard(dc, settingsFontPreviewCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
             paintFontLivePreview(dc, settingsFontPreviewCanvasRect_, dpi);
         }
 
-        // --- Card 2: Category Segmented Control + Installed System Font List ---
         px::drawCard(dc, settingsFontListCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
 
         if (settingsFontCatSegRect_.bottom >= 0 && settingsFontCatSegRect_.top <= client.bottom) {
@@ -7482,7 +7455,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                 &fontCatSegWeights_);
         }
 
-        // Optional helpful hint on Math tab when only 1 OpenType Math font is installed on Windows
         if (settingsFontMathTipRect_.bottom > settingsFontMathTipRect_.top &&
             settingsFontMathTipRect_.bottom >= 0 && settingsFontMathTipRect_.top <= client.bottom) {
             px::drawText(dc, settingsFontMathTipRect_,
@@ -7526,7 +7498,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
 
             int labelRight = colR - cardPad;
 
-            // Optional dedicated-category pill badge (OpenType Math on Math tab, Dedicated Code on Code tab)
             const wchar_t* tag = nullptr;
             if (!row.familyName.empty()) {
                 if (fontCategory_ == FontCategory::Math && row.isOpenTypeMath) {
@@ -7564,20 +7535,16 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             }
         }
     } else {
-        // --- Sub-page Header: [<] 快捷键 [Badge]   [恢复默认] ---
         if (settingsSubTitleRect_.bottom >= 0 && settingsSubTitleRect_.top <= client.bottom) {
             drawSubPageBackButton();
 
-            // Sub-page title
             if (settingsSubTitleRect_.right > settingsSubTitleRect_.left) {
                 px::drawText(dc, settingsSubTitleRect_, tr(L"\u5FEB\u6377\u952E", L"Shortcuts"),
                     palette_.onSurface, displayFont_, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             }
 
-            // Optional status badge (only when customized or conflicting)
             drawHotkeyStatusBadge(settingsHkStatusBadgeRect_);
 
-            // Reset-all button on right
             if (settingsHkResetAllRect_.right > settingsHkResetAllRect_.left) {
                 const std::wstring_view resetLabel = tr(L"\u6062\u590D\u9ED8\u8BA4", L"Reset Defaults");
                 const bool enabled = customCount > 0;
@@ -7606,10 +7573,8 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             }
         }
 
-        // --- Hotkeys Content Card ---
         px::drawCard(dc, settingsCard3Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
 
-        // Category filter segmented control (exact same Apple concentric style & size as Theme Mode switcher)
         if (settingsHkFilterSegRect_.bottom >= 0 && settingsHkFilterSegRect_.top <= client.bottom &&
             !hotkeyFilterChips_.empty()) {
             std::vector<px::SegmentedItem> filterItems;
@@ -7630,7 +7595,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                 &hotkeyFilterSegWeights_);
         }
 
-        // Category group headers (viewport-culled)
         for (size_t gi = 0; gi < hotkeyGroupHeaders_.size(); ++gi) {
             const auto& gh = hotkeyGroupHeaders_[gi];
             if (gh.rect.bottom < 0 || gh.rect.top > client.bottom) continue;
@@ -7641,7 +7605,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                 palette_.primary, uiCaptionFont_, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         }
 
-        // Hotkey rows (viewport-culled for silky scrolling)
         const int iconDrawSz = px::dpiScale(13, dpi);
         for (size_t ri = 0; ri < hotkeyRows_.size(); ++ri) {
             const auto& row = hotkeyRows_[ri];
@@ -7671,7 +7634,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                     blendColor(palette_.cardBg, palette_.onSurface, 0.04f));
             }
 
-            // Subtle divider below row when followed by another row in the same group
             if (ri + 1 < hotkeyRows_.size()) {
                 const auto* nextSp = HotkeyManager::specFor(hotkeyRows_[ri + 1].action);
                 if (nextSp && nextSp->category == sp->category) {
@@ -7679,7 +7641,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                 }
             }
 
-            // Leftmost right-side control determines label right boundary
             int rightCtrlLeft = row.keycapRect.left;
             if (row.clearRect.right > row.clearRect.left) rightCtrlLeft = std::min(rightCtrlLeft, static_cast<int>(row.clearRect.left));
             if (row.resetRect.right > row.resetRect.left) rightCtrlLeft = std::min(rightCtrlLeft, static_cast<int>(row.resetRect.left));
@@ -7714,7 +7675,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                 }
             }
 
-            // Resolve conflict pill ("保留此项" / "Keep this")
             if (row.resolveRect.right > row.resolveRect.left) {
                 const bool hov = (settingsHoverId_ == idRes);
                 const bool pre = (settingsPressId_ == idRes);
@@ -7727,7 +7687,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                     DT_CENTER | DT_SINGLELINE | DT_VCENTER);
             }
 
-            // Small icon button helper (Reset / Clear)
             auto drawSmallIconBtn = [&](const RECT& r, int btnId, px::Icon icon) {
                 if (r.right <= r.left) return;
                 const bool hov = (settingsHoverId_ == btnId);
@@ -7745,7 +7704,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             drawSmallIconBtn(row.resetRect, idRst, px::Icon::Reset);
             drawSmallIconBtn(row.clearRect, idClr, px::Icon::Close);
 
-            // Keycap / Recorder pill button
             {
                 const KeyChord chord = hotkeys_.chordFor(row.action);
                 const bool hov = (settingsHoverId_ == idRec);
@@ -7803,7 +7761,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
         }
     }
 
-    // Sleek Apple/Pixel overlay vertical scrollbar thumb
     if (settingsScrollThumbRect_.bottom > settingsScrollThumbRect_.top) {
         const float thumbR = static_cast<float>(settingsScrollThumbRect_.right - settingsScrollThumbRect_.left) * 0.5f;
         if (acrylicBackdrop_) {
@@ -7818,7 +7775,6 @@ void Application::paintSettings(HDC dc, const RECT& client) {
     }
 }
 
-// 绘制设置根页与子页之间的离屏快照滑动 + 淡入淡出过渡帧
 void Application::paintSettingsTransition(HDC dc, const RECT& client) {
     const int dpi = px::windowDpi(settingsPage_ ? settingsPage_ : window_);
     paintWindowBackdrop(dc, client);
@@ -7848,7 +7804,10 @@ void Application::paintSettingsTransition(HDC dc, const RECT& client) {
     }
 }
 
-// 设置子窗口消息处理：平滑滚轮/键盘滚动、拖拽悬浮滚动条、悬停/点击分发、侧键返回及双缓冲绘制
+// ----------------------------------------------------------------------------
+// [SECTION:SETTINGS_WNDPROC_AND_SCROLL] Settings window input, smooth scroll, and buffer trim
+// ----------------------------------------------------------------------------
+
 LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_ERASEBKGND:
@@ -7858,7 +7817,6 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         RECT rc{};
         GetClientRect(hwnd, &rc);
         layoutSettings(rc);
-        // Growing the window can leave the old offset past the new end of content.
         const int maxScroll = settingsMaxScroll();
         if (settingsScrollY_ > maxScroll) {
             settingsScrollY_ = maxScroll;
@@ -7870,7 +7828,6 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         }
         return 0;
     }
-    // 滚轮滚动设置页：区分精密触控板与传统滚轮，驱动指数衰减平滑滚动
     case WM_MOUSEWHEEL: {
         if (subPageAnimActive_) stopSubPageAnimation(true);
         const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -7884,7 +7841,6 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         const double notchPx = (wheelLines == WHEEL_PAGESCROLL)
             ? std::max(48.0, static_cast<double>(rc.bottom) * 0.85)
             : static_cast<double>(px::dpiScale(32, dpi)) * static_cast<double>(wheelLines);
-        // Precision touchpads send many small deltas in quick succession: follow them tightly.
         const LONGLONG now = qpcNow();
         const bool touchpadLike = std::abs(delta) < WHEEL_DELTA &&
             qpcSeconds(settingsLastWheelQpc_, now) < 0.08;
@@ -7954,7 +7910,6 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
             return TRUE;
         }
         return DefWindowProcW(hwnd, message, wParam, lParam);
-    // 处理悬浮滚动条滑块拖拽，或更新设置项悬停态与开关按压弹性拉伸状态
     case WM_MOUSEMOVE: {
         const int x = GET_X_LPARAM(lParam);
         const int y = GET_Y_LPARAM(lParam);
@@ -8160,11 +8115,6 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
     }
 }
 
-// ---------------------------------------------------------------------------
-// 设置页平滑滚动与 Toast 浮层绘制
-// ---------------------------------------------------------------------------
-
-// 计算设置页可纵向滚动的最大偏移像素
 int Application::settingsMaxScroll() const {
     if (!settingsPage_) return 0;
     RECT rc{};
@@ -8193,7 +8143,6 @@ void Application::cancelSettingsSmoothScroll() {
     settingsSmoothTargetY_ = settingsSmoothCurY_;
 }
 
-// 累加平滑滚动目标偏移量并启动定时器；若途中反向滚动则从当前实位重新起步
 void Application::smoothScrollSettingsBy(double deltaPx, bool fastResponse) {
     if (!settingsPage_ || std::abs(deltaPx) < 0.01) return;
     const double maxS = static_cast<double>(settingsMaxScroll());
@@ -8206,7 +8155,6 @@ void Application::smoothScrollSettingsBy(double deltaPx, bool fastResponse) {
         settingsSmoothCurY_ = static_cast<double>(settingsScrollY_);
         settingsSmoothTargetY_ = settingsSmoothCurY_;
     } else {
-        // Reversing direction mid-flight: restart from where the content currently is.
         const double remaining = settingsSmoothTargetY_ - settingsSmoothCurY_;
         if ((remaining > 2.0 && deltaPx < 0.0) || (remaining < -2.0 && deltaPx > 0.0)) {
             settingsSmoothTargetY_ = settingsSmoothCurY_;
@@ -8226,7 +8174,6 @@ void Application::smoothScrollSettingsBy(double deltaPx, bool fastResponse) {
     }
 }
 
-// 按指数衰减步进设置页平滑滚动位置并同步重绘
 void Application::stepSettingsSmoothScroll() {
     if (!settingsSmoothActive_) {
         if (settingsPage_) KillTimer(settingsPage_, TIMER_SETTINGS_SCROLL);
@@ -8256,7 +8203,10 @@ void Application::stepSettingsSmoothScroll() {
     UpdateWindow(settingsPage_);
 }
 
-// Toast 浮层消息处理：反色卡片背景、勾选图标与提示文案双缓冲绘制
+// ----------------------------------------------------------------------------
+// [SECTION:TOAST_AND_FONT_POPOVER] Non-activating toast banner and compact font-size popover
+// ----------------------------------------------------------------------------
+
 LRESULT Application::handleToast(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_ERASEBKGND) return 1;
     if (message == WM_PAINT) {
@@ -8287,10 +8237,6 @@ LRESULT Application::handleToast(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
-
-// ---------------------------------------------------------------------------
-// 右侧栏字号调节弹出浮层、纯图标悬停提示与工作区单条无底框自动淡出同步滚动条
-// ---------------------------------------------------------------------------
 
 void Application::repositionFontPopover() {
     if (!fontPopoverVisible_ || !fontPopover_ || !window_ || IsIconic(window_)) return;
@@ -8490,11 +8436,9 @@ LRESULT Application::handleFontPopover(HWND hwnd, UINT message, WPARAM wParam, L
     }
 }
 
-// ---------------------------------------------------------------------------
-// 顶部标签栏左侧下拉控制面板（文件操作网格 / 视图分段切换 / 原生 Android 16 亮度条风格字号滑块）
-// 基于 32bpp 预乘 Alpha 分层窗口（WS_EX_LAYERED + UpdateLayeredWindow）实现真正 Apple 连续曲率大圆角、
-// 严格同心圆布局与 60~240fps 双向平滑阻尼展开/收起动画。
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:TAB_DROPDOWN_POPOVER] Layered quick-actions, view switcher, and continuous font slider popover
+// ----------------------------------------------------------------------------
 
 void Application::layoutTabDropdown(int dpi) {
     tabDropdownFileTiles_.clear();
@@ -8505,7 +8449,7 @@ void Application::layoutTabDropdown(int dpi) {
     tabDropdownShadowR_ = px::dpiScale(12, dpi);
     tabDropdownShadowB_ = px::dpiScale(16, dpi);
 
-    const int cardPad = px::dpiScale(apple::kDropdownCardPadDp, dpi); // 8dp -> 18 - 8 = 10dp concentric inner controls
+    const int cardPad = px::dpiScale(apple::kDropdownCardPadDp, dpi);
     const int contentW = px::dpiScale(264, dpi);
     const int cardW = contentW + cardPad * 2;
 
@@ -8513,7 +8457,6 @@ void Application::layoutTabDropdown(int dpi) {
     const int cx1 = cx0 + contentW;
     int cy = tabDropdownShadowT_ + cardPad;
 
-    // Section 1: 4-column compact file action tiles (New / Open / Save / Save As)
     const int tileGap = px::dpiScale(6, dpi);
     const int tileH = px::dpiScale(52, dpi);
     const int tileBaseW = (contentW - tileGap * 3) / 4;
@@ -8541,30 +8484,24 @@ void Application::layoutTabDropdown(int dpi) {
     }
     cy += tileH;
 
-    // Divider gap
     cy += px::dpiScale(14, dpi);
 
-    // Section 2: 3-segment concentric view switcher (Code / Split / Preview)
     const int segH = px::dpiScale(38, dpi);
     tabDropdownViewTrackRect_ = RECT{cx0, cy, cx1, cy + segH};
-    const int segPad = px::dpiScale(3, dpi); // 10dp - 3dp = 7dp concentric thumb
+    const int segPad = px::dpiScale(3, dpi);
     const RECT segInner{cx0 + segPad, cy + segPad, cx1 - segPad, cy + segH - segPad};
     tabDropdownViewItems_ = px::computeSegmentRects(segInner, 3);
     cy += segH;
 
-    // Divider gap
     cy += px::dpiScale(14, dpi);
 
-    // Section 3: Android 16 Expressive brightness-bar-style font size slider
     const int hdrH = px::dpiScale(20, dpi);
     tabDropdownFontHeaderRect_ = RECT{cx0, cy, cx1, cy + hdrH};
     cy += hdrH + px::dpiScale(6, dpi);
 
     const int sliderH = px::dpiScale(40, dpi);
-    const int handleOverhang = px::dpiScale(4, dpi); // (40dp handle - 32dp track) / 2
+    const int handleOverhang = px::dpiScale(4, dpi);
     tabDropdownSliderRect_ = RECT{cx0, cy, cx1, cy + sliderH};
-    // Compensate for the vertical handle overhang so the 32dp slider track maintains an exact uniform 8dp
-    // concentric inset from the left, right, and bottom edges of the 18dp outer panel (18 - 8 = 10dp).
     cy += sliderH + std::max(px::dpiScale(4, dpi), cardPad - handleOverhang);
 
     const int cardH = cy - tabDropdownShadowT_;
@@ -8647,7 +8584,7 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
     const float panelR = px::dpiScaleF(apple::kDropdownCardRadiusDp, dpi);
     const int cardPad = px::dpiScale(apple::kDropdownCardPadDp, dpi);
     const float innerR = apple::concentricRadius(panelR, static_cast<float>(cardPad),
-        px::dpiScaleF(apple::kMinNestedRadiusDp, dpi)); // 18 - 8 = 10dp Apple Squircle
+        px::dpiScaleF(apple::kMinNestedRadiusDp, dpi));
 
     const COLORREF cardBg = palette_.dark ? palette_.surfaceContainerHigh : palette_.cardBg;
     const COLORREF cardRim = palette_.dark
@@ -8656,7 +8593,6 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
 
     px::drawFloatingSurface(dc, tabDropdownCardRect_, panelR, cardBg, cardRim, palette_.dark, dpi);
 
-    // Subtle horizontal dividers between the three sections
     const COLORREF divCol = blendColor(cardBg, palette_.outlineVariant, palette_.dark ? 0.72f : 0.65f);
     if (!tabDropdownFileTiles_.empty() && tabDropdownViewTrackRect_.top > tabDropdownFileTiles_[0].rect.bottom) {
         const int dy = (tabDropdownFileTiles_[0].rect.bottom + tabDropdownViewTrackRect_.top) / 2;
@@ -8669,7 +8605,6 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
             tabDropdownViewTrackRect_.right - px::dpiScale(4, dpi), dy + 1}, divCol);
     }
 
-    // --- Section 1: 4 File Action Tiles (New / Open / Save / Save As) ---
     const auto fileTileLabel = [&](UINT id) -> const wchar_t* {
         switch (id) {
         case ID_NEW: return tr(L"\u65B0\u5EFA", L"New");
@@ -8709,11 +8644,10 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    // --- Section 2: Concentric 3-Segment View Mode Switcher (Code / Split / Preview) ---
     if (tabDropdownViewItems_.size() == 3) {
         const int segPad = px::dpiScale(3, dpi);
         const float thumbR = apple::concentricRadius(innerR, static_cast<float>(segPad),
-            px::dpiScaleF(apple::kMinNestedRadiusDp, dpi)); // 10 - 3 = 7dp concentric thumb
+            px::dpiScaleF(apple::kMinNestedRadiusDp, dpi));
         const COLORREF trackBg = blendColor(cardBg, palette_.onSurface, palette_.dark ? 0.065f : 0.048f);
         px::fillRoundRect(dc, tabDropdownViewTrackRect_, innerR, trackBg);
 
@@ -8774,9 +8708,7 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
         }
     }
 
-    // --- Section 3: Native Android 16 (Material 3 Expressive) Brightness-Bar Style Font Size Slider ---
     {
-        // Header row: "字号" / "Font Size" on left, live numeric pill "12" on right
         px::drawText(dc, tabDropdownFontHeaderRect_, tr(L"\u5B57\u53F7", L"Font Size"),
             palette_.onSurfaceVariant, uiCaptionFont_, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
@@ -8798,16 +8730,12 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
         px::drawText(dc, chipRc, sizeText, chipFg, uiCaptionFont_,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
-        // Android 16 Expressive Slider Track & Split Vertical Handle:
-        //   - Thick 32dp track with concentric 10dp outer corners & crisp 3dp inner corners next to handle
-        //   - 4dp (3.5dp pressed) x 40dp vertical pill handle extending above/below track with 5dp gaps on both sides
-        //   - Built-in TextSize icon inside left active filled bar + M3 Expressive stop dot at right end
         const RECT& sr = tabDropdownSliderRect_;
         const float trackH = px::dpiScaleF(32.0f, dpi);
         const float trackTop = static_cast<float>(sr.top) + (static_cast<float>(sr.bottom - sr.top) - trackH) * 0.5f;
         const float trackLeft = static_cast<float>(sr.left);
         const float trackRight = static_cast<float>(sr.right);
-        const float outerR = innerR; // 10dp Apple Squircle (strictly concentric with 18dp panel - 8dp pad)
+        const float outerR = innerR;
         const float innerCornerR = px::dpiScaleF(3.0f, dpi);
         const float handleW = px::dpiScaleF(tabDropdownSliderDragging_ ? 3.5f : 4.0f, dpi);
         const float handleH = static_cast<float>(sr.bottom - sr.top);
@@ -8821,7 +8749,6 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
         const float handleLeft = handleCx - handleW * 0.5f;
         const float handleRight = handleCx + handleW * 0.5f;
 
-        // 1. Active filled left segment (large outer Apple Squircle left corners + small 3dp right corners)
         const float activeRight = handleLeft - gap;
         const float activeW = activeRight - trackLeft;
         const COLORREF activeFill = tabDropdownSliderDragging_
@@ -8834,7 +8761,6 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
                 outerR, innerCornerR, innerCornerR, outerR, activeFill, 255);
         }
 
-        // Built-in TextSize icon inside active track (anchored on left, like Android 16 brightness sun icon)
         const int iconSz = px::dpiScale(16, dpi);
         const int iconCx = static_cast<int>(std::lround(trackLeft + minStartW * 0.5f));
         const int iconCy = static_cast<int>(std::lround(trackTop + trackH * 0.5f));
@@ -8842,7 +8768,6 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
             iconCx - iconSz / 2 + iconSz, iconCy - iconSz / 2 + iconSz},
             px::Icon::TextSize, palette_.onPrimary, 1.95f);
 
-        // 2. Inactive unfilled right segment (small 3dp left corners + large outer Apple Squircle right corners)
         const float inactiveLeft = handleRight + gap;
         const float inactiveW = trackRight - inactiveLeft;
         if (inactiveW > 2.0f) {
@@ -8854,7 +8779,6 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
             px::fillRoundRectRadiiF(dc, inactiveLeft, trackTop, inactiveW, trackH,
                 effInR, effOutR, effOutR, effInR, inactiveFill, 255);
 
-            // Android 16 M3 Expressive trailing stop indicator dot at right end of track
             if (inactiveW >= px::dpiScaleF(16.0f, dpi)) {
                 const float dotR = px::dpiScaleF(2.0f, dpi);
                 const float dotCx = trackRight - px::dpiScaleF(10.0f, dpi);
@@ -8866,7 +8790,6 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
             }
         }
 
-        // 3. Vertical Expressive Pill Handle (extends cleanly 4dp above & below track)
         const float handleR = handleW * 0.5f;
         const COLORREF handleCol = tabDropdownSliderDragging_
             ? blendColor(palette_.primary, palette_.onPrimary, 0.10f)
@@ -8876,6 +8799,8 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
     }
 }
 
+// Perf: Cache full-resolution dropdown content in tabDropdownContentBuf_ and only scale/fade
+// it into tabDropdownFrameBuf_ during open/close spring frames.
 void Application::renderTabDropdownFrame() {
     if (!tabDropdown_ || !window_ || tabDropdownW_ <= 0 || tabDropdownH_ <= 0) return;
     const int dpi = px::windowDpi(window_);
@@ -8884,18 +8809,20 @@ void Application::renderTabDropdownFrame() {
     if (tabDropdownContentDirty_ || !tabDropdownContentBuf_.hasContent()) {
         HDC screenDc = GetDC(nullptr);
         if (screenDc) {
-            HDC cdc = tabDropdownContentBuf_.begin(screenDc, tabDropdownW_, tabDropdownH_, fullRc, true);
-            paintTabDropdownContent(cdc, dpi);
-            tabDropdownContentBuf_.finish();
+            HDC cdc = tabDropdownContentBuf_.beginOffscreen(screenDc, tabDropdownW_, tabDropdownH_, fullRc, true);
+            if (cdc) {
+                paintTabDropdownContent(cdc, dpi);
+                tabDropdownContentBuf_.finish();
+                tabDropdownContentDirty_ = false;
+            }
             ReleaseDC(nullptr, screenDc);
-            tabDropdownContentDirty_ = false;
         }
     }
+    if (!tabDropdownContentBuf_.hasContent()) return;
 
     const float t = std::clamp(static_cast<float>(tabDropdownAnimPos_), 0.0f, 1.0f);
     const SIZE sz{tabDropdownW_, tabDropdownH_};
 
-    // At steady-state open (t >= 0.999), present the crisp 1:1 unscaled buffer directly for razor-sharp ClearType text
     if (t >= 0.999f) {
         tabDropdownContentBuf_.presentLayered(tabDropdown_, tabDropdownScreenPos_, sz, 255);
         return;
@@ -8904,15 +8831,16 @@ void Application::renderTabDropdownFrame() {
     if (t <= 0.002f) {
         HDC screenDc = GetDC(nullptr);
         if (screenDc) {
-            HDC fdc = tabDropdownFrameBuf_.begin(screenDc, tabDropdownW_, tabDropdownH_, fullRc, true);
-            px::clearTransparent(fdc, fullRc);
-            tabDropdownFrameBuf_.presentLayered(tabDropdown_, tabDropdownScreenPos_, sz, 0);
+            HDC fdc = tabDropdownFrameBuf_.beginOffscreen(screenDc, tabDropdownW_, tabDropdownH_, fullRc, true);
+            if (fdc) {
+                px::clearTransparent(fdc, fullRc);
+                tabDropdownFrameBuf_.presentLayered(tabDropdown_, tabDropdownScreenPos_, sz, 0);
+            }
             ReleaseDC(nullptr, screenDc);
         }
         return;
     }
 
-    // Smooth damped anchor scale & vertical glide from top-left ('v' trigger button anchor)
     const float scaleX = 0.90f + 0.10f * t;
     const float scaleY = 0.82f + 0.18f * t;
     const float offsetY = -px::dpiScaleF(8.0f, dpi) * (1.0f - t);
@@ -8926,11 +8854,13 @@ void Application::renderTabDropdownFrame() {
 
     HDC screenDc = GetDC(nullptr);
     if (screenDc) {
-        HDC fdc = tabDropdownFrameBuf_.begin(screenDc, tabDropdownW_, tabDropdownH_, fullRc, true);
-        px::clearTransparent(fdc, fullRc);
-        tabDropdownFrameBuf_.drawScaledFrom(tabDropdownContentBuf_, tabDropdownW_, tabDropdownH_,
-            dstX, dstY, dstW, dstH);
-        tabDropdownFrameBuf_.presentLayered(tabDropdown_, tabDropdownScreenPos_, sz, opacity);
+        HDC fdc = tabDropdownFrameBuf_.beginOffscreen(screenDc, tabDropdownW_, tabDropdownH_, fullRc, true);
+        if (fdc) {
+            px::clearTransparent(fdc, fullRc);
+            tabDropdownFrameBuf_.drawScaledFrom(tabDropdownContentBuf_, tabDropdownW_, tabDropdownH_,
+                dstX, dstY, dstW, dstH);
+            tabDropdownFrameBuf_.presentLayered(tabDropdown_, tabDropdownScreenPos_, sz, opacity);
+        }
         ReleaseDC(nullptr, screenDc);
     }
 }
@@ -9018,7 +8948,6 @@ void Application::stepTabDropdownAnimation() {
     const double dt = std::clamp(qpcSeconds(tabDropdownAnimLastQpc_, now), 0.001, 0.033);
     tabDropdownAnimLastQpc_ = now;
 
-    // Critically damped spring (~190ms crisp smooth glide, zero overshoot)
     constexpr double kStiffness = 460.0;
     constexpr double kDamping = 42.9;
     const double subDt = dt * 0.5;
@@ -9154,7 +9083,7 @@ LRESULT Application::handleTabDropdown(HWND hwnd, UINT message, WPARAM wParam, L
             while (PeekMessageW(&nextMsg, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
                 lParam = nextMsg.lParam;
             }
-            applyFontSizeFromSliderX(GET_X_LPARAM(lParam), /*saveNow=*/false);
+            applyFontSizeFromSliderX(GET_X_LPARAM(lParam), false);
             return 0;
         }
         const int x = GET_X_LPARAM(lParam);
@@ -9195,13 +9124,12 @@ LRESULT Application::handleTabDropdown(HWND hwnd, UINT message, WPARAM wParam, L
             tabDropdownHoverId_ = 0;
             tabDropdownPressId_ = 0;
             SetCapture(hwnd);
-            applyFontSizeFromSliderX(x, /*saveNow=*/false);
+            applyFontSizeFromSliderX(x, false);
             return 0;
         }
-        // Clicking the live font-size numeric badge resets font size to default 12
         if (ptIn(tabDropdownFontHeaderRect_, x, y) && x >= tabDropdownFontHeaderRect_.right - px::scaleFor(window_, 48)) {
             if (settings_.fontSizePt != 12) {
-                applyFontSizePt(12, /*saveNow=*/true);
+                applyFontSizePt(12, true);
                 showToast(tr(L"\u5B57\u53F7\u5DF2\u91CD\u7F6E\u4E3A 12", L"Font size reset to 12"));
             }
             return 0;
@@ -9274,8 +9202,8 @@ LRESULT Application::handleTabDropdown(HWND hwnd, UINT message, WPARAM wParam, L
         return 0;
     case WM_MOUSEWHEEL: {
         const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        if (delta > 0) applyFontSizePt(settings_.fontSizePt + 1, /*saveNow=*/true);
-        else if (delta < 0) applyFontSizePt(settings_.fontSizePt - 1, /*saveNow=*/true);
+        if (delta > 0) applyFontSizePt(settings_.fontSizePt + 1, true);
+        else if (delta < 0) applyFontSizePt(settings_.fontSizePt - 1, true);
         return 0;
     }
     case WM_PAINT: {
@@ -9288,6 +9216,10 @@ LRESULT Application::handleTabDropdown(HWND hwnd, UINT message, WPARAM wParam, L
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 }
+
+// ----------------------------------------------------------------------------
+// [SECTION:TOOLTIPS_AND_OVERLAY_SCROLLBARS] Hover tooltips and auto-hiding workspace overlay scrollbars
+// ----------------------------------------------------------------------------
 
 std::wstring Application::tooltipLabelForId(int id) const {
     switch (static_cast<UINT>(id)) {
@@ -9494,6 +9426,7 @@ bool Application::isDraggingAnyScrollbar() const {
 }
 
 void Application::resetPaneScrollbar(PaneScrollbarState& sb) {
+    const bool wasDragging = sb.dragging;
     sb.trackRect = RECT{0, 0, 0, 0};
     sb.thumbRect = RECT{0, 0, 0, 0};
     sb.canScroll = false;
@@ -9506,6 +9439,10 @@ void Application::resetPaneScrollbar(PaneScrollbarState& sb) {
     sb.alpha = 0.0f;
     sb.hoverT = 0.0f;
     sb.holdUntilQpc = 0;
+    if (wasDragging && window_ && !isDraggingAnyScrollbar() &&
+        !draggingSplit_ && !draggingTab_ && !tabDragPending_ && GetCapture() == window_) {
+        ReleaseCapture();
+    }
 }
 
 void Application::invalidatePaneScrollbar(const PaneScrollbarState& sb) {
@@ -9554,6 +9491,7 @@ void Application::updatePaneScrollbar(ScrollPane pane, bool wake) {
 
     if (!canScroll) {
         const bool hadVisual = prevCan || sb.alpha > 0.0f;
+        const bool wasDragging = sb.dragging;
         sb.thumbRect = RECT{0, 0, 0, 0};
         sb.ratio = 0.0;
         sb.thumbFrac = 1.0;
@@ -9563,6 +9501,10 @@ void Application::updatePaneScrollbar(ScrollPane pane, bool wake) {
         sb.alpha = 0.0f;
         sb.hoverT = 0.0f;
         sb.holdUntilQpc = 0;
+        if (wasDragging && window_ && !isDraggingAnyScrollbar() &&
+            !draggingSplit_ && !draggingTab_ && !tabDragPending_ && GetCapture() == window_) {
+            ReleaseCapture();
+        }
         if (hadVisual) {
             invalidatePaneScrollbar(sb);
         }
@@ -9606,20 +9548,32 @@ void Application::applyPaneScrollRatio(ScrollPane pane, double ratio) {
 
     const bool showEditor = settings_.viewMode != ViewMode::Preview && editor_ != nullptr;
     const bool showPreview = settings_.viewMode != ViewMode::Editor && preview_ != nullptr;
-    const bool scrollEditor = showEditor && (pane == ScrollPane::Editor || settings_.syncScroll);
-    const bool scrollPreview = showPreview && (pane == ScrollPane::Preview || settings_.syncScroll);
+    bool scrollEditor = false;
+    bool scrollPreview = false;
 
     const bool prevSyncing = syncingScroll_;
     syncingScroll_ = true;
-    if (scrollEditor) {
+    if (pane == ScrollPane::Editor && showEditor) {
+        lastProgrammaticEditorScrollPx_ = -1;
         const auto edMaxPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0));
         if (edMaxPx > 0.5) {
             const auto targetPx = static_cast<WPARAM>(std::llround(clamped * edMaxPx));
             sciSend(SCI_SETVSCROLLPIXELPOS, targetPx, 0);
+        } else {
+            sciSend(SCI_SETVSCROLLPIXELPOS, 0, 0);
         }
-    }
-    if (scrollPreview) {
+        scrollEditor = true;
+        if (showPreview && settings_.syncScroll) {
+            syncPreviewToEditor(false);
+            scrollPreview = true;
+        }
+    } else if (pane == ScrollPane::Preview && showPreview) {
         previewView_.setScrollRatio(clamped, false);
+        scrollPreview = true;
+        if (showEditor && settings_.syncScroll) {
+            syncEditorToPreview();
+            scrollEditor = true;
+        }
     }
     if (scrollEditor && IsWindowVisible(editor_)) {
         UpdateWindow(editor_);
@@ -9653,7 +9607,6 @@ void Application::wakePaneScrollbar(ScrollPane pane, bool extendHold) {
             QueryPerformanceFrequency(&f);
             return f.QuadPart;
         }();
-        // Hold visible for 1.15s after scroll activity before fading out
         sb.holdUntilQpc = now + (freq * 115) / 100;
     }
     if (!wsScrollAnimActive_ || wsScrollHoldPending_) {
@@ -9705,10 +9658,8 @@ void Application::stepWorkspaceScrollAnim() {
         const float prevHover = sb.hoverT;
 
         if (targetAlpha > sb.alpha) {
-            // Fast crisp fade-in (~110ms)
             sb.alpha = std::min(targetAlpha, sb.alpha + static_cast<float>(dt / 0.11));
         } else if (targetAlpha < sb.alpha) {
-            // Gentle smooth fade-out (~320ms)
             sb.alpha = std::max(targetAlpha, sb.alpha - static_cast<float>(dt / 0.32));
         }
 
@@ -9728,8 +9679,6 @@ void Application::stepWorkspaceScrollAnim() {
         if (settled) {
             sb.alpha = targetAlpha;
             sb.hoverT = targetHover;
-            // 悬停或拖拽期间不再空转 60-144 Hz 定时器，待鼠标离开/释放由 wakePaneScrollbar 唤醒淡出；
-            // 停留期内切为单次长间隔定时器，到期再恢复高帧率淡出 320ms。
             if (!activeHoverOrDrag && holdActive) {
                 const double remSec = std::max(0.0, qpcSeconds(now, sb.holdUntilQpc));
                 const UINT remMs = std::max<UINT>(16u, static_cast<UINT>(std::ceil(remSec * 1000.0)) + 8u);
@@ -9747,6 +9696,8 @@ void Application::stepWorkspaceScrollAnim() {
     if (anyDirty) {
         UpdateWindow(window_);
     }
+    // Perf: While settled at full opacity waiting for holdUntilQpc to expire, arm a single
+    // one-shot timer for the remaining hold duration instead of ticking at 60-144 Hz.
     if (anyAnimating) {
         if (wsScrollHoldPending_) {
             wsScrollHoldPending_ = false;
@@ -9760,11 +9711,10 @@ void Application::stepWorkspaceScrollAnim() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 全局语言与主题刷新
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:LANGUAGE_AND_THEME_REFRESH] Runtime UI localization and Material theme rebuild
+// ----------------------------------------------------------------------------
 
-// 切换中英文界面：同步更新未命名标签前缀、预览视图文案、标题栏并全量重绘
 void Application::refreshLanguage() {
     hideTooltip();
     const bool eng = isEnglishUi();
@@ -9812,7 +9762,7 @@ void Application::refreshLanguage() {
     }
 }
 
-// 响应系统设置/主题色广播：仅当深浅色、强调色或系统默认字体确实发生变化时才执行全量重绘，避免无关广播导致主线程卡顿
+// Perf: Ignore noisy WM_SETTINGCHANGE broadcasts unless dark mode, accent seed, or system UI font actually changed.
 void Application::handleSystemThemeRefresh() {
     const MaterialPalette nextPalette = buildPaletteForSettings(settings_);
     const std::wstring prevSysFont(px::systemDefaultFontFamily());
@@ -9833,8 +9783,12 @@ void Application::handleSystemThemeRefresh() {
     refreshTheme(false);
 }
 
-// 重建调色板、刷新系统字体与 DWM 材质，并同步应用到编辑器、预览窗、Toast 与设置页
 void Application::refreshTheme(bool showFeedback) {
+    ++fontVerifyGen_;
+    {
+        std::lock_guard<std::mutex> lock(fontVerifyMutex_);
+        pendingVerifiedFonts_.reset();
+    }
     px::refreshSystemDefaultFont();
     updateResolvedFonts();
     if (window_) {
@@ -9877,6 +9831,7 @@ void Application::refreshTheme(bool showFeedback) {
     const wchar_t* themeName = palette_.dark ? L"DarkMode_Explorer" : L"Explorer";
     if (editor_) {
         SetWindowTheme(editor_, themeName, nullptr);
+        syncEditorTechnology();
         applyEditorTheme();
         restyleEditor();
     }
@@ -9913,11 +9868,9 @@ void Application::refreshTheme(bool showFeedback) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 多标签页与 Scintilla 多文档指针管理
-// 每个标签页持有独立的 Scintilla 文档引用计数（sciDoc），切换时通过
-// SCI_SETDOCPOINTER 零拷贝切文档，并持久化光标、选区与双栏滚动位置。
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:TAB_LIFECYCLE_AND_STRIP_ANIMATION] Multi-tab Scintilla docs, spring strip layout, close/reopen
+// ----------------------------------------------------------------------------
 
 Application::TabState* Application::activeTabPtr() {
     if (activeTab_ < 0 || activeTab_ >= static_cast<int>(tabs_.size())) return nullptr;
@@ -9934,6 +9887,13 @@ bool Application::isActiveDirty() const {
     return tab && tab->dirty;
 }
 
+bool Application::hasDirtyTabs() const {
+    for (const auto& tab : tabs_) {
+        if (tab.dirty) return true;
+    }
+    return false;
+}
+
 intptr_t Application::createScintillaDoc() {
     if (!editor_) return 0;
     return static_cast<intptr_t>(sciSend(SCI_CREATEDOCUMENT, 0, SC_DOCUMENTOPTION_DEFAULT));
@@ -9947,7 +9907,8 @@ void Application::configureScintillaDoc() {
     sciSend(SCI_SETUNDOCOLLECTION, 1, 0);
 }
 
-// 退出前解除编辑器当前文档绑定并释放所有标签页持有的 Scintilla 文档引用
+// Invariant: Release every Scintilla document pointer before editor_ is destroyed;
+// SCI_SETDOCPOINTER(0) detaches the active view first so the final SCI_RELEASEDOCUMENT frees it.
 void Application::releaseAllTabDocs() {
     if (editor_ && IsWindow(editor_)) {
         sciSend(SCI_SETDOCPOINTER, 0, 0);
@@ -9962,13 +9923,14 @@ void Application::releaseAllTabDocs() {
     activeTab_ = 0;
 }
 
-// 保存当前活动标签页的光标、选区及编辑器/预览窗滚动状态，并释放 Scintilla 已持有的冗余文本拷贝
 void Application::saveActiveTabViewState() {
     TabState* tab = activeTabPtr();
     if (!tab || !editor_) return;
     tab->caretPos = static_cast<intptr_t>(sciSend(SCI_GETCURRENTPOS, 0, 0));
     tab->anchorPos = static_cast<intptr_t>(sciSend(SCI_GETANCHOR, 0, 0));
     tab->editorScrollPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+    tab->editorTopDocLine = editorDocLineAtScrollPx(tab->editorScrollPx);
+    tab->hasSavedTopDocLine = true;
     tab->editorXOffset = static_cast<int>(sciSend(SCI_GETXOFFSET, 0, 0));
     tab->approxBytes = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
     if (preview_) {
@@ -9979,6 +9941,8 @@ void Application::saveActiveTabViewState() {
     }
 }
 
+// Invariant: To save RAM, inactive tabs keep text only inside their Scintilla document;
+// temporarily swap SCI_SETDOCPOINTER (with initializing_/syncingScroll_ guarded) to extract UTF-8 on demand.
 void Application::ensureTabDocumentLoaded(TabState& tab) {
     if (!editor_) return;
     TabState* active = activeTabPtr();
@@ -10018,7 +9982,6 @@ void Application::ensureTabDocumentLoaded(TabState& tab) {
     initializing_ = false;
 }
 
-// 将指定标签页的 Scintilla 文档与视图状态绑定至编辑器和预览窗
 void Application::bindTabToEditor(int index) {
     if (index < 0 || index >= static_cast<int>(tabs_.size()) || !editor_) return;
     activeTab_ = index;
@@ -10033,11 +9996,19 @@ void Application::bindTabToEditor(int index) {
         }
     }
     configureScintillaDoc();
-    restyleEditor();
+    if (tab.sciDoc == 0 || tab.needsRestyle) {
+        restyleEditor();
+    }
+    lastProgrammaticEditorScrollPx_ = -1;
     sciSend(SCI_SETSEL, static_cast<WPARAM>(tab.anchorPos), static_cast<LPARAM>(tab.caretPos));
-    sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(std::max(0, tab.editorScrollPx)), 0);
+    const int restoreScrollPx = tab.hasSavedTopDocLine
+        ? editorScrollPxForDocLine(tab.editorTopDocLine)
+        : std::max(0, tab.editorScrollPx);
+    sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(restoreScrollPx), 0);
     sciSend(SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, tab.editorXOffset)), 0);
     initializing_ = false;
+    updateEditorMargins();
+    InvalidateRect(editor_, nullptr, FALSE);
 
     if (preview_) {
         if (window_) KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
@@ -10076,7 +10047,6 @@ void Application::bindTabToEditor(int index) {
     }
 }
 
-// 刷新并按当前 DPI 缓存所有标签页的显示标题及文本宽度（含同名文件消歧）
 void Application::refreshTabLabels() {
     if (!window_) return;
     const int dpi = px::windowDpi(window_);
@@ -10105,13 +10075,11 @@ void Application::refreshTabLabels() {
     if (tmpDc) ReleaseDC(window_, tmpDc);
 }
 
-// 统一构建顶栏多标签条布局参数，保证常态布局、开关动画与溢出滚动使用完全一致的紧凑间距与共轴垂直居中。
 TabBarMetrics Application::buildTabBarMetrics(int dpi) const {
     const int btnSz = topBarBtnSizePx(dpi, ultraCompactTopBar_);
     const int tabInsetV = topBarTabInsetVPx(dpi, ultraCompactTopBar_);
     const float footR = px::dpiScaleF(ultraCompactTopBar_ ? apple::kTabCompactFootRadiusDp : apple::kTabFootRadiusDp, dpi);
     const int footReachPx = static_cast<int>(std::ceil(footR * (1.0f + apple::kCornerSmoothing)));
-    // 适度收紧按钮与标签页、相邻标签页之间的外部间距（6/5/4dp 与 4/4/3dp），同时完整保留激活标签底部外扩圆角。
     const int btnToTabGap = px::dpiScale(ultraCompactTopBar_ ? 4 : (compactRail_ ? 5 : 6), dpi);
     const int tabGap = px::dpiScale(ultraCompactTopBar_ ? 3 : 4, dpi);
     const int overflowCtrlGap = px::dpiScale((ultraCompactTopBar_ || compactRail_) ? 3 : 4, dpi);
@@ -10136,9 +10104,6 @@ TabBarMetrics Application::buildTabBarMetrics(int dpi) const {
     return metrics;
 }
 
-// 计算浏览器风格顶栏多标签条几何槽位：左侧下拉按钮、溢出滚动按钮、标签宽度与新建按钮区域；
-// 当存在新建展开/关闭收缩/弹性宽度过渡或平滑滚动动画时，实时合成动画态布局使相邻标签与 '+' 按钮同步平滑位移；
-// 处于设置页时清空整条标签栏几何与交互状态，使顶栏左侧完全留空作为窗口拖拽区。
 void Application::layoutTabBar(bool invalidate) {
     if (!window_) return;
     if (settingsPageVisible_) {
@@ -10164,7 +10129,6 @@ void Application::layoutTabBar(bool invalidate) {
 
     const TabBarMetrics metrics = buildTabBarMetrics(dpi);
 
-    // Chrome budget per tab: leftPad(12) + icon(14) + iconGap(7) + text + closeGap(4) + close(20) + rightPad(7) = 64dp.
     const int chromeW = px::dpiScale(66, dpi);
     const int naturalFloorW = px::dpiScale(ultraCompactTopBar_ ? 144 : 200, dpi);
     std::vector<int> naturalWidths;
@@ -10206,7 +10170,6 @@ void Application::layoutTabBar(bool invalidate) {
         return;
     }
 
-    // Build animated visual sequence interleaving closing ghosts at their exact original positions
     struct VisualSlot {
         bool isClosing = false;
         int index = -1;
@@ -10294,7 +10257,6 @@ void Application::layoutTabBar(bool invalidate) {
         out.maxScrollX = std::max(0, totalVisualW - vpW);
         out.scrollX = std::clamp(reqScroll, 0, out.maxScrollX);
     } else {
-        // Transitioning out of overflow while a closing tab shrinks back inside maxTabsNoArrows
         out.overflowing = false;
         const int clampedVpW = std::min(totalVisualW, maxTabsNoArrows);
         out.viewportRect = RECT{tabsAreaLeft, top, tabsAreaLeft + clampedVpW, bottom};
@@ -10388,7 +10350,6 @@ void Application::stepTabBarAnimation() {
     const double dt = std::clamp(qpcSeconds(tabAnimLastQpc_, now), 0.001, 0.033);
     tabAnimLastQpc_ = now;
 
-    // Compute steady-state target tab widths for the spring targets
     const int dpi = px::windowDpi(window_);
     const TabBarMetrics metrics = buildTabBarMetrics(dpi);
 
@@ -10402,7 +10363,6 @@ void Application::stepTabBarAnimation() {
     const TabBarLayout target = computeTabBarLayout(metrics, naturalWidths,
         tabScrollAnimActive_ ? static_cast<int>(std::lround(tabScrollAnimTarget_)) : tabScrollX_);
 
-    // Critically damped spring (zero overshoot, ~220ms smooth glide)
     constexpr double kStiffness = 380.0;
     constexpr double kDamping = 39.0;
     const double subDt = dt * 0.5;
@@ -10487,7 +10447,6 @@ void Application::stepTabBarAnimation() {
 
 void Application::ensureActiveTabVisible(bool animateScroll) {
     if (settingsPageVisible_ || tabs_.empty()) return;
-    // Compute steady-state scroll target so newly created/overflowing tabs scroll to their exact final visible slot
     int nextScroll = ensureTabVisibleScrollX(tabBarLayout_, activeTab_);
     if (tabAnimActive_ || !closingTabs_.empty()) {
         const int dpi = px::windowDpi(window_);
@@ -10547,7 +10506,6 @@ int Application::findTabById(uint64_t id) const {
     return -1;
 }
 
-// 切换活动标签页，必要时自动退出设置页并将焦点交回编辑器
 void Application::activateTab(int index, bool exitSettings) {
     if (index < 0 || index >= static_cast<int>(tabs_.size())) return;
     if (index != activeTab_) {
@@ -10571,9 +10529,15 @@ void Application::activateTab(int index, bool exitSettings) {
     }
 }
 
-// 新建带独立 Scintilla 文档的标签页，自动分配不重复的“未命名”编号并可选立即激活（带平滑阻尼展开动画）
-int Application::createNewTab(std::string_view initialContent, bool reusablePlaceholder, bool activate, bool deferHeavyWork) {
+int Application::createNewTab(
+    std::string_view initialContent,
+    bool reusablePlaceholder,
+    bool activate,
+    bool deferHeavyWork,
+    const std::vector<unsigned char>* preStyled) {
     if (!editor_) return activeTab_;
+    const sptr_t sciDoc = createScintillaDoc();
+    if (sciDoc == 0) return activeTab_;
     saveActiveTabViewState();
 
     const bool canAnimate = window_ && IsWindowVisible(window_) && !IsIconic(window_) && !settingsPageVisible_;
@@ -10597,13 +10561,11 @@ int Application::createNewTab(std::string_view initialContent, bool reusablePlac
     tab.id = nextTabId_++;
     tab.untitledName = allocateUntitledTabName(existingUntitled, tr(L"\u672A\u547D\u540D", L"Untitled"));
     tab.document.bom = false;
-    tab.sciDoc = createScintillaDoc();
+    tab.sciDoc = sciDoc;
     tab.approxBytes = initialContent.size();
-    if (tab.sciDoc == 0 && !initialContent.empty()) {
-        tab.document.utf8.assign(initialContent.data(), initialContent.size());
-    }
     tab.dirty = false;
     tab.reusablePlaceholder = reusablePlaceholder;
+    tab.needsRestyle = true;
     if (canAnimate) {
         tab.animScale = 0.0;
         tab.animScaleVel = 0.0;
@@ -10618,9 +10580,7 @@ int Application::createNewTab(std::string_view initialContent, bool reusablePlac
     const int prevActive = activeTab_;
     initializing_ = true;
     syncingScroll_ = true;
-    if (tabs_[static_cast<size_t>(newIdx)].sciDoc != 0) {
-        sciSend(SCI_SETDOCPOINTER, 0, tabs_[static_cast<size_t>(newIdx)].sciDoc);
-    }
+    sciSend(SCI_SETDOCPOINTER, 0, sciDoc);
     configureScintillaDoc();
     setEditorText(initialContent);
     initializing_ = false;
@@ -10628,14 +10588,16 @@ int Application::createNewTab(std::string_view initialContent, bool reusablePlac
 
     if (activate) {
         activeTab_ = newIdx;
-        if (!deferHeavyWork) {
-            restyleEditor();
-            if (preview_) {
-                previewView_.resetScroll();
+        restyleEditor(preStyled);
+        updateEditorMargins();
+        if (editor_) {
+            InvalidateRect(editor_, nullptr, FALSE);
+        }
+        if (preview_) {
+            previewView_.resetScroll();
+            if (!deferHeavyWork) {
                 refreshPreview();
             }
-        } else if (preview_) {
-            previewView_.resetScroll();
         }
         updateTitle();
         updateMetrics();
@@ -10643,7 +10605,7 @@ int Application::createNewTab(std::string_view initialContent, bool reusablePlac
             startTabBarAnimation();
         }
         layoutTabBar(false);
-        ensureActiveTabVisible(/*animateScroll=*/canAnimate);
+        ensureActiveTabVisible(canAnimate);
         if (window_) {
             invalidateTopBar();
             InvalidateRect(window_, &railIslandRect_, FALSE);
@@ -10651,6 +10613,7 @@ int Application::createNewTab(std::string_view initialContent, bool reusablePlac
         if (!settingsPageVisible_ && settings_.viewMode != ViewMode::Preview) {
             SetFocus(editor_);
         }
+        updateWorkspaceScrollbars(false);
     } else if (prevActive >= 0 && prevActive < static_cast<int>(tabs_.size())) {
         bindTabToEditor(prevActive);
         if (canAnimate) {
@@ -10661,13 +10624,12 @@ int Application::createNewTab(std::string_view initialContent, bool reusablePlac
     return newIdx;
 }
 
-// 若标签页存在未保存修改，则切至该页并弹出保存/不保存/取消确认框
 bool Application::confirmDiscardTab(int index, bool closingApp) {
     if (index < 0 || index >= static_cast<int>(tabs_.size())) return true;
     if (!tabs_[static_cast<size_t>(index)].dirty) return true;
 
-    // Activate the dirty tab so the user visually sees which document is being prompted
-    activateTab(index, /*exitSettings=*/true);
+    const uint64_t targetId = tabs_[static_cast<size_t>(index)].id;
+    activateTab(index, true);
     if (pageAnimActive_) stopPageAnimation(true, true);
     const std::wstring name = tabDisplayName(index);
 
@@ -10685,13 +10647,26 @@ bool Application::confirmDiscardTab(int index, bool closingApp) {
 
     const auto choice = showPixelDialog(window_, instance_, palette_, spec);
     if (choice == DialogChoice::Cancel) return false;
-    return choice == DialogChoice::Primary ? save(false) : true;
+    if (choice == DialogChoice::Primary) {
+        const int resolvedIdx = findTabById(targetId);
+        if (resolvedIdx < 0) return true;
+        activateTab(resolvedIdx, false);
+        return save(false);
+    }
+    return true;
 }
 
 bool Application::confirmCloseAll() {
-    for (size_t i = 0; i < tabs_.size(); ++i) {
-        if (tabs_[i].dirty) {
-            if (!confirmDiscardTab(static_cast<int>(i), /*closingApp=*/true)) {
+    std::vector<uint64_t> dirtyIds;
+    dirtyIds.reserve(tabs_.size());
+    for (const auto& tab : tabs_) {
+        if (tab.dirty) dirtyIds.push_back(tab.id);
+    }
+    for (const uint64_t id : dirtyIds) {
+        const int idx = findTabById(id);
+        if (idx < 0) continue;
+        if (tabs_[static_cast<size_t>(idx)].dirty) {
+            if (!confirmDiscardTab(idx, true)) {
                 return false;
             }
         }
@@ -10699,17 +10674,16 @@ bool Application::confirmCloseAll() {
     return true;
 }
 
-// 关闭指定标签页：确认丢弃变更、记录关闭历史（供 Ctrl+Shift+T 恢复）并释放对应 Scintilla 文档；
-// 若为最后一个标签页则重置为空白未命名占位页。
 bool Application::closeTab(int index) {
     if (index < 0 || index >= static_cast<int>(tabs_.size())) return false;
     const uint64_t targetId = tabs_[static_cast<size_t>(index)].id;
-    if (!confirmDiscardTab(index, /*closingApp=*/false)) return false;
+    if (!confirmDiscardTab(index, false)) return false;
 
+    // Invariant: Re-resolve tab index by stable tab ID because confirmDiscardTab() can run
+    // modal dialogs / re-entrant events that reorder or close tabs.
     const int idx = findTabById(targetId);
     if (idx < 0) return true;
 
-    // Snapshot closed tab into history for Obsidian-style Ctrl+Shift+T recovery
     {
         if (idx == activeTab_) {
             saveActiveTabViewState();
@@ -10754,9 +10728,13 @@ bool Application::closeTab(int index) {
             rec.caretPos = closing.caretPos;
             rec.anchorPos = closing.anchorPos;
             rec.editorScrollPx = closing.editorScrollPx;
+            rec.editorTopDocLine = closing.editorTopDocLine;
+            rec.hasSavedTopDocLine = closing.hasSavedTopDocLine;
             rec.editorXOffset = closing.editorXOffset;
             rec.previewScrollRatio = closing.previewScrollRatio;
             closedTabs_.push_back(std::move(rec));
+            // Perf: Cap undo-close memory to 20 entries and 4 MiB total UTF-8; disk-backed
+            // entries drop cached text first because reopenClosedTab() can reload them from disk.
             constexpr size_t kMaxClosedTabHistory = 20;
             while (closedTabs_.size() > kMaxClosedTabHistory) {
                 closedTabs_.pop_front();
@@ -10769,7 +10747,7 @@ bool Application::closeTab(int index) {
             for (auto it = closedTabs_.begin(); it != closedTabs_.end() && totalClosedBytes > kMaxClosedTabUtf8Bytes;) {
                 if (!it->document.utf8.empty()) {
                     totalClosedBytes -= it->document.utf8.size();
-                    if (it->path.empty() && closedTabs_.size() > 1) {
+                    if (it->path.empty()) {
                         it = closedTabs_.erase(it);
                         continue;
                     }
@@ -10780,7 +10758,6 @@ bool Application::closeTab(int index) {
         }
     }
 
-    // Closing the last remaining tab: reset cleanly to a fresh blank untitled tab
     if (tabs_.size() == 1) {
         TabState& tab = tabs_[0];
         const size_t closingDocBytes = std::max(tab.approxBytes,
@@ -10793,6 +10770,8 @@ bool Application::closeTab(int index) {
         tab.caretPos = 0;
         tab.anchorPos = 0;
         tab.editorScrollPx = 0;
+        tab.editorTopDocLine = 0.0;
+        tab.hasSavedTopDocLine = false;
         tab.editorXOffset = 0;
         tab.previewScrollRatio = 0.0;
         tab.approxBytes = 0;
@@ -10832,7 +10811,6 @@ bool Application::closeTab(int index) {
         const uint64_t nextAnchorId = (idx + 1 < static_cast<int>(tabs_.size()))
             ? tabs_[static_cast<size_t>(idx + 1)].id
             : 0;
-        // Preserve visual order if an earlier closing ghost was anchored before the tab being closed now
         for (auto& existingGhost : closingTabs_) {
             if (existingGhost.beforeTabId == closingId) {
                 existingGhost.beforeTabId = nextAnchorId;
@@ -10858,10 +10836,11 @@ bool Application::closeTab(int index) {
         }
     }
 
+    // Win32: When closing the active tab, switch Scintilla to the surviving tab's sciDoc
+    // before calling SCI_RELEASEDOCUMENT on closingDoc so Scintilla never holds a dangling doc.
     if (!closingActive) {
         saveActiveTabViewState();
     } else if (editor_) {
-        // Attach survivor's Scintilla document BEFORE releasing the closing document
         const int survivorPreErase = (idx + 1 < static_cast<int>(tabs_.size())) ? (idx + 1) : (idx - 1);
         const intptr_t nextDoc = tabs_[static_cast<size_t>(survivorPreErase)].sciDoc;
         initializing_ = true;
@@ -10887,7 +10866,7 @@ bool Application::closeTab(int index) {
         bindTabToEditor(activeTab_);
     } else {
         layoutTabBar(false);
-        ensureActiveTabVisible(/*animateScroll=*/canAnimate);
+        ensureActiveTabVisible(canAnimate);
         updateTitle();
         invalidateTopBar();
     }
@@ -10898,7 +10877,6 @@ bool Application::closeTab(int index) {
     return true;
 }
 
-// 恢复最近关闭的标签页（磁盘文件优先重新打开，否则从关闭快照还原文本与光标/滚动位置）
 void Application::reopenClosedTab() {
     if (closedTabs_.empty()) {
         showToast(tr(L"\u6CA1\u6709\u53EF\u6062\u590D\u7684\u5DF2\u5173\u95ED\u6807\u7B7E\u9875", L"No closed tabs to reopen"));
@@ -10914,14 +10892,20 @@ void Application::reopenClosedTab() {
         tab.caretPos = rec.caretPos;
         tab.anchorPos = rec.anchorPos;
         tab.editorScrollPx = rec.editorScrollPx;
+        tab.editorTopDocLine = rec.editorTopDocLine;
+        tab.hasSavedTopDocLine = rec.hasSavedTopDocLine;
         tab.editorXOffset = rec.editorXOffset;
         tab.previewScrollRatio = rec.previewScrollRatio;
         if (editor_) {
+            lastProgrammaticEditorScrollPx_ = -1;
             const auto docLen = static_cast<intptr_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
             const auto a = std::clamp(rec.anchorPos, intptr_t{0}, docLen);
             const auto c = std::clamp(rec.caretPos, intptr_t{0}, docLen);
             sciSend(SCI_SETSEL, static_cast<WPARAM>(a), static_cast<LPARAM>(c));
-            sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(std::max(0, rec.editorScrollPx)), 0);
+            const int restoreScrollPx = rec.hasSavedTopDocLine
+                ? editorScrollPxForDocLine(rec.editorTopDocLine)
+                : std::max(0, rec.editorScrollPx);
+            sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(restoreScrollPx), 0);
             sciSend(SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, rec.editorXOffset)), 0);
         }
         if (preview_) {
@@ -10934,26 +10918,34 @@ void Application::reopenClosedTab() {
     if (!rec.path.empty()) {
         const int existing = findTabByPath(rec.path);
         if (existing >= 0) {
-            activateTab(existing, /*exitSettings=*/true);
+            activateTab(existing, true);
+            updateWorkspaceScrollbars(false);
             showToast(std::wstring(tr(L"\u5DF2\u5207\u6362\u81F3 ", L"Switched to ")) + displayFileName());
             return;
         }
         const DWORD attrs = GetFileAttributesW(rec.path.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            if (openFile(rec.path)) {
-                if (TabState* active = activeTabPtr()) {
-                    restoreViewState(*active);
-                }
-                if (pageAnimActive_ && !settingsPageVisible_) stopPageAnimation(true, true);
-                else if (pageAnimActive_ && settingsPageVisible_) pageEditSnapValid_ = false;
-                showPage(false);
-                showToast(std::wstring(tr(L"\u5DF2\u6062\u590D\u6807\u7B7E\u9875 ", L"Reopened ")) + displayFileName());
-                return;
-            }
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            PixelDialogSpec errSpec{
+                tr(L"\u65E0\u6CD5\u6062\u590D\u6807\u7B7E\u9875", L"Cannot Reopen Tab"),
+                tr(L"\u6587\u4EF6\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u79FB\u52A8\uFF1A\n",
+                   L"The file no longer exists or was moved:\n") + rec.path,
+                px::Icon::Info, tr(L"\u77E5\u9053\u4E86", L"OK"), {}, {}, true};
+            showPixelDialog(window_, instance_, palette_, errSpec);
+            return;
         }
+        if (openFile(rec.path)) {
+            if (TabState* active = activeTabPtr()) {
+                restoreViewState(*active);
+            }
+            if (pageAnimActive_ && !settingsPageVisible_) stopPageAnimation(true, true);
+            else if (pageAnimActive_ && settingsPageVisible_) pageEditSnapValid_ = false;
+            showPage(false);
+            updateWorkspaceScrollbars(false);
+            showToast(std::wstring(tr(L"\u5DF2\u6062\u590D\u6807\u7B7E\u9875 ", L"Reopened ")) + displayFileName());
+        }
+        return;
     }
 
-    // Reopen untitled (or moved/deleted) tab from its snapshotted content
     TabState* active = activeTabPtr();
     const bool activeEmpty = editor_ ? (sciSend(SCI_GETTEXTLENGTH, 0, 0) == 0)
                                      : (active ? active->document.utf8.empty() : false);
@@ -10981,7 +10973,7 @@ void Application::reopenClosedTab() {
         InvalidateRect(window_, &railIslandRect_, FALSE);
     } else {
         const bool recNonEmpty = !rec.document.utf8.empty();
-        const int newIdx = createNewTab(rec.document.utf8, /*reusablePlaceholder=*/false, /*activate=*/true);
+        const int newIdx = createNewTab(rec.document.utf8, false, true);
         if (newIdx >= 0 && newIdx < static_cast<int>(tabs_.size())) {
             TabState& tab = tabs_[static_cast<size_t>(newIdx)];
             tab.document.bom = rec.document.bom;
@@ -10995,6 +10987,7 @@ void Application::reopenClosedTab() {
     if (pageAnimActive_ && !settingsPageVisible_) stopPageAnimation(true, true);
     else if (pageAnimActive_ && settingsPageVisible_) pageEditSnapValid_ = false;
     showPage(false);
+    updateWorkspaceScrollbars(false);
     showToast(std::wstring(tr(L"\u5DF2\u6062\u590D\u6807\u7B7E\u9875 ", L"Reopened ")) + displayFileName());
 }
 
@@ -11036,7 +11029,6 @@ void Application::closeTabsToRight(int anchorIndex) {
     }
 }
 
-// 弹出自定义样式标签页右键菜单（关闭 / 关闭其他 / 关闭右侧 / 新建）
 void Application::showTabContextMenu(int tabIndex, int screenX, int screenY) {
     if (tabIndex < 0 || tabIndex >= static_cast<int>(tabs_.size())) return;
     const uint64_t targetId = tabs_[static_cast<size_t>(tabIndex)].id;
@@ -11065,14 +11057,13 @@ void Application::showTabContextMenu(int tabIndex, int screenX, int screenY) {
     }
 }
 
-// 处理标签栏左键按下：激活标签页并准备拖拽排序，或进入滚动/关闭/新建按钮按压态
 void Application::handleTabBarLeftPress(int x, int y) {
     const TabHit hit = hitTestTabBarLayout(tabBarLayout_, x, y);
     if (hit.part == TabHitPart::None) return;
 
     if (hit.part == TabHitPart::TabBody && hit.tabIndex >= 0 &&
         hit.tabIndex < static_cast<int>(tabs_.size())) {
-        activateTab(hit.tabIndex, /*exitSettings=*/true);
+        activateTab(hit.tabIndex, true);
         pressedTabHit_ = {TabHitPart::TabBody, activeTab_};
         hoveredTabHit_ = pressedTabHit_;
         tabDragPending_ = (tabs_.size() > 1);
@@ -11126,11 +11117,10 @@ std::wstring Application::tabDisplayName(int index) const {
     return fileBaseName(tab.path);
 }
 
-// ---------------------------------------------------------------------------
-// 编辑器内容同步、语法主题着色、预览刷新与 Toast 提示控制
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:EDITOR_STYLING_PREVIEW_AND_MEMORY] Scintilla styling, margins, preview debounce, and memory trim
+// ----------------------------------------------------------------------------
 
-// 用指定 UTF-8 文本重置当前活动标签页内容、撤销栈、滚动位置与预览视图
 void Application::setContent(std::string_view content, bool reusablePlaceholder) {
     TabState* tab = activeTabPtr();
     if (!tab) return;
@@ -11145,6 +11135,8 @@ void Application::setContent(std::string_view content, bool reusablePlaceholder)
     tab->caretPos = 0;
     tab->anchorPos = 0;
     tab->editorScrollPx = 0;
+    tab->editorTopDocLine = 0.0;
+    tab->hasSavedTopDocLine = false;
     tab->editorXOffset = 0;
     tab->previewScrollRatio = 0.0;
     setEditorText(content);
@@ -11169,6 +11161,7 @@ void Application::setEditorText(std::string_view textValue) {
     sciSend(SCI_SETSAVEPOINT, 0, 0);
 }
 
+// Perf: Direct read-only view into Scintilla's internal buffer (zero copy); invalidated on any subsequent edit.
 std::string_view Application::activeEditorView() const {
     if (!editor_) return {};
     const auto length = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
@@ -11203,7 +11196,6 @@ void Application::updateLineNumberMargin() {
     updateEditorMargins();
 }
 
-// 统一计算 Scintilla 行号宽度与限制行宽时的左右居中留白，保持滚动条紧贴边缘且避免无变化时重复触发重排
 void Application::updateEditorMargins() {
     if (!editor_ || !window_) return;
     const int dpi = px::windowDpi(window_);
@@ -11257,10 +11249,23 @@ void Application::updateEditorMargins() {
     }
 }
 
+void Application::syncEditorTechnology() {
+    if (!editor_) return;
+    const bool wantDWrite =
+        (_wcsicmp(resolvedFonts_.en.c_str(), resolvedFonts_.zh.c_str()) != 0 ||
+         _wcsicmp(resolvedFonts_.code.c_str(), resolvedFonts_.zh.c_str()) != 0);
+    const int targetTech = wantDWrite ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT;
+    if (sciSend(SCI_GETTECHNOLOGY, 0, 0) != targetTech) {
+        sciSend(SCI_SETTECHNOLOGY, targetTech, 0);
+    }
+    syncEditorBufferedDraw();
+}
+
+// Win32: Scintilla's internal double-buffering conflicts with DirectWrite DC and Acrylic
+// alpha patching; disable SCI_SETBUFFEREDDRAW whenever either is active.
 void Application::syncEditorBufferedDraw() {
     if (!editor_) return;
     const bool useDWrite = (sciSend(SCI_GETTECHNOLOGY, 0, 0) != SC_TECHNOLOGY_DEFAULT);
-    // DirectWriteDC 或 Win11 Acrylic（已由 ScintillaWin opaqueDib 承接离屏合成）下关闭 pixmapLine 双重离屏缓冲
     sciSend(SCI_SETBUFFEREDDRAW, (useDWrite || acrylicBackdrop_) ? 0 : 1, 0);
 }
 
@@ -11273,11 +11278,15 @@ void Application::setEditorHiddenCacheState(bool hidden) {
         editorCacheTrimmed_ = true;
     } else if (editorCacheTrimmed_) {
         sciSend(SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
-        sciSend(SCI_SETPOSITIONCACHE, 256, 0);
+        sciSend(SCI_SETPOSITIONCACHE, 4096, 0);
+        sciSend(SCI_SETLAYOUTTHREADS,
+            static_cast<WPARAM>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u)), 0);
         editorCacheTrimmed_ = false;
     }
 }
 
+// Perf: Release transient GDI/D2D buffers and compact process working set on background idle
+// or minimize; Minimized tier also drops snapshots, font preview surfaces, and Scintilla layout cache.
 void Application::trimMemory(TrimLevel level) {
     if (window_ && IsWindow(window_)) {
         KillTimer(window_, TIMER_MAIN_BUF_TRIM);
@@ -11299,7 +11308,7 @@ void Application::trimMemory(TrimLevel level) {
     px::trimScratchBuffers();
 
     if (level == TrimLevel::Idle) {
-        previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/false, /*releaseDocCaches=*/false);
+        previewView_.releaseTransientBuffers(false, false);
         if (editor_) {
             sciSend(SCI_WIN_TRIM_GRAPHICS, 0, 0);
         }
@@ -11322,7 +11331,7 @@ void Application::trimMemory(TrimLevel level) {
         fontPreviewSurface_.reset();
         pageEditSnapValid_ = false;
         pageSettingsSnapValid_ = false;
-        previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/true, /*releaseDocCaches=*/true);
+        previewView_.releaseTransientBuffers(true, true);
         setEditorHiddenCacheState(true);
         trimSystemFontCache();
     }
@@ -11330,7 +11339,6 @@ void Application::trimMemory(TrimLevel level) {
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 }
 
-// 应用 Scintilla 字体组合、调色板配色、Markdown 与 VS Code 风格代码块样式、换行与行号宽度
 void Application::applyEditorTheme() {
     if (!editor_) return;
     const ResolvedFonts& rf = resolvedFonts_;
@@ -11437,8 +11445,6 @@ void Application::applyEditorTheme() {
         sciSend(SCI_STYLESETUNDERLINE, style, style == Link);
     }
 
-    // 专用 LaTeX 数学公式词法样式（槽位 40..48，避开 Scintilla 预留区 32..39）：
-    // 去除旧版整块紫底，沿用编辑器底色并按深/浅主题精细区分定界符、命令、环境、括号、运算符、转义、数字与注释。
     const auto setMathTokenStyle = [&](int style, COLORREF fg, bool bold = false, bool italic = false) {
         sciSend(SCI_STYLESETFONT, style, reinterpret_cast<LPARAM>(codeFontSpec.c_str()));
         sciSend(SCI_STYLESETFORE, style, fg);
@@ -11449,28 +11455,29 @@ void Application::applyEditorTheme() {
         sciSend(SCI_STYLESETUNDERLINE, style, 0);
     };
     if (palette_.dark) {
-        setMathTokenStyle(MathDelim,    RGB(0xE5, 0xC0, 0x7B), true,  false); // $, $$
-        setMathTokenStyle(MathCommand,  RGB(0x56, 0x9C, 0xD6), false, false); // \int, \frac, \sin
-        setMathTokenStyle(MathKeyword,  RGB(0xC5, 0x86, 0xC0), false, false); // \begin, \end, \displaystyle
-        setMathTokenStyle(MathEnv,      RGB(0x4E, 0xC9, 0xB0), true,  false); // aligned, pmatrix, cases
-        setMathTokenStyle(MathBracket,  RGB(0xDC, 0xDC, 0xAA), false, false); // { } [ ] ( )
-        setMathTokenStyle(MathOperator, RGB(0xCE, 0x91, 0x78), false, false); // &, ^, _, =, +, -, |
-        setMathTokenStyle(MathEscape,   RGB(0xD7, 0xBA, 0x7D), false, false); // \\, \,, \;, \{, \}
-        setMathTokenStyle(MathNumber,   RGB(0xB5, 0xCE, 0xA8), false, false); // 0..9
-        setMathTokenStyle(MathComment,  RGB(0x6A, 0x99, 0x55), false, true);  // % comment
+        setMathTokenStyle(MathDelim,    RGB(0xE5, 0xC0, 0x7B), true,  false);
+        setMathTokenStyle(MathCommand,  RGB(0x56, 0x9C, 0xD6), false, false);
+        setMathTokenStyle(MathKeyword,  RGB(0xC5, 0x86, 0xC0), false, false);
+        setMathTokenStyle(MathEnv,      RGB(0x4E, 0xC9, 0xB0), true,  false);
+        setMathTokenStyle(MathBracket,  RGB(0xDC, 0xDC, 0xAA), false, false);
+        setMathTokenStyle(MathOperator, RGB(0xCE, 0x91, 0x78), false, false);
+        setMathTokenStyle(MathEscape,   RGB(0xD7, 0xBA, 0x7D), false, false);
+        setMathTokenStyle(MathNumber,   RGB(0xB5, 0xCE, 0xA8), false, false);
+        setMathTokenStyle(MathComment,  RGB(0x6A, 0x99, 0x55), false, true);
     } else {
-        setMathTokenStyle(MathDelim,    RGB(0xB4, 0x53, 0x09), true,  false); // $, $$
-        setMathTokenStyle(MathCommand,  RGB(0x00, 0x5C, 0xC5), false, false); // \int, \frac, \sin
-        setMathTokenStyle(MathKeyword,  RGB(0x9A, 0x1B, 0xC4), false, false); // \begin, \end, \displaystyle
-        setMathTokenStyle(MathEnv,      RGB(0x0F, 0x76, 0x6E), true,  false); // aligned, pmatrix, cases
-        setMathTokenStyle(MathBracket,  RGB(0x9A, 0x67, 0x00), false, false); // { } [ ] ( )
-        setMathTokenStyle(MathOperator, RGB(0xC2, 0x41, 0x0C), false, false); // &, ^, _, =, +, -, |
-        setMathTokenStyle(MathEscape,   RGB(0xC5, 0x30, 0x30), false, false); // \\, \,, \;, \{, \}
-        setMathTokenStyle(MathNumber,   RGB(0x09, 0x86, 0x58), false, false); // 0..9
-        setMathTokenStyle(MathComment,  RGB(0x00, 0x80, 0x00), false, true);  // % comment
+        setMathTokenStyle(MathDelim,    RGB(0xB4, 0x53, 0x09), true,  false);
+        setMathTokenStyle(MathCommand,  RGB(0x00, 0x5C, 0xC5), false, false);
+        setMathTokenStyle(MathKeyword,  RGB(0x9A, 0x1B, 0xC4), false, false);
+        setMathTokenStyle(MathEnv,      RGB(0x0F, 0x76, 0x6E), true,  false);
+        setMathTokenStyle(MathBracket,  RGB(0x9A, 0x67, 0x00), false, false);
+        setMathTokenStyle(MathOperator, RGB(0xC2, 0x41, 0x0C), false, false);
+        setMathTokenStyle(MathEscape,   RGB(0xC5, 0x30, 0x30), false, false);
+        setMathTokenStyle(MathNumber,   RGB(0x09, 0x86, 0x58), false, false);
+        setMathTokenStyle(MathComment,  RGB(0x00, 0x80, 0x00), false, true);
     }
     sciSend(SCI_SETWRAPMODE, settings_.wordWrap ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
     sciSend(SCI_SETHSCROLLBAR, settings_.wordWrap ? 0 : 1, 0);
+    sciSend(SCI_SETZOOM, 0, 0);
     lastEdMargin0_ = -1;
     lastEdMargin1_ = -1;
     lastEdMarginLeft_ = -1;
@@ -11480,15 +11487,21 @@ void Application::applyEditorTheme() {
     }
 }
 
-// 调用语法高亮器计算全文字节级样式数组并一次性写入 Scintilla
-void Application::restyleEditor() {
+void Application::restyleEditor(const std::vector<unsigned char>* precomputedStyles) {
     restylePending_ = false;
     if (window_) KillTimer(window_, TIMER_RESTYLE_DEBOUNCE);
-    const TabState* tab = activeTabPtr();
+    TabState* tab = activeTabPtr();
     if (!editor_ || !tab) return;
     const auto length = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
     if (length == 0) {
         styles_.clear();
+    } else if (precomputedStyles && precomputedStyles->size() == length) {
+        sciSend(SCI_STARTSTYLING, 0, 0);
+        sciSend(SCI_SETSTYLINGEX, precomputedStyles->size(),
+            reinterpret_cast<LPARAM>(precomputedStyles->data()));
+        tab->needsRestyle = false;
+        updateLineNumberMargin();
+        return;
     } else {
         const char* ptr = reinterpret_cast<const char*>(sciSend(SCI_GETCHARACTERPOINTER, 0, 0));
         if (ptr) {
@@ -11499,20 +11512,17 @@ void Application::restyleEditor() {
             highlightInto(std::string_view(tmp.data(), length), styles_);
         }
     }
-    if (styles_.capacity() > 65536u && length * 4u < styles_.capacity()) {
+    if (styles_.capacity() > 262144u && length * 4u < styles_.capacity()) {
         styles_.shrink_to_fit();
     }
     if (!styles_.empty()) {
         sciSend(SCI_STARTSTYLING, 0, 0);
         sciSend(SCI_SETSTYLINGEX, styles_.size(), reinterpret_cast<LPARAM>(styles_.data()));
     }
-    if (styles_.capacity() > 65536u) {
-        std::vector<unsigned char>().swap(styles_);
-    }
+    tab->needsRestyle = false;
     updateLineNumberMargin();
 }
 
-// 将当前文档推送至 Direct2D 预览视图重新排版，必要时保持滚动位置同步
 void Application::refreshPreview() {
     if (window_) KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
     TabState* tab = activeTabPtr();
@@ -11532,7 +11542,6 @@ void Application::refreshPreview() {
         readEditor();
         mdView = tab->document.utf8;
     }
-    // 测量本次预览重建（解析 + 重排）的实际耗时，供 schedulePreviewRefresh 自适应防抖
     LARGE_INTEGER rebuildT0{}, rebuildT1{}, rebuildFreq{};
     QueryPerformanceFrequency(&rebuildFreq);
     QueryPerformanceCounter(&rebuildT0);
@@ -11550,7 +11559,8 @@ void Application::refreshPreview() {
     }
 }
 
-// 编辑防抖刷新预览：纯源码或设置页隐藏预览时仅置脏标跳过重排；分栏/预览模式按文档体积动态防抖，避免逐字阻塞主线程
+// Perf: Scale typing-to-preview debounce from both document byte size and last measured
+// Markdown rebuild duration (capped at 400 ms) to keep typing latency smooth on large files.
 void Application::schedulePreviewRefresh() {
     previewPendingSync_ = true;
     if (!window_ || !preview_) return;
@@ -11563,7 +11573,6 @@ void Application::schedulePreviewRefresh() {
         ? static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0))
         : (tab ? tab->document.utf8.size() : 0);
     const UINT sizeDelayMs = (bytes <= 2048u) ? 25u : ((bytes <= 16384u) ? 60u : 110u);
-    // 防抖时长随上次重建的实测耗时自适应：重建越慢等待越久，上限 400ms，避免连续输入时逐字重建阻塞主线程
     const UINT adaptiveDelayMs = static_cast<UINT>(std::clamp(lastPreviewRebuildMs_ * 2.0, 0.0, 400.0));
     const UINT delayMs = std::max(sizeDelayMs, adaptiveDelayMs);
     SetTimer(window_, TIMER_PREVIEW_DEBOUNCE, delayMs, nullptr);
@@ -11589,7 +11598,6 @@ void Application::updateMetrics() {
     lineCount_ = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
 }
 
-// 在底部居中显示自动消失的 Toast 通知浮层（默认 2.4 秒后隐藏）
 void Application::showToast(std::wstring_view message, UINT durationMs) {
     if (!window_) return;
     ensureToastWindow();
@@ -11610,14 +11618,12 @@ void Application::hideToast() {
     if (toast_) ShowWindow(toast_, SW_HIDE);
 }
 
-// ---------------------------------------------------------------------------
-// 物理弹簧动画系统（侧栏导航、视图滑块、主题/语言/快捷键筛选/字体分类分段控件）
-// 统一采用临界阻尼二阶弹簧 + QPC 自适应子步积分，保证高刷屏下流畅无抖动。
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:CONTROL_SPRING_ANIMATIONS_AND_FONT_PREVIEW] Segmented/switch springs and D2D font live preview
+// ----------------------------------------------------------------------------
 
 void Application::startNavAnimation(double targetPos) {
     navAnimTarget_ = std::clamp(targetPos, 0.0, 1.0);
-    // 收起态下导航按钮不可见，直接对齐状态，避免后台空跑分层窗体动画与 UpdateLayeredWindow
     if (!window_ || !IsWindowVisible(window_) || IsIconic(window_) || !isRailVisuallyExpanded()) {
         stopNavAnimation();
         navAnimPos_ = navAnimTarget_;
@@ -11753,7 +11759,6 @@ void Application::stepThemeAnimation() {
     const double dt = std::clamp(qpcSeconds(themeAnimLastQpc_, now), 0.001, 0.033);
     themeAnimLastQpc_ = now;
 
-    // Critically damped Apple-style spring matching sidebar view/nav transitions (~220ms glide)
     constexpr double kStiffness = 420.0;
     constexpr double kDamping = 39.0;
     const double subDt = dt * 0.5;
@@ -11822,7 +11827,6 @@ void Application::stepLangAnimation() {
     const double dt = std::clamp(qpcSeconds(langAnimLastQpc_, now), 0.001, 0.033);
     langAnimLastQpc_ = now;
 
-    // Critically damped Apple-style spring identical to Theme Mode segmented control (~220ms glide)
     constexpr double kStiffness = 420.0;
     constexpr double kDamping = 39.0;
     const double subDt = dt * 0.5;
@@ -11891,7 +11895,6 @@ void Application::stepPreviewPosAnimation() {
     const double dt = std::clamp(qpcSeconds(previewPosAnimLastQpc_, now), 0.001, 0.033);
     previewPosAnimLastQpc_ = now;
 
-    // Critically damped Apple-style spring identical to Theme / Language segmented controls (~220ms glide)
     constexpr double kStiffness = 420.0;
     constexpr double kDamping = 39.0;
     const double subDt = dt * 0.5;
@@ -11960,7 +11963,6 @@ void Application::stepRailPosAnimation() {
     const double dt = std::clamp(qpcSeconds(railPosAnimLastQpc_, now), 0.001, 0.033);
     railPosAnimLastQpc_ = now;
 
-    // Critically damped Apple-style spring identical to Theme / Language segmented controls (~220ms glide)
     constexpr double kStiffness = 420.0;
     constexpr double kDamping = 39.0;
     const double subDt = dt * 0.5;
@@ -12039,7 +12041,6 @@ void Application::stepHkFilterAnimation() {
     const double dt = std::clamp(qpcSeconds(hkFilterAnimLastQpc_, now), 0.001, 0.033);
     hkFilterAnimLastQpc_ = now;
 
-    // Critically damped Apple-style spring matching Theme Mode segmented control (~220ms glide)
     constexpr double kStiffness = 420.0;
     constexpr double kDamping = 39.0;
     const double subDt = dt * 0.5;
@@ -12132,17 +12133,12 @@ void Application::stepFontCatAnimation() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 字体设置应用与 Direct2D / DirectWrite 混合排版实时预览
-// ---------------------------------------------------------------------------
-
 std::wstring Application::activeFontSchemeLabel() const {
     return settings_.fonts.isAllDefault()
         ? tr(L"\u7CFB\u7EDF\u9ED8\u8BA4", L"System Default")
         : tr(L"\u81EA\u5B9A\u4E49", L"Custom");
 }
 
-// 持久化字体配置并同步刷新全局 UI 字体、Scintilla、预览视图及字体实时预览缓存
 void Application::applyFontSettings(std::wstring_view toastMsg) {
     ++fontVerifyGen_;
     saveSettings(settings_);
@@ -12153,15 +12149,10 @@ void Application::applyFontSettings(std::wstring_view toastMsg) {
     tabLabelsDirty_ = true;
     }
     if (fontPreviewSurface_) fontPreviewSurface_->invalidate();
+    // Win32: GDI Scintilla technology supports only a single font face per style; switch to
+    // SC_TECHNOLOGY_DIRECTWRITEDC when Latin/CJK/code fonts differ so mixed-script fallback works.
     if (editor_) {
-        const bool wantDWrite =
-            (_wcsicmp(resolvedFonts_.en.c_str(), resolvedFonts_.zh.c_str()) != 0 ||
-             _wcsicmp(resolvedFonts_.code.c_str(), resolvedFonts_.zh.c_str()) != 0);
-        const int targetTech = wantDWrite ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT;
-        if (sciSend(SCI_GETTECHNOLOGY, 0, 0) != targetTech) {
-            sciSend(SCI_SETTECHNOLOGY, targetTech, 0);
-            sciSend(SCI_SETBUFFEREDDRAW, wantDWrite ? 0 : 1, 0);
-        }
+        syncEditorTechnology();
         applyEditorTheme();
         restyleEditor();
     }
@@ -12189,7 +12180,6 @@ void Application::applyFontSettings(std::wstring_view toastMsg) {
     }
 }
 
-// 渲染字体设置子页的中英混排正文、代码块及 LaTeX 数学公式实时预览（命中缓存时直接 BitBlt）
 void Application::paintFontLivePreview(HDC dc, const RECT& bounds, int dpi) {
     const int w = static_cast<int>(bounds.right - bounds.left);
     const int h = static_cast<int>(bounds.bottom - bounds.top);
@@ -12234,14 +12224,12 @@ void Application::paintFontLivePreview(HDC dc, const RECT& bounds, int dpi) {
         surf.dcTarget->BeginDraw();
         surf.dcTarget->Clear(toD2d(palette_.cardBg));
 
-        // Rounded preview sub-surface inside Card 2
         const D2D1_ROUNDED_RECT bgRr{D2D1_RECT_F{0.5f, 0.5f, static_cast<float>(w) - 0.5f, static_cast<float>(h) - 0.5f}, r, r};
         surf.brush->SetColor(toD2d(subBg));
         surf.dcTarget->FillRoundedRectangle(&bgRr, surf.brush);
         surf.brush->SetColor(toD2d(borderCol, palette_.dark ? 0.55f : 0.70f));
         surf.dcTarget->DrawRoundedRectangle(&bgRr, surf.brush, 1.0f);
 
-        // Clip text cleanly inside the sub-surface
         surf.dcTarget->PushAxisAlignedClip(
             D2D1_RECT_F{padX * 0.5f, 4.0f * s, static_cast<float>(w) - padX * 0.5f, static_cast<float>(h) - 4.0f * s},
             D2D1_ANTIALIAS_MODE_ALIASED);
@@ -12250,7 +12238,6 @@ void Application::paintFontLivePreview(HDC dc, const RECT& bounds, int dpi) {
         const float codePx = bodyPx * 0.88f;
         const float mathPx = bodyPx * 1.04f;
 
-        // Line 1: Mixed Chinese + English prose
         const std::wstring proseSample = eng
             ? L"Preview: Hello Markdown 2026, \u6625\u98CE\u62C2\u9762\u3002"
             : L"\u9884\u89C8\uFF1A\u6625\u98CE\u62C2\u9762\uFF0CHello Markdown 2026.";
@@ -12273,7 +12260,6 @@ void Application::paintFontLivePreview(HDC dc, const RECT& bounds, int dpi) {
             }
         }
 
-        // Line 2: Code font + Chinese comment inside a subtle code pill strip
         const std::wstring codeSample = eng
             ? L"const auto sum = compute(n); // Code & \u4E2D\u6587\u6CE8\u91CA"
             : L"const auto sum = compute(n); // \u4EE3\u7801\u4E0E\u4E2D\u6587\u6CE8\u91CA";
@@ -12306,7 +12292,6 @@ void Application::paintFontLivePreview(HDC dc, const RECT& bounds, int dpi) {
             }
         }
 
-        // Line 3: 2D LaTeX Math Formula rendered via our live MathBox engine
         {
             const auto mathBox = layoutLatexMath(
                 L"f(x) = \\sum_{k=1}^{n} \\frac{\\alpha_k x^k}{k!} + \\int_{0}^{\\pi} \\sin(t)\\,dt",
@@ -12322,13 +12307,17 @@ void Application::paintFontLivePreview(HDC dc, const RECT& bounds, int dpi) {
 
         surf.dcTarget->PopAxisAlignedClip();
         const HRESULT endHr = surf.dcTarget->EndDraw();
-        if (endHr == D2DERR_RECREATE_TARGET) {
-            if (surf.brush) { surf.brush->Release(); surf.brush = nullptr; }
-            if (surf.dcTarget) { surf.dcTarget->Release(); surf.dcTarget = nullptr; }
+        if (FAILED(endHr)) {
+            surf.valid = false;
+            if (endHr == D2DERR_RECREATE_TARGET) {
+                if (surf.brush) { surf.brush->Release(); surf.brush = nullptr; }
+                if (surf.dcTarget) { surf.dcTarget->Release(); surf.dcTarget = nullptr; }
+            }
             return;
         }
 
-        // Force opaque alpha channel so BitBlt onto alpha-aware Win11 Acrylic backbuffer never punches holes
+        // Win32: Direct2D DCRenderTarget software rasterization can leave alpha=0 in the DIB;
+        // force alpha=0xFF so blitting into an Acrylic-enabled settings surface stays opaque.
         GdiFlush();
         auto* pixels = static_cast<uint32_t*>(surf.bits);
         for (int row = 0; row < h; ++row) {
@@ -12359,11 +12348,6 @@ void Application::paintFontLivePreview(HDC dc, const RECT& bounds, int dpi) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 设置子页离屏快照滑动转场与开关弹性拉伸动画
-// ---------------------------------------------------------------------------
-
-// 分别渲染设置根页与目标子页到离屏位图，供 push/pop 滑动过渡合成使用
 bool Application::captureSettingsTransitionSnapshots(const RECT& client,
     SettingsSubPage subPage, int rootScrollY, int subScrollY) {
     if (!settingsPage_ || client.right <= 0 || client.bottom <= 0 || subPage == SettingsSubPage::Root) return false;
@@ -12378,7 +12362,6 @@ bool Application::captureSettingsTransitionSnapshots(const RECT& client,
     settingsHoverId_ = 0;
     settingsPressId_ = 0;
 
-    // Snapshot 1: Settings Root (reuse clean settingsBuffer_ via zero-copy swap when already on Root)
     settingsSubPage_ = SettingsSubPage::Root;
     settingsScrollY_ = std::max(0, rootScrollY);
     layoutSettings(client);
@@ -12396,12 +12379,15 @@ bool Application::captureSettingsTransitionSnapshots(const RECT& client,
         std::swap(settingsRootSnap_, settingsBuffer_);
         settingsBufClean_ = false;
     } else {
-        HDC rdc = settingsRootSnap_.begin(refDc, client.right, client.bottom, client, acrylicBackdrop_);
-        paintSettings(rdc, client);
-        settingsRootSnap_.finish();
+        HDC rdc = settingsRootSnap_.beginOffscreen(refDc, client.right, client.bottom, client, acrylicBackdrop_);
+        if (rdc) {
+            paintSettings(rdc, client);
+            settingsRootSnap_.finish();
+        } else {
+            settingsRootSnap_.reset();
+        }
     }
 
-    // Snapshot 2: Target Sub-page (Color Scheme or Shortcuts)
     settingsSubPage_ = subPage;
     settingsScrollY_ = std::max(0, subScrollY);
     layoutSettings(client);
@@ -12410,9 +12396,13 @@ bool Application::captureSettingsTransitionSnapshots(const RECT& client,
         settingsScrollY_ = clampedSub;
         layoutSettings(client);
     }
-    HDC sdc = settingsSubSnap_.begin(refDc, client.right, client.bottom, client, acrylicBackdrop_);
-    paintSettings(sdc, client);
-    settingsSubSnap_.finish();
+    HDC sdc = settingsSubSnap_.beginOffscreen(refDc, client.right, client.bottom, client, acrylicBackdrop_);
+    if (sdc) {
+        paintSettings(sdc, client);
+        settingsSubSnap_.finish();
+    } else {
+        settingsSubSnap_.reset();
+    }
 
     ReleaseDC(settingsPage_, refDc);
 
@@ -12423,7 +12413,12 @@ bool Application::captureSettingsTransitionSnapshots(const RECT& client,
     settingsScrollY_ = savedScroll;
     settingsHoverId_ = savedHover;
     settingsPressId_ = savedPress;
-    return true;
+    const bool ready = settingsRootSnap_.hasContent() && settingsSubSnap_.hasContent();
+    if (!ready) {
+        settingsRootSnap_.reset();
+        settingsSubSnap_.reset();
+    }
+    return ready;
 }
 
 void Application::startSubPageAnimation(double targetPos) {
@@ -12474,7 +12469,6 @@ void Application::stepSubPageAnimation() {
     const double dt = std::clamp(qpcSeconds(subPageAnimLastQpc_, now), 0.001, 0.033);
     subPageAnimLastQpc_ = now;
 
-    // Critically damped Apple-style navigation push/pop spring (~320ms smooth glide, zero overshoot)
     constexpr double kStiffness = 380.0;
     constexpr double kDamping = 39.0;
     const double subDt = dt * 0.5;
@@ -12492,10 +12486,8 @@ void Application::stepSubPageAnimation() {
     UpdateWindow(settingsPage_);
 }
 
-// 综合开关按压形变与滑动速度，计算 Apple 风格胶囊滑块的动态拉伸系数 [0, 1]
 float Application::switchStretchFactor(const SwitchAnimState& anim) {
     const float p = std::clamp(static_cast<float>(anim.pressPos), 0.0f, 1.0f);
-    // Subtle velocity-coupled kinetic elongation during glide (peaks ~0.55 mid-flight)
     const float v = std::clamp(static_cast<float>(std::abs(anim.vel)) / 7.2f, 0.0f, 1.0f) * 0.55f;
     return std::clamp(1.0f - (1.0f - p) * (1.0f - v), 0.0f, 1.0f);
 }
@@ -12527,7 +12519,6 @@ void Application::startSwitchAnimation(SwitchAnimState& anim, bool targetChecked
         anim.vel = 0.0;
         return;
     }
-    // Reset frame clock after synchronous command work (e.g. SCI_SETWRAPMODE / toast) so frame 1 never jumps.
     if (switchAnimActive_) {
         switchAnimLastQpc_ = qpcNow();
     } else {
@@ -12593,8 +12584,6 @@ void Application::stepSwitchAnimations() {
     const double dt = std::clamp(qpcSeconds(switchAnimLastQpc_, now), 0.001, 0.033);
     switchAnimLastQpc_ = now;
 
-    // Apple-style organic spring for switch toggle (~240ms glide with gentle micro-settle)
-    // and critically damped spring for smooth tactile press elongation (~140ms).
     constexpr double kPosStiffness = 360.0;
     constexpr double kPosDamping = 32.0;
     constexpr double kPressStiffness = 440.0;
@@ -12678,13 +12667,10 @@ void Application::stepSwitchAnimations() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 主页面（编辑区 <-> 设置页）离屏快照捕获、共享轴转场动画与页面/视图切换
-// 转场期间隐藏原生子窗口，利用捕获的离屏快照执行纵向位移 + 对称交叉淡入淡出。
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:PAGE_TRANSITIONS_AND_NAVIGATION] Offscreen Edit/Settings page transitions and view modes
+// ----------------------------------------------------------------------------
 
-// 通过复用离屏暂存缓冲抓取子窗口内容（editor_ 含滚动条，preview_ 仅客户区），避免每次切换重复分配/释放 DIB；
-// 调用方在写入完成后统一调用一次 makeRectOpaque，避免双重全屏像素遍历。
 void Application::captureChildIntoDc(HWND child, HDC refDc, HDC targetDc, const RECT& childRect, COLORREF fallbackBg) {
     if (!child || !IsWindow(child) || !refDc || !targetDc) return;
     const int w = static_cast<int>(childRect.right - childRect.left);
@@ -12692,15 +12678,13 @@ void Application::captureChildIntoDc(HWND child, HDC refDc, HDC targetDc, const 
     if (w <= 0 || h <= 0) return;
 
     const RECT fullRc{0, 0, w, h};
-    HDC scratchDc = pageChildScratchBuf_.begin(refDc, w, h, fullRc, /*alphaAware=*/false);
+    HDC scratchDc = pageChildScratchBuf_.beginOffscreen(refDc, w, h, fullRc, false);
     if (!scratchDc) return;
 
-    // Fill with cardBg so scrollbar edges or unprinted strips blend seamlessly into the card
     const COLORREF prevBk = SetBkColor(scratchDc, fallbackBg);
     ExtTextOutW(scratchDc, 0, 0, ETO_OPAQUE, &fullRc, nullptr, 0, nullptr);
     SetBkColor(scratchDc, prevBk);
 
-    // 仅编辑器子窗口可能存在原生非客户区水平滚动条，预览窗无原生非客户区控件，跳过多余的 WM_PRINT
     if (child == editor_) {
         SendMessageW(child, WM_PRINT, reinterpret_cast<WPARAM>(scratchDc), PRF_NONCLIENT);
     }
@@ -12732,9 +12716,7 @@ bool Application::captureEditPageSnapshot(HDC refDc, const RECT& client, const R
     const int dpi = px::windowDpi(window_);
     const int pageW = static_cast<int>(pageRect.right - pageRect.left);
     const int pageH = static_cast<int>(pageRect.bottom - pageRect.top);
-    // 始终使用 32bpp 预乘 Alpha 离屏快照，按 pageRect 实际宽高分配并平移原点 (-pageRect.left, -pageRect.top)，
-    // 把顶栏标签条（∨ / 标签页 / +）与下方编辑工作区合为同一整张透明底图层，避免为左侧导轨区多分配像素。
-    HDC edc = pageEditSnap_.begin(refDc, pageW, pageH, pageRect, true, nullptr, pageRect.left, pageRect.top);
+    HDC edc = pageEditSnap_.beginOffscreen(refDc, pageW, pageH, pageRect, true, nullptr, pageRect.left, pageRect.top);
     if (!edc) {
         pageChildScratchBuf_.reset();
         hoveredId_ = savedHover;
@@ -12760,7 +12742,6 @@ bool Application::captureEditPageSnapshot(HDC refDc, const RECT& client, const R
         const int cw = static_cast<int>(cr.right - cr.left);
         const int ch = static_cast<int>(cr.bottom - cr.top);
         if (cw <= 0 || ch <= 0) return;
-        // 预览区优先直接复用已渲染的 Direct2D 离屏缓冲，零重绘、零临时位图分配
         if (!(isPreview && previewView_.blitBackbuffer(edc, cr.left, cr.top, 0, 0, cw, ch))) {
             captureChildIntoDc(child, refDc, edc, cr, palette_.cardBg);
         }
@@ -12774,7 +12755,6 @@ bool Application::captureEditPageSnapshot(HDC refDc, const RECT& client, const R
         capturePane(preview_, true);
     }
 
-    // 在编辑区卡片与子窗口之后绘制顶栏标签条，使激活标签底部凹弧与工作区顶边在同一张快照内无缝融合
     paintTopTabStrip(edc, dpi);
     pageEditSnap_.finish();
     pageChildScratchBuf_.reset();
@@ -12803,7 +12783,7 @@ bool Application::captureSettingsPageSnapshot(HDC refDc, const RECT& settingsRec
         settingsBufClean_ = false;
     } else {
         const RECT sc{0, 0, sw, sh};
-        HDC sdc = pageSettingsSnap_.begin(refDc, sw, sh, sc, acrylicBackdrop_);
+        HDC sdc = pageSettingsSnap_.beginOffscreen(refDc, sw, sh, sc, acrylicBackdrop_);
         if (!sdc) {
             pageSettingsSnapValid_ = false;
             return false;
@@ -12820,7 +12800,6 @@ bool Application::captureSettingsPageSnapshot(HDC refDc, const RECT& settingsRec
     return pageSettingsSnapValid_;
 }
 
-// 捕获编辑区（含顶栏 ∨/+ 按钮与多标签条）与设置页两张离屏快照，为编辑 <-> 设置页面切换动画做准备
 bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSettings) {
     if (!window_ || !settingsPage_ || client.right <= 0 || client.bottom <= 0) return false;
     const RECT pageRect{
@@ -12849,15 +12828,12 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
     bool settingsOk = false;
 
     if (toSettings) {
-        // 1. Capture live Edit workspace while its layout and child panes are current
         flushPendingPreview();
         editOk = captureEditPageSnapshot(refDc, client, pageRect);
         if (editOk) {
-            // 先腾出预览离屏缓冲与布局缓存再分配设置页快照，压低转场瞬时内存峰值
-            previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/true, /*releaseDocCaches=*/true);
+            previewView_.releaseTransientBuffers(true, true);
         }
 
-        // 2. Prepare Settings Root (scroll 0) at target geometry without showing it, then capture
         settingsSubPage_ = SettingsSubPage::Root;
         settingsScrollY_ = 0;
         settingsRootScrollY_ = 0;
@@ -12889,8 +12865,6 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
             return false;
         }
 
-        // 3. Switch logical state and update layout (rail/top bar) while deferring child hiding
-        //    until frame 0 is pre-painted onto window_'s backing surface (prevents WS_CLIPCHILDREN black flash).
         settingsPageVisible_ = true;
         capturingPageSnap_ = true;
         deferChildHideForTransition_ = true;
@@ -12904,9 +12878,6 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
         return true;
     }
 
-    // Returning from Settings -> Edit:
-    // 1. Capture the currently displayed Settings view (preserving active sub-page & scroll offset,
-    //    reusing settingsBuffer_ directly when already cleanly painted at matching size with no pending update)
     const bool canReuseSettingsBuf = settingsLayoutValid_ &&
         settingsHoverId_ == 0 && settingsPressId_ == 0 && !draggingSettingsScroll_ &&
         recordingAction_ == HotkeyAction::None &&
@@ -12932,8 +12903,6 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
     }
     settingsOk = captureSettingsPageSnapshot(refDc, nextSettings, canReuseSettingsBuf);
 
-    // 2. Reset Settings state, lay out Edit panes at current size while keeping editor/preview hidden
-    //    and deferring settingsPage_ hiding until frame 0 is pre-painted.
     settingsSubPage_ = SettingsSubPage::Root;
     settingsScrollY_ = 0;
     settingsRootScrollY_ = 0;
@@ -12953,11 +12922,9 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
         }
     }
     if (settings_.viewMode != ViewMode::Editor) {
-        // MarkdownPreview::setMarkdown 会跳过未变更文本的 md4c 解析与 DirectWrite 重排
         refreshPreview();
     }
 
-    // 3. Capture newly laid-out Edit page offscreen
     if (settings_.viewMode != ViewMode::Preview) {
         setEditorHiddenCacheState(false);
     }
@@ -12980,8 +12947,8 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
     return true;
 }
 
-// 在隐藏子窗口前将转场第 0 帧直接写入主窗口底层重定向位图（临时绕过 WS_CLIPCHILDREN 裁剪），
-// 确保隐藏 editor_/preview_ 分层子窗口的瞬间底层已存在像素完全一致的画面，杜绝黑屏/透洞闪烁。
+// Win32: Temporarily strip WS_CLIPCHILDREN to paint frame 0 across the entire client area
+// before hiding child windows atomically, eliminating the 1-frame blank hole on transition start.
 void Application::presentMainFrameUnclipped(const RECT& client) {
     if (!window_ || client.right <= 0 || client.bottom <= 0) return;
     const LONG_PTR prevStyle = GetWindowLongPtrW(window_, GWL_STYLE);
@@ -13004,7 +12971,8 @@ void Application::presentMainFrameUnclipped(const RECT& client) {
     }
 }
 
-// 以 SWP_NOREDRAW 原子批量隐藏所有可见页面子窗口，避免触发父窗口重擦除与中间闪烁帧
+// Win32: Hide all transitioning child HWNDs in one BeginDeferWindowPos batch with SWP_NOREDRAW
+// right after presentMainFrameUnclipped() has covered them with their captured snapshots.
 void Application::hideTransitionChildrenAtomically() {
     HWND toHide[3]{};
     int count = 0;
@@ -13078,7 +13046,7 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
 
     if (!pageAnimActive_) {
         if (settingsPageVisible_) {
-            previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/true, /*releaseDocCaches=*/true);
+            previewView_.releaseTransientBuffers(true, true);
             setEditorHiddenCacheState(true);
             releaseEditorNcDib();
         } else {
@@ -13117,16 +13085,16 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
                 RECT sc{};
                 GetClientRect(settingsPage_, &sc);
                 if (!settingsLayoutValid_) layoutSettings(sc);
-                showChildSynced(settingsPage_, /*layeredAlphaGate=*/false);
+                showChildSynced(settingsPage_, false);
                 if (GetActiveWindow() == window_) SetFocus(settingsPage_);
             }
         } else {
             hideNoRedraw(settingsPage_);
             const bool showEditor = settings_.viewMode != ViewMode::Preview;
             const bool showPreview = settings_.viewMode != ViewMode::Editor;
-            if (showEditor) showChildSynced(editor_, /*layeredAlphaGate=*/true);
+            if (showEditor) showChildSynced(editor_, true);
             else hideNoRedraw(editor_);
-            if (showPreview) showChildSynced(preview_, /*layeredAlphaGate=*/false);
+            if (showPreview) showChildSynced(preview_, false);
             else hideNoRedraw(preview_);
             if (showEditor && editor_ && GetActiveWindow() == window_) {
                 SetFocus(editor_);
@@ -13153,7 +13121,6 @@ void Application::stepPageAnimation() {
     const double dt = std::clamp(qpcSeconds(pageAnimLastQpc_, now), 0.001, 0.033);
     pageAnimLastQpc_ = now;
 
-    // Critically damped Apple/Material-You spring (~260ms silky glide, zero overshoot)
     constexpr double kStiffness = 430.0;
     constexpr double kDamping = 41.5;
     const double subDt = dt * 0.5;
@@ -13176,7 +13143,6 @@ void Application::stepPageAnimation() {
     UpdateWindow(window_);
 }
 
-// 绘制主页面纵向共享轴滑移与交叉淡入淡出转场帧
 void Application::paintPageTransition(HDC dc, const RECT&, const RECT& dirty) {
     const int dpi = px::windowDpi(window_);
     const int pageW = static_cast<int>(pageSnapRect_.right - pageSnapRect_.left);
@@ -13187,7 +13153,6 @@ void Application::paintPageTransition(HDC dc, const RECT&, const RECT& dirty) {
     if (!IntersectRect(&clipRect, &pageSnapRect_, &dirty)) return;
 
     const double t = std::clamp(pageAnimPos_, 0.0, 1.0);
-    // Subtle vertical shared-axis glide matching the Edit (top) <-> Settings (bottom) rail direction
     const double slideY = std::clamp(static_cast<double>(pageH) * 0.045,
         static_cast<double>(px::dpiScale(20, dpi)),
         static_cast<double>(px::dpiScale(36, dpi)));
@@ -13195,8 +13160,6 @@ void Application::paintPageTransition(HDC dc, const RECT&, const RECT& dirty) {
     const int editOffsetY = -static_cast<int>(std::lround(slideY * t));
     const int settingsOffsetY = static_cast<int>(std::lround(slideY * (1.0 - t)));
 
-    // Symmetric, mid-flight-reversible crossfade curves: keep high combined coverage across midpoint
-    // (eliminating the mid-transition dark/hollow dip) while incoming reaches full opacity before settle.
     const double editAlphaF = std::clamp((0.95 - t) / 0.80, 0.0, 1.0);
     const double settingsAlphaF = std::clamp((t - 0.05) / 0.80, 0.0, 1.0);
     const BYTE editAlpha = static_cast<BYTE>(std::lround(editAlphaF * 255.0));
@@ -13243,7 +13206,6 @@ void Application::paintPageTransition(HDC dc, const RECT&, const RECT& dirty) {
     }
 }
 
-// 切换编辑页与设置页（支持动画中途平滑反向及非动画即时切换）
 void Application::showPage(bool settings, bool animate) {
     if (settingsPageVisible_ == settings) return;
     if (settings) {
@@ -13268,12 +13230,15 @@ void Application::showPage(bool settings, bool animate) {
         middlePressTabIndex_ = -1;
         if (GetCapture() == window_) ReleaseCapture();
     }
+    if (isDraggingAnyScrollbar()) {
+        resetPaneScrollbar(editorScroll_);
+        resetPaneScrollbar(previewScroll_);
+    }
 
     RECT client{};
     const bool validClient = window_ && GetClientRect(window_, &client) &&
         client.right > 0 && client.bottom > 0;
 
-    // Smoothly reverse mid-flight if a page transition is already active at the same window size
     if (animate && pageAnimActive_ && validClient &&
         pageSnapClientW_ == client.right && pageSnapClientH_ == client.bottom) {
         bool snapsOk = pageSettingsSnapValid_ && pageSettingsSnap_.hasContent();
@@ -13318,6 +13283,7 @@ void Application::showPage(bool settings, bool animate) {
                 settingsHoverId_ = 0;
                 settingsPressId_ = 0;
                 draggingSettingsScroll_ = false;
+                if (settingsPage_ && GetCapture() == settingsPage_) ReleaseCapture();
                 settingsLayoutValid_ = false;
             }
             settingsPageVisible_ = settings;
@@ -13370,7 +13336,6 @@ void Application::showPage(bool settings, bool animate) {
             presentMainFrameUnclipped(client);
             hideTransitionChildrenAtomically();
             ValidateRect(window_, nullptr);
-            // 重置时钟原点，避免首帧积分把快照准备耗时算入 dt 造成跳帧
             pageAnimLastQpc_ = qpcNow();
             if (navAnimActive_) navAnimLastQpc_ = pageAnimLastQpc_;
         } else {
@@ -13387,6 +13352,7 @@ void Application::showPage(bool settings, bool animate) {
     settingsHoverId_ = 0;
     settingsPressId_ = 0;
     draggingSettingsScroll_ = false;
+    if (settingsPage_ && GetCapture() == settingsPage_) ReleaseCapture();
     settingsLayoutValid_ = false;
     pageAnimPos_ = settings ? 1.0 : 0.0;
     pageAnimTarget_ = pageAnimPos_;
@@ -13407,7 +13373,7 @@ void Application::showPage(bool settings, bool animate) {
     } else if (settingsPage_) {
         SetFocus(settingsPage_);
         std::vector<unsigned char>().swap(styles_);
-        previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/true, /*releaseDocCaches=*/true);
+        previewView_.releaseTransientBuffers(true, true);
         setEditorHiddenCacheState(true);
         releaseEditorNcDib();
     }
@@ -13416,7 +13382,6 @@ void Application::showPage(bool settings, bool animate) {
     }
 }
 
-// 切换设置子页（根页 / 配色 / 字体 / 快捷键），保留根页滚动位置并触发滑动转场
 void Application::setSettingsSubPage(SettingsSubPage subPage) {
     if (settingsSubPage_ == subPage) return;
     if (subPage == SettingsSubPage::Fonts) {
@@ -13485,6 +13450,7 @@ void Application::setSettingsSubPage(SettingsSubPage subPage) {
     settingsHoverId_ = 0;
     settingsPressId_ = 0;
     draggingSettingsScroll_ = false;
+    if (settingsPage_ && GetCapture() == settingsPage_) ReleaseCapture();
     settingsScrollY_ = (subPage == SettingsSubPage::Root) ? settingsRootScrollY_ : 0;
     settingsLayoutValid_ = false;
 
@@ -13511,7 +13477,6 @@ void Application::setSettingsSubPage(SettingsSubPage subPage) {
     }
 }
 
-// 切换源码 / 双栏 / 预览视图模式，保存配置并驱动侧栏滑块动画
 void Application::setViewMode(ViewMode mode) {
     if (!preview_ && mode != ViewMode::Editor) {
         showToast(tr(
@@ -13532,6 +13497,10 @@ void Application::setViewMode(ViewMode mode) {
             if (window_) KillTimer(window_, TIMER_SPLIT_DRAG);
             if (GetCapture() == window_) ReleaseCapture();
             endSplitDragCompositing(false);
+        }
+        if (isDraggingAnyScrollbar()) {
+            resetPaneScrollbar(editorScroll_);
+            resetPaneScrollbar(previewScroll_);
         }
         settings_.viewMode = mode;
         if (!previewUnavailable_) {
@@ -13568,7 +13537,7 @@ void Application::setViewMode(ViewMode mode) {
     }
     applyViewModeLayoutSynced();
     if (mode == ViewMode::Editor) {
-        previewView_.releaseTransientBuffers(/*releaseDeviceTarget=*/true, /*releaseDocCaches=*/true);
+        previewView_.releaseTransientBuffers(true, true);
     } else if (mode == ViewMode::Preview) {
         std::vector<unsigned char>().swap(styles_);
         setEditorHiddenCacheState(true);
@@ -13579,7 +13548,6 @@ void Application::setViewMode(ViewMode mode) {
     }
 }
 
-// 在阅读预览模式与上一次使用的编辑模式（源码/双栏）之间快速切换
 void Application::toggleReadingView() {
     if (!preview_) {
         showToast(tr(
@@ -13600,9 +13568,9 @@ void Application::toggleReadingView() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 快捷键录制、冲突检测与全局键盘分发
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:HOTKEYS_AND_COMMANDS] Hotkey recording/dispatch and central command router
+// ----------------------------------------------------------------------------
 
 void Application::cancelHotkeyRecording(bool repaint) {
     if (recordingAction_ == HotkeyAction::None && recordingPreviewMods_ == kModNone) return;
@@ -13626,11 +13594,15 @@ bool Application::saveHotkeysOrWarn() {
     return true;
 }
 
-// 录制模式下的按键拦截：实时预览修饰键、Esc 取消、Backspace/Delete 解绑、校验并写入新组合键
+// Invariant: Runs in the main message loop before TranslateMessage so Esc/Backspace/modifier
+// chords are captured without leaking WM_CHAR or triggering global commands while recording.
 bool Application::handleHotkeyRecordMessage(const MSG& msg) {
     if (recordingAction_ == HotkeyAction::None) return false;
     if (!window_ || !settingsPageVisible_ || settingsSubPage_ != SettingsSubPage::Hotkeys) {
         cancelHotkeyRecording(false);
+        return false;
+    }
+    if (msg.hwnd != window_ && !IsChild(window_, msg.hwnd)) {
         return false;
     }
 
@@ -13644,6 +13616,7 @@ bool Application::handleHotkeyRecordMessage(const MSG& msg) {
 
     if (msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP) {
         const uint16_t upVk = static_cast<uint16_t>(msg.wParam);
+        if (upVk == VK_LWIN || upVk == VK_RWIN) return false;
         uint8_t mods = readMods();
         if (upVk == VK_CONTROL || upVk == VK_LCONTROL || upVk == VK_RCONTROL) mods &= static_cast<uint8_t>(~kModCtrl);
         if (upVk == VK_MENU || upVk == VK_LMENU || upVk == VK_RMENU) mods &= static_cast<uint8_t>(~kModAlt);
@@ -13669,7 +13642,10 @@ bool Application::handleHotkeyRecordMessage(const MSG& msg) {
     }
 
     const uint16_t vk = static_cast<uint16_t>(msg.wParam);
-    if (vk == VK_PROCESSKEY) return false;
+    if (vk == VK_PROCESSKEY || vk == VK_LWIN || vk == VK_RWIN ||
+        (GetKeyState(VK_LWIN) & 0x8000) != 0 || (GetKeyState(VK_RWIN) & 0x8000) != 0) {
+        return false;
+    }
 
     uint8_t mods = readMods();
     if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) mods |= kModCtrl;
@@ -13688,20 +13664,17 @@ bool Application::handleHotkeyRecordMessage(const MSG& msg) {
         return true;
     }
 
-    // Ignore auto-repeat while holding down a key
     if ((msg.lParam & 0x40000000) != 0) return true;
 
     const bool eng = isEnglishUi();
     const HotkeyAction target = recordingAction_;
     const std::wstring targetLabel = HotkeyManager::actionLabel(target, eng);
 
-    // Bare Escape cancels recording cleanly
     if (vk == VK_ESCAPE && mods == kModNone) {
         cancelHotkeyRecording(true);
         return true;
     }
 
-    // Bare Backspace or Delete clears/unbinds the command's hotkey
     if ((vk == VK_BACK || vk == VK_DELETE) && mods == kModNone) {
         hotkeys_.clearChord(target);
         const bool saved = saveHotkeysOrWarn();
@@ -13750,20 +13723,43 @@ bool Application::handleHotkeyRecordMessage(const MSG& msg) {
     return true;
 }
 
-// 全局快捷键消息拦截：处理设置页 Esc 返回，并匹配当前上下文可执行的快捷键命令
 bool Application::dispatchHotkeyMessage(const MSG& msg) {
     if (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN) return false;
     if (!window_ || (msg.hwnd != window_ && !IsChild(window_, msg.hwnd))) return false;
 
     const uint16_t vk = static_cast<uint16_t>(msg.wParam);
-    if (vk == VK_PROCESSKEY || HotkeyManager::isModifierVk(vk)) return false;
+    if (vk == VK_PROCESSKEY || vk == VK_LWIN || vk == VK_RWIN || HotkeyManager::isModifierVk(vk)) return false;
+    if ((GetKeyState(VK_LWIN) & 0x8000) != 0 || (GetKeyState(VK_RWIN) & 0x8000) != 0) return false;
+
+    const bool isAltGr = ((GetKeyState(VK_RMENU) & 0x8000) != 0) &&
+                         ((GetKeyState(VK_LCONTROL) & 0x8000) != 0);
+    if (isAltGr) {
+        BYTE ks[256]{};
+        if (GetKeyboardState(ks)) {
+            wchar_t ch[8]{};
+            const UINT scan = static_cast<UINT>((msg.lParam >> 16) & 0xFF);
+            if (ToUnicode(vk, scan, ks, ch, 8, 4) > 0 && ch[0] >= 0x20) {
+                return false;
+            }
+        }
+    }
 
     uint8_t mods = kModNone;
     if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) mods |= kModCtrl;
     if ((GetKeyState(VK_MENU) & 0x8000) != 0) mods |= kModAlt;
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) mods |= kModShift;
 
-    // Escape: close popovers first, or return from Settings sub-page to root / close Settings page
+    if (vk == VK_F4 && mods == kModAlt) {
+        PostMessageW(window_, WM_CLOSE, 0, 0);
+        return true;
+    }
+    if (vk == VK_SPACE && mods == kModAlt) {
+        POINT pt{0, topBarRect_.bottom};
+        ClientToScreen(window_, &pt);
+        showWindowControlMenu(pt.x, pt.y);
+        return true;
+    }
+
     if (vk == VK_ESCAPE && mods == kModNone) {
         if (tabDropdownVisible_) {
             hideTabDropdown();
@@ -13793,7 +13789,6 @@ bool Application::dispatchHotkeyMessage(const MSG& msg) {
     const bool isRepeat = (msg.lParam & 0x40000000) != 0;
     const bool editorBlocked = settingsPageVisible_ || settings_.viewMode == ViewMode::Preview;
 
-    // Pick the first executable match (prefer non-editor-only action when editor isn't active)
     HotkeyAction chosen = HotkeyAction::None;
     for (size_t i = 0; i < matchCount; ++i) {
         const HotkeyAction act = matches[i];
@@ -13804,9 +13799,7 @@ bool Application::dispatchHotkeyMessage(const MSG& msg) {
         break;
     }
     if (chosen == HotkeyAction::None) {
-        // An editor-only hotkey was pressed while on Settings or Preview: consume silently so it
-        // doesn't beep or leak an Alt/Ctrl keystroke to a non-editor view.
-        return true;
+        return false;
     }
 
     const HotkeySpec* sp = HotkeyManager::specFor(chosen);
@@ -13818,7 +13811,6 @@ bool Application::dispatchHotkeyMessage(const MSG& msg) {
     return true;
 }
 
-// 将抽象 HotkeyAction 分发至具体命令、编辑操作或 Markdown 格式化动作
 void Application::executeHotkeyAction(HotkeyAction action) {
     switch (action) {
     case HotkeyAction::NewNote:
@@ -13858,13 +13850,13 @@ void Application::executeHotkeyAction(HotkeyAction action) {
     case HotkeyAction::Tab8: {
         const int idx = static_cast<int>(action) - static_cast<int>(HotkeyAction::Tab1);
         if (idx >= 0 && idx < static_cast<int>(tabs_.size())) {
-            activateTab(idx, /*exitSettings=*/true);
+            activateTab(idx, true);
         }
         break;
     }
     case HotkeyAction::TabLast:
         if (!tabs_.empty()) {
-            activateTab(static_cast<int>(tabs_.size()) - 1, /*exitSettings=*/true);
+            activateTab(static_cast<int>(tabs_.size()) - 1, true);
         }
         break;
     case HotkeyAction::CloseOtherTabs:
@@ -13890,7 +13882,7 @@ void Application::executeHotkeyAction(HotkeyAction action) {
         break;
     case HotkeyAction::ZoomReset:
         if (settings_.fontSizePt != 12) {
-            applyFontSizePt(12, /*saveNow=*/true);
+            applyFontSizePt(12, true);
         }
         showToast(tr(L"\u5B57\u53F7\u5DF2\u91CD\u7F6E\u4E3A 12", L"Font size reset to 12"));
         break;
@@ -13959,7 +13951,7 @@ void Application::executeHotkeyAction(HotkeyAction action) {
         toggleCheckboxLines();
         break;
     case HotkeyAction::ToggleComment:
-        toggleWrapSelection("%%", "%%", /*unwrapHtmlComment=*/true);
+        toggleWrapSelection("%%", "%%", true);
         break;
     case HotkeyAction::ToggleStrike:
         toggleWrapSelection("~~", "~~");
@@ -13996,10 +13988,6 @@ void Application::executeHotkeyAction(HotkeyAction action) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 统一 UI 命令分发（侧栏、顶栏、工具栏、设置页及子页按钮）
-// ---------------------------------------------------------------------------
-
 void Application::handleCommand(UINT id) {
     if (subPageAnimActive_ && id != ID_SETTINGS_OPEN_HOTKEYS && id != ID_SETTINGS_OPEN_PALETTE &&
         id != ID_SETTINGS_OPEN_FONTS && id != ID_SETTINGS_BACK && id != ID_NAV_SETTINGS) {
@@ -14024,7 +14012,6 @@ void Application::handleCommand(UINT id) {
         return;
     }
 
-    // Settings Font sub-page actions
     if (id >= ID_FONT_CAT_BASE && id < ID_FONT_CAT_BASE + kFontCategoryCount) {
         const int prevIdx = static_cast<int>(fontCategory_);
         const int nextIdx = static_cast<int>(id - ID_FONT_CAT_BASE);
@@ -14063,7 +14050,6 @@ void Application::handleCommand(UINT id) {
         return;
     }
 
-    // Settings Hotkeys sub-page actions
     if (id >= ID_HK_FILTER_BASE && id <= ID_HK_FILTER_BASE + 5) {
         cancelHotkeyRecording(false);
         const int prevIdx = activeHotkeyFilterIndex();
@@ -14216,7 +14202,7 @@ void Application::handleCommand(UINT id) {
         if (pageAnimActive_ && !settingsPageVisible_) {
             stopPageAnimation(true, true);
         }
-        createNewTab({}, /*reusablePlaceholder=*/true, /*activate=*/true);
+        createNewTab({}, true, true);
         if (pageAnimActive_ && settingsPageVisible_) {
             pageEditSnapValid_ = false;
         }
@@ -14228,13 +14214,13 @@ void Application::handleCommand(UINT id) {
         break;
     case ID_TAB_NEXT:
         if (tabs_.size() > 1) {
-            activateTab((activeTab_ + 1) % static_cast<int>(tabs_.size()), /*exitSettings=*/true);
+            activateTab((activeTab_ + 1) % static_cast<int>(tabs_.size()), true);
         }
         break;
     case ID_TAB_PREV:
         if (tabs_.size() > 1) {
             const int n = static_cast<int>(tabs_.size());
-            activateTab((activeTab_ - 1 + n) % n, /*exitSettings=*/true);
+            activateTab((activeTab_ - 1 + n) % n, true);
         }
         break;
     case ID_TAB_SCROLL_LEFT:
@@ -14492,12 +14478,12 @@ void Application::handleCommand(UINT id) {
         break;
     case ID_FONT_DEC:
         if (settings_.fontSizePt > 10) {
-            applyFontSizePt(settings_.fontSizePt - 1, /*saveNow=*/true);
+            applyFontSizePt(settings_.fontSizePt - 1, true);
         }
         break;
     case ID_FONT_INC:
         if (settings_.fontSizePt < 20) {
-            applyFontSizePt(settings_.fontSizePt + 1, /*saveNow=*/true);
+            applyFontSizePt(settings_.fontSizePt + 1, true);
         }
         break;
     case ID_FORMAT_H1: toggleHeadingLevel(1); break;
@@ -14516,11 +14502,10 @@ void Application::handleCommand(UINT id) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 文档打开、保存、文件对话框与 PDF 导出
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:FILE_IO_AND_EXTERNAL_IPC] Open/save/PDF COM dialogs and single-instance external file queue
+// ----------------------------------------------------------------------------
 
-// 保存当前活动标签页；saveAs=true 时支持通过另存为对话框导出 PDF
 bool Application::save(bool saveAs, std::wstring* exportedPdfName) {
     if (exportedPdfName) exportedPdfName->clear();
     TabState* tab = activeTabPtr();
@@ -14567,9 +14552,10 @@ void Application::activateWindowFromExternalRequest() {
     SetForegroundWindow(window_);
 }
 
-// 消费来自单实例 WM_COPYDATA 队列的外部打开文件请求：置前主窗口，在已有标签切换或新标签页中打开，并显示反馈提示
+// Invariant: Defers external WM_COPYDATA file opens while a modal dialog disables window_
+// (WM_ENABLE re-posts WM_OPEN_EXTERNAL_FILES once the modal dialog closes).
 void Application::processPendingExternalFiles() {
-    if (!externalOpenReady_ || windowClosing_ || !window_) return;
+    if (!externalOpenReady_ || windowClosing_ || exportingPdf_ || !window_) return;
     if (!IsWindowEnabled(window_)) return;
     if (!pendingExternalActivate_ && pendingExternalFiles_.empty()) return;
 
@@ -14628,12 +14614,11 @@ bool Application::open() {
     return chooseFile(false);
 }
 
-// 打开磁盘文件：若已在某标签页打开则直接切换，否则复用空白占位页或新建标签页加载
 bool Application::openFile(const std::wstring& selectedPath, bool* switchedExisting) {
     if (switchedExisting) *switchedExisting = false;
     const int existingIdx = findTabByPath(selectedPath);
     if (existingIdx >= 0) {
-        activateTab(existingIdx, /*exitSettings=*/false);
+        activateTab(existingIdx, false);
         if (switchedExisting) *switchedExisting = true;
         return true;
     }
@@ -14647,7 +14632,7 @@ bool Application::openFile(const std::wstring& selectedPath, bool* switchedExist
         return false;
     }
 
-    return applyOpenedDocument(selectedPath, std::move(data), nullptr, /*deferHeavyWork=*/false, nullptr);
+    return applyOpenedDocument(selectedPath, std::move(data), nullptr, false, nullptr);
 }
 
 bool Application::applyOpenedDocument(
@@ -14655,15 +14640,18 @@ bool Application::applyOpenedDocument(
     Document&& data,
     ParsedMarkdownDoc* preParsed,
     bool deferHeavyWork,
-    uint64_t* outTabId) {
+    uint64_t* outTabId,
+    const std::vector<unsigned char>* preStyled) {
     if (outTabId) *outTabId = 0;
+    const size_t preParsedLen = data.utf8.size();
+    const uint64_t preParsedHash = (preParsed && *preParsed) ? hashMarkdownUtf8(data.utf8) : 0;
 
-    auto scheduleDeferredRestyleAndPreview = [&](uint64_t tabId) {
+    auto scheduleDeferredPreview = [&](uint64_t tabId) {
         if (window_) {
-            restylePending_ = true;
-            SetTimer(window_, TIMER_RESTYLE_DEBOUNCE, 1, nullptr);
             if (preview_ && preParsed && *preParsed) {
                 pendingStartupPreviewTabId_ = tabId;
+                pendingStartupPreviewLen_ = preParsedLen;
+                pendingStartupPreviewHash_ = preParsedHash;
                 pendingStartupPreviewDoc_ = std::move(*preParsed);
                 PostMessageW(window_, WM_STARTUP_PREVIEW_READY, 0, 0);
             } else if (preview_) {
@@ -14679,14 +14667,17 @@ bool Application::applyOpenedDocument(
         active->path = selectedPath;
         active->document.bom = data.bom;
         active->reusablePlaceholder = false;
+        active->needsRestyle = true;
         active->caretPos = 0;
         active->anchorPos = 0;
         active->editorScrollPx = 0;
+        active->editorTopDocLine = 0.0;
+        active->hasSavedTopDocLine = false;
         active->editorXOffset = 0;
         active->previewScrollRatio = 0.0;
         active->cachedLabel.clear();
         active->cachedDpi = 0;
-    tabLabelsDirty_ = true;
+        tabLabelsDirty_ = true;
         initializing_ = true;
         setEditorText(data.utf8);
         if (active->sciDoc == 0) {
@@ -14700,21 +14691,26 @@ bool Application::applyOpenedDocument(
         active->dirty = false;
         const uint64_t tabId = active->id;
         if (outTabId) *outTabId = tabId;
+        restyleEditor(preStyled);
+        updateEditorMargins();
+        if (editor_) {
+            InvalidateRect(editor_, nullptr, FALSE);
+        }
         if (deferHeavyWork) {
-            scheduleDeferredRestyleAndPreview(tabId);
+            scheduleDeferredPreview(tabId);
         } else {
-            restyleEditor();
             refreshPreview();
         }
         updateTitle();
         updateMetrics();
         layoutTabBar(true);
         ensureActiveTabVisible();
+        updateWorkspaceScrollbars(false);
         InvalidateRect(window_, &railIslandRect_, FALSE);
         return true;
     }
 
-    const int newIdx = createNewTab(data.utf8, /*reusablePlaceholder=*/false, /*activate=*/true, deferHeavyWork);
+    const int newIdx = createNewTab(data.utf8, false, true, deferHeavyWork, preStyled);
     if (newIdx >= 0 && newIdx < static_cast<int>(tabs_.size())) {
         TabState& tab = tabs_[static_cast<size_t>(newIdx)];
         tab.path = selectedPath;
@@ -14725,7 +14721,7 @@ bool Application::applyOpenedDocument(
         const uint64_t tabId = tab.id;
         if (outTabId) *outTabId = tabId;
         if (deferHeavyWork) {
-            scheduleDeferredRestyleAndPreview(tabId);
+            scheduleDeferredPreview(tabId);
         }
         updateTitle();
         updateMetrics();
@@ -14735,8 +14731,6 @@ bool Application::applyOpenedDocument(
     return true;
 }
 
-// 弹出系统打开/保存文件对话框（优先使用现代 COM IFileSaveDialog / IFileOpenDialog 以避免静态导入 comdlg32.dll
-// 及 32KB 多选缓冲区上限，并在模态调用与 PDF 导出期间防止原始标签指针悬空与窗口重入）
 bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedPdfName) {
     if (exportedPdfName) exportedPdfName->clear();
     if (exportingPdf_) return false;
@@ -14751,7 +14745,6 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
         bool exportAsPdf = false;
         bool picked = false;
 
-        // Prefer modern Vista+ IFileSaveDialog so switching file type automatically swaps .md <-> .pdf
         runtime_.ensureCom();
         IFileSaveDialog* saveDlg = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -14821,8 +14814,8 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
             }
             saveDlg->Release();
             if (!picked) return false;
+        // Fallback: If COM IFileSaveDialog fails to instantiate, load comdlg32.dll dynamically.
         } else {
-            // Fallback to dynamically loaded GetSaveFileNameW if COM file dialog is unavailable (unloaded on scope exit)
             ScopedModule comdlg{LoadLibraryExW(L"comdlg32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
             using GetSaveFileNameWFn = BOOL(WINAPI*)(LPOPENFILENAMEW);
             const auto getSaveFileName = loadSystemProc<GetSaveFileNameWFn>(comdlg.h, "GetSaveFileNameW");
@@ -14848,7 +14841,6 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
             exportAsPdf = allowPdf && (dialog.nFilterIndex == 2 || hasPdfExtension(selectedPath));
         }
 
-        // 跨越模态消息循环后按 tabId 重新定位目标标签页，杜绝 vector 扩容导致悬空指针
         const int resolvedIdx = findTabById(targetTabId);
         if (resolvedIdx < 0) return false;
         TabState* tab = &tabs_[static_cast<size_t>(resolvedIdx)];
@@ -14891,14 +14883,32 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
                         EnableWindow(app->window_, TRUE);
                         SetForegroundWindow(app->window_);
                     }
+                    if (!app->windowClosing_ && app->window_ && IsWindow(app->window_) && IsWindowEnabled(app->window_)) {
+                        bool hasStartupReady = false;
+                        {
+                            std::lock_guard<std::mutex> lock(app->startupIoMutex_);
+                            hasStartupReady = !app->completedStartupFiles_.empty();
+                        }
+                        if (hasStartupReady) {
+                            PostMessageW(app->window_, WM_STARTUP_FILE_READY, 0, 0);
+                        }
+                        if (app->externalOpenReady_ &&
+                            (app->pendingExternalActivate_ || !app->pendingExternalFiles_.empty())) {
+                            PostMessageW(app->window_, WM_OPEN_EXTERNAL_FILES, 0, 0);
+                        }
+                    }
                 }
             } exportGuard(this);
 
             HCURSOR prevCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
             std::wstring error;
             const bool ok = exportMarkdownToPdf(contentView, pdfOpts, error);
-            if (tab->sciDoc != 0 && !tab->document.utf8.empty()) {
-                std::string().swap(tab->document.utf8);
+            const int postIdx = findTabById(targetTabId);
+            if (postIdx >= 0) {
+                TabState& postTab = tabs_[static_cast<size_t>(postIdx)];
+                if (postTab.sciDoc != 0 && !postTab.document.utf8.empty()) {
+                    std::string().swap(postTab.document.utf8);
+                }
             }
             SetCursor(prevCursor);
             HeapCompact(GetProcessHeap(), 0);
@@ -14929,17 +14939,60 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
             showPixelDialog(window_, instance_, palette_, errSpec);
             return false;
         }
-        const int afterWriteIdx = findTabById(targetTabId);
+        int afterWriteIdx = findTabById(targetTabId);
         if (afterWriteIdx < 0) return true;
-        TabState& savedTab = tabs_[static_cast<size_t>(afterWriteIdx)];
-        savedTab.path = selectedPath;
-        savedTab.dirty = false;
-        savedTab.reusablePlaceholder = false;
-        savedTab.cachedLabel.clear();
-        savedTab.cachedDpi = 0;
+        {
+            TabState& savedTab = tabs_[static_cast<size_t>(afterWriteIdx)];
+            savedTab.path = selectedPath;
+            savedTab.dirty = false;
+            savedTab.reusablePlaceholder = false;
+            savedTab.cachedLabel.clear();
+            savedTab.cachedDpi = 0;
+            if (editor_ && savedTab.sciDoc != 0) {
+                if (afterWriteIdx == activeTab_) {
+                    sciSend(SCI_SETSAVEPOINT, 0, 0);
+                } else {
+                    const intptr_t activeDoc = (activeTab_ >= 0 && activeTab_ < static_cast<int>(tabs_.size()))
+                        ? tabs_[static_cast<size_t>(activeTab_)].sciDoc : 0;
+                    initializing_ = true;
+                    syncingScroll_ = true;
+                    sciSend(SCI_SETDOCPOINTER, 0, savedTab.sciDoc);
+                    sciSend(SCI_SETSAVEPOINT, 0, 0);
+                    if (activeDoc != 0) {
+                        sciSend(SCI_SETDOCPOINTER, 0, activeDoc);
+                    }
+                    initializing_ = false;
+                    syncingScroll_ = false;
+                }
+            }
+        }
+        const std::wstring targetKey = canonicalFilePathKey(selectedPath);
+        bool reboundActive = false;
+        if (!targetKey.empty()) {
+            for (int i = static_cast<int>(tabs_.size()) - 1; i >= 0; --i) {
+                if (i == afterWriteIdx) continue;
+                if (tabs_[static_cast<size_t>(i)].path.empty()) continue;
+                if (canonicalFilePathKey(tabs_[static_cast<size_t>(i)].path) != targetKey) continue;
+                const intptr_t dupDoc = tabs_[static_cast<size_t>(i)].sciDoc;
+                if (i == activeTab_ && editor_) {
+                    const intptr_t keepDoc = tabs_[static_cast<size_t>(afterWriteIdx)].sciDoc;
+                    initializing_ = true;
+                    sciSend(SCI_SETDOCPOINTER, 0, keepDoc);
+                    initializing_ = false;
+                    reboundActive = true;
+                }
+                if (editor_ && dupDoc != 0) {
+                    sciSend(SCI_RELEASEDOCUMENT, 0, dupDoc);
+                }
+                tabs_.erase(tabs_.begin() + i);
+                if (i < afterWriteIdx) --afterWriteIdx;
+                if (i < activeTab_) --activeTab_;
+                else if (i == activeTab_) activeTab_ = afterWriteIdx;
+            }
+        }
         tabLabelsDirty_ = true;
-        if (afterWriteIdx == activeTab_) {
-            sciSend(SCI_SETSAVEPOINT, 0, 0);
+        if (reboundActive) {
+            bindTabToEditor(activeTab_);
         }
         updateTitle();
         updateMetrics();
@@ -14949,7 +15002,6 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
         return true;
     }
 
-    // Prefer modern COM IFileOpenDialog (supports arbitrary multi-select count without 32KB cap or comdlg32.dll import)
     runtime_.ensureCom();
     std::vector<std::wstring> selectedFiles;
     IFileOpenDialog* openDlg = nullptr;
@@ -14992,6 +15044,7 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
             }
         }
         openDlg->Release();
+    // Fallback: If COM IFileOpenDialog fails to instantiate, fall back to GetOpenFileNameW.
     } else {
         ScopedModule comdlg{LoadLibraryExW(L"comdlg32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
         using GetOpenFileNameWFn = BOOL(WINAPI*)(LPOPENFILENAMEW);
@@ -15035,11 +15088,10 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
     return anyOpened;
 }
 
-// ---------------------------------------------------------------------------
-// Markdown 快捷格式化与行级编辑辅助
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:MARKDOWN_EDITING_AND_SCROLL_SYNC] Markdown inline/block edits and bidirectional scroll sync
+// ----------------------------------------------------------------------------
 
-// 校验编辑器是否处于可编辑状态；必要时退出设置页、结束转场动画并从纯预览切回编辑视图
 bool Application::ensureEditorReadyForEdit(bool switchFromPreview) {
     if (!editor_) return false;
     if (settingsPageVisible_) {
@@ -15056,7 +15108,6 @@ bool Application::ensureEditorReadyForEdit(bool switchFromPreview) {
     return true;
 }
 
-// 删除光标所在行或选区跨越的所有整行（单步可撤销）
 void Application::deleteSelectedLines() {
     if (!ensureEditorReadyForEdit(false)) return;
     const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
@@ -15069,29 +15120,24 @@ void Application::deleteSelectedLines() {
     }
 
     sciSend(SCI_BEGINUNDOACTION, 0, 0);
-    if (firstLine == lastLine) {
-        sciSend(SCI_LINEDELETE, 0, 0);
-    } else {
-        const auto lineCount = sciSend(SCI_GETLINECOUNT, 0, 0);
-        const auto docLen = sciSend(SCI_GETTEXTLENGTH, 0, 0);
-        auto delStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
-        auto delEnd = (lastLine + 1 < lineCount)
-            ? sciSend(SCI_POSITIONFROMLINE, lastLine + 1, 0)
-            : docLen;
-        if (lastLine + 1 >= lineCount && firstLine > 0) {
-            delStart = sciSend(SCI_GETLINEENDPOSITION, firstLine - 1, 0);
-        }
-        sciSend(SCI_SETTARGETSTART, static_cast<WPARAM>(delStart), 0);
-        sciSend(SCI_SETTARGETEND, static_cast<WPARAM>(delEnd), 0);
-        sciSend(SCI_REPLACETARGET, 0, reinterpret_cast<LPARAM>(""));
-        const auto nextPos = std::min(delStart, static_cast<LRESULT>(sciSend(SCI_GETTEXTLENGTH, 0, 0)));
-        sciSend(SCI_GOTOPOS, static_cast<WPARAM>(nextPos), 0);
+    const auto lineCount = sciSend(SCI_GETLINECOUNT, 0, 0);
+    const auto docLen = sciSend(SCI_GETTEXTLENGTH, 0, 0);
+    auto delStart = sciSend(SCI_POSITIONFROMLINE, firstLine, 0);
+    auto delEnd = (lastLine + 1 < lineCount)
+        ? sciSend(SCI_POSITIONFROMLINE, lastLine + 1, 0)
+        : docLen;
+    if (lastLine + 1 >= lineCount && firstLine > 0) {
+        delStart = sciSend(SCI_GETLINEENDPOSITION, firstLine - 1, 0);
     }
+    sciSend(SCI_SETTARGETSTART, static_cast<WPARAM>(delStart), 0);
+    sciSend(SCI_SETTARGETEND, static_cast<WPARAM>(delEnd), 0);
+    sciSend(SCI_REPLACETARGET, 0, reinterpret_cast<LPARAM>(""));
+    const auto nextPos = std::min(delStart, static_cast<LRESULT>(sciSend(SCI_GETTEXTLENGTH, 0, 0)));
+    sciSend(SCI_GOTOPOS, static_cast<WPARAM>(nextPos), 0);
     sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
 }
 
-// 对选中行批量增加制表符缩进或移除行首缩进（1 个 Tab 或最多 4 个空格）
 void Application::indentSelection(bool indent) {
     if (!ensureEditorReadyForEdit(false)) return;
     const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
@@ -15144,7 +15190,8 @@ void Application::indentSelection(bool indent) {
     SetFocus(editor_);
 }
 
-// 切换行内成对 Markdown 标记（如 **、*、`、~~、==、%%），支持剥离已有标记及 HTML 注释
+// Toggles inline Markdown delimiters around selection (or inserts empty pair),
+// distinguishing *italic* from **bold** and optionally unwrapping <!-- HTML comments -->.
 void Application::toggleWrapSelection(std::string_view prefix, std::string_view suffix, bool unwrapHtmlComment) {
     if (!ensureEditorReadyForEdit(true)) return;
 
@@ -15182,7 +15229,6 @@ void Application::toggleWrapSelection(std::string_view prefix, std::string_view 
 
     sciSend(SCI_BEGINUNDOACTION, 0, 0);
 
-    // Optional unwrap for HTML comments <!-- ... --> when toggling comments
     if (unwrapHtmlComment) {
         if (sel.size() >= 7 && sel.rfind("<!--", 0) == 0 && sel.compare(sel.size() - 3, 3, "-->") == 0) {
             std::string inner = sel.substr(4, sel.size() - 7);
@@ -15211,14 +15257,13 @@ void Application::toggleWrapSelection(std::string_view prefix, std::string_view 
     const LRESULT preLen = static_cast<LRESULT>(prefix.size());
     const LRESULT sufLen = static_cast<LRESULT>(suffix.size());
 
-    // Case 1: Selected text itself includes the markers (e.g. selected "**bold**")
     bool selHasMarkers = sel.size() >= prefix.size() + suffix.size() &&
         sel.compare(0, prefix.size(), prefix) == 0 &&
         sel.compare(sel.size() - suffix.size(), suffix.size(), suffix) == 0;
     if (selHasMarkers && prefix == "*" && suffix == "*" && sel.size() >= 4 &&
         sel[0] == '*' && sel[1] == '*' && sel[sel.size() - 1] == '*' && sel[sel.size() - 2] == '*' &&
         !(sel.size() >= 6 && sel[2] == '*' && sel[sel.size() - 3] == '*')) {
-        selHasMarkers = false; // "**bold**" should wrap to "***bold***" when toggling italic
+        selHasMarkers = false;
     }
     if (selHasMarkers) {
         const std::string inner = sel.substr(prefix.size(), sel.size() - prefix.size() - suffix.size());
@@ -15230,7 +15275,6 @@ void Application::toggleWrapSelection(std::string_view prefix, std::string_view 
         return;
     }
 
-    // Case 2: Selection (or empty caret) is immediately surrounded by the markers
     if (matchesAt(start - preLen, prefix) && matchesAt(end, suffix) && !isBoldNotItalic(start, end)) {
         sciSend(SCI_SETTARGETSTART, static_cast<WPARAM>(start - preLen), 0);
         sciSend(SCI_SETTARGETEND, static_cast<WPARAM>(end + sufLen), 0);
@@ -15242,7 +15286,6 @@ void Application::toggleWrapSelection(std::string_view prefix, std::string_view 
         return;
     }
 
-    // Case 3: Wrap selection (or insert empty pair with cursor between markers like Obsidian)
     std::string replacement;
     replacement.reserve(prefix.size() + sel.size() + suffix.size());
     replacement.append(prefix);
@@ -15256,7 +15299,6 @@ void Application::toggleWrapSelection(std::string_view prefix, std::string_view 
     SetFocus(editor_);
 }
 
-// 插入 Markdown 链接：选区为 URL 时填入括号内，普通文本填入方括号内，并自动定位光标
 void Application::insertMarkdownLink() {
     if (!ensureEditorReadyForEdit(true)) return;
     const auto start = sciSend(SCI_GETSELECTIONSTART, 0, 0);
@@ -15291,7 +15333,6 @@ void Application::insertMarkdownLink() {
 
 namespace {
 
-// Scintilla 单行文本读写与缩进/有序列表/无序列表前缀解析辅助函数
 std::string readScintillaLine(HWND editor, LRESULT line) {
     const auto start = SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0);
     const auto end = SendMessageW(editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0);
@@ -15318,7 +15359,6 @@ size_t leadingIndentLen(std::string_view line) {
     return i;
 }
 
-// Matches "<digits>. " at start of sv; returns length of prefix including trailing space, or 0.
 size_t orderedMarkerLen(std::string_view sv) {
     size_t i = 0;
     while (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') ++i;
@@ -15328,7 +15368,6 @@ size_t orderedMarkerLen(std::string_view sv) {
     return 0;
 }
 
-// Matches "- ", "* ", or "+ " at start of sv; returns 2 or 0.
 size_t bulletMarkerLen(std::string_view sv) {
     if (sv.size() >= 2 && (sv[0] == '-' || sv[0] == '*' || sv[0] == '+') && sv[1] == ' ') {
         return 2;
@@ -15336,9 +15375,8 @@ size_t bulletMarkerLen(std::string_view sv) {
     return 0;
 }
 
-} // namespace
+}
 
-// 切换选中行的 Markdown 标题级别（1~6 级）：同级则取消标题，异级则替换为目标级别
 void Application::toggleHeadingLevel(int level) {
     if (level < 1 || level > 6 || !ensureEditorReadyForEdit(true)) return;
     const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
@@ -15394,7 +15432,6 @@ void Application::toggleHeadingLevel(int level) {
     SetFocus(editor_);
 }
 
-// 切换选中行的引用块（> ）前缀：全部已引用时移除，否则统一补全
 void Application::toggleQuoteLines() {
     if (!ensureEditorReadyForEdit(true)) return;
     const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
@@ -15448,7 +15485,6 @@ void Application::toggleQuoteLines() {
     SetFocus(editor_);
 }
 
-// 切换选中行的无序列表（- ）前缀（可将有序列表直接转换为无序列表）
 void Application::toggleBulletListLines() {
     if (!ensureEditorReadyForEdit(true)) return;
     const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
@@ -15506,7 +15542,6 @@ void Application::toggleBulletListLines() {
     SetFocus(editor_);
 }
 
-// 切换选中行的有序列表（1. 2. ...）前缀并自动连续编号
 void Application::toggleOrderedListLines() {
     if (!ensureEditorReadyForEdit(true)) return;
     const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
@@ -15563,7 +15598,6 @@ void Application::toggleOrderedListLines() {
     SetFocus(editor_);
 }
 
-// 循环切换选中行的待办任务复选框（普通行 -> - [ ] -> - [x] -> - [ ]）
 void Application::toggleCheckboxLines() {
     if (!ensureEditorReadyForEdit(true)) return;
     const auto selStart = sciSend(SCI_GETSELECTIONSTART, 0, 0);
@@ -15617,7 +15651,6 @@ void Application::toggleCheckboxLines() {
     SetFocus(editor_);
 }
 
-// 用围栏代码块（```）包裹选区并将光标置于起始围栏末尾以便直接输入语言名
 void Application::insertCodeBlock() {
     if (!ensureEditorReadyForEdit(true)) return;
     const auto start = sciSend(SCI_GETSELECTIONSTART, 0, 0);
@@ -15638,7 +15671,6 @@ void Application::insertCodeBlock() {
     sciSend(SCI_BEGINUNDOACTION, 0, 0);
     const std::string block = lead + "```\n" + sel + "\n```";
     sciSend(SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(block.c_str()));
-    // Place caret at end of opening ``` fence so user can optionally type language tag
     sciSend(SCI_GOTOPOS, static_cast<WPARAM>(start + static_cast<LRESULT>(lead.size()) + 3), 0);
     sciSend(SCI_ENDUNDOACTION, 0, 0);
     SetFocus(editor_);
@@ -15651,39 +15683,75 @@ void Application::insertBlock(std::string_view value) {
     SetFocus(editor_);
 }
 
-// ---------------------------------------------------------------------------
-// 双栏同步滚动与预览双击跳转源码行
-// ---------------------------------------------------------------------------
+double Application::editorDocLineAtScrollPx(int scrollPx) const {
+    if (!editor_) return 0.0;
+    const int lineH = std::max(1, static_cast<int>(sciSend(SCI_TEXTHEIGHT, 0, 0)));
+    const double visFloat = static_cast<double>(std::max(0, scrollPx)) / static_cast<double>(lineH);
+    const int topVis = static_cast<int>(std::floor(visFloat));
+    const int docLine = static_cast<int>(sciSend(SCI_DOCLINEFROMVISIBLE, static_cast<WPARAM>(topVis), 0));
+    const int firstVis = static_cast<int>(sciSend(SCI_VISIBLEFROMDOCLINE, static_cast<WPARAM>(docLine), 0));
+    const int wrapCnt = std::max(1, static_cast<int>(sciSend(SCI_WRAPCOUNT, static_cast<WPARAM>(docLine), 0)));
+    const double frac = std::clamp(
+        (static_cast<double>(topVis - firstVis) + (visFloat - static_cast<double>(topVis))) /
+            static_cast<double>(wrapCnt),
+        0.0, 1.0);
+    return static_cast<double>(docLine) + frac;
+}
 
-// 按编辑器垂直像素滚动比例同步预览视图滚动位置
+double Application::editorTopDocLine() const {
+    if (!editor_) return 0.0;
+    return editorDocLineAtScrollPx(static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0)));
+}
+
+double Application::editorMaxTopDocLine() const {
+    if (!editor_) return 0.0;
+    return editorDocLineAtScrollPx(static_cast<int>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0)));
+}
+
+int Application::editorScrollPxForDocLine(double targetDocLine) const {
+    if (!editor_) return 0;
+    const int totalLines = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
+    const double clampedLine = std::clamp(targetDocLine, 0.0, static_cast<double>(totalLines));
+    const int lineIdx = std::clamp(static_cast<int>(std::floor(clampedLine)), 0, totalLines - 1);
+    const double frac = std::clamp(clampedLine - static_cast<double>(lineIdx), 0.0, 1.0);
+    if (settings_.wordWrap) {
+        sciSend(SCI_ENSUREVISIBLE, static_cast<WPARAM>(lineIdx), 0);
+    }
+    const int firstVis = static_cast<int>(sciSend(SCI_VISIBLEFROMDOCLINE, static_cast<WPARAM>(lineIdx), 0));
+    const int wrapCnt = std::max(1, static_cast<int>(sciSend(SCI_WRAPCOUNT, static_cast<WPARAM>(lineIdx), 0)));
+    const int lineH = std::max(1, static_cast<int>(sciSend(SCI_TEXTHEIGHT, 0, 0)));
+    const int maxPx = std::max(0, static_cast<int>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0)));
+    const auto targetPx = static_cast<int>(std::llround(
+        (static_cast<double>(firstVis) + frac * static_cast<double>(wrapCnt)) * static_cast<double>(lineH)));
+    return std::clamp(targetPx, 0, maxPx);
+}
+
 void Application::syncPreviewToEditor(bool animate) {
     if (!preview_ || !editor_) return;
+    const bool prevSyncing = syncingScroll_;
     syncingScroll_ = true;
-    const auto edPosPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
-    const auto edMaxPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0));
-    const double ratio = edMaxPx > 0.5 ? std::clamp(edPosPx / edMaxPx, 0.0, 1.0) : 0.0;
-    previewView_.setScrollRatio(ratio, animate);
+    const float targetY = previewView_.scrollYForSourceLine(editorTopDocLine(), editorMaxTopDocLine());
+    previewView_.setScrollYPx(targetY, animate);
     if (!animate && IsWindowVisible(preview_)) {
         UpdateWindow(preview_);
     }
-    syncingScroll_ = false;
+    syncingScroll_ = prevSyncing;
 }
 
-// 按预览视图当前滚动比例反向同步编辑器垂直像素偏移
 void Application::syncEditorToPreview() {
     if (!preview_ || !editor_) return;
+    const bool prevSyncing = syncingScroll_;
     syncingScroll_ = true;
-    const double ratio = previewView_.scrollRatio();
-    const auto edMaxPx = static_cast<double>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0));
-    const auto targetPx = edMaxPx > 0.5 ? static_cast<WPARAM>(std::llround(ratio * edMaxPx)) : 0;
-    sciSend(SCI_SETVSCROLLPIXELPOS, targetPx, 0);
+    const double targetDocLine = previewView_.sourceLineForScrollY(previewView_.scrollYPx(), editorMaxTopDocLine());
+    const int targetPx = editorScrollPxForDocLine(targetDocLine);
+    lastProgrammaticEditorScrollPx_ = targetPx;
+    sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(targetPx), 0);
     if (IsWindowVisible(editor_)) {
         UpdateWindow(editor_);
     }
-    syncingScroll_ = false;
+    syncingScroll_ = prevSyncing;
 }
 
-// 响应预览区源码定位回调：切回编辑视图、选中目标行内容并滚动至视口约上三分之一处
 void Application::jumpToSourceLine(int zeroBasedLine) {
     if (!editor_ || zeroBasedLine < 0) return;
     if (settingsPageVisible_) {
@@ -15698,7 +15766,6 @@ void Application::jumpToSourceLine(int zeroBasedLine) {
     const auto lineStart = sciSend(SCI_POSITIONFROMLINE, static_cast<WPARAM>(targetLine), 0);
     const auto lineEnd = sciSend(SCI_GETLINEENDPOSITION, static_cast<WPARAM>(targetLine), 0);
 
-    // Highlight non-indentation content on the target line for clear visual feedback
     LRESULT selStart = lineStart;
     while (selStart < lineEnd) {
         const int ch = static_cast<int>(sciSend(SCI_GETCHARAT, static_cast<WPARAM>(selStart), 0));
@@ -15721,10 +15788,23 @@ void Application::jumpToSourceLine(int zeroBasedLine) {
     updatePaneScrollbar(ScrollPane::Editor, true);
 }
 
-} // namespace moying
+}
 
-// Win32 应用程序入口：解析命令行传入的初始文件路径，优先转发到已有实例的新标签页，否则启动主应用循环
+// ----------------------------------------------------------------------------
+// [SECTION:WINMAIN_ENTRY] Process entry point, CLI parsing, and single-instance handoff
+// ----------------------------------------------------------------------------
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    if (HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll")) {
+        using SetDefaultDllDirectoriesFn = BOOL(WINAPI*)(DWORD);
+        if (const FARPROC raw = GetProcAddress(kernel32, "SetDefaultDllDirectories")) {
+            SetDefaultDllDirectoriesFn setDllDirs = nullptr;
+            std::memcpy(&setDllDirs, &raw, sizeof(setDllDirs));
+            if (setDllDirs) {
+                setDllDirs(LOAD_LIBRARY_SEARCH_SYSTEM32);
+            }
+        }
+    }
     LARGE_INTEGER entryQpc{};
     QueryPerformanceCounter(&entryQpc);
 
@@ -15740,7 +15820,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
 
     const moying::LaunchRequest launch = moying::parseLaunchArguments(
-        rawArgs, /*resolveFullPaths=*/true, /*expandLongPaths=*/false);
+        rawArgs, true, false);
     LONGLONG argsQpc = 0;
     if (launch.profileStartup) {
         LARGE_INTEGER now{};

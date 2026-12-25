@@ -1,17 +1,47 @@
 // ============================================================================
-// preview_view.cpp —— Markdown Direct2D 实时预览视图与 PDF 导出引擎
-// ----------------------------------------------------------------------------
-// 核心流水线：
-// 1. 解析层：先提取 LaTeX 公式并扫描围栏代码块，再通过 md4c 构建包含标题、段落、
-//    嵌套引用/GitHub Callout、列表/任务框、语法高亮代码块、表格、思维导图与流程图的 AST。
-// 2. 预构建层（rebuildBlocks）：仅在文档/主题/字号/DPI 变更时创建与宽度无关的
-//    DirectWrite 文本布局、行内代码胶囊/数学内联对象及图表节点排版，避免拖拽卡顿。
-// 3. 重排与渲染层（reflowForWidth / paintToDc）：零 COM 分配完成宽度重排，通过可复用
-//    32bpp DIB 后备缓冲与 Direct2D 渲染可视区图元，支持文本划选、复制、平滑滚动以及
-//    思维导图/流程图画布的平移、缩放、节点折叠和源码行联动跳转。
-// 4. PDF 导出层（PdfExportHelper / exportMarkdownToPdf）：智能分页避免跨页腰斩与孤立标题，
-//    优先通过 Direct2D 1.1 + Microsoft Print to PDF 导出矢量 PDF，不可用时自动降级为
-//    192 DPI WIC JPEG 多页 PDF 1.4 写入器。
+// @file    src/preview_view.cpp
+// @module  render.preview_view
+// @layer   Render
+// @brief   Direct2D/DirectWrite Markdown preview renderer, interactive diagrams, and PDF exporter.
+// @deps    preview_view.h, document.h, dx_loader.h, flowchart.h, markdown.h, math_ast.h,
+//          math_render.h, mindmap.h, pixel_draw.h, syntax.h, md4c, Win32, Direct2D, DirectWrite,
+//          D3D11/DXGI, WIC, PrintDocumentPackageTarget, STL
+// @exports ParsedMarkdownDoc, parseMarkdownDocument, MarkdownPreview, exportMarkdownToPdf
+// @index
+//   [SECTION:COM_D2D_HELPERS] ComPtr, D2D geometry, color, and continuous-corner helpers
+//   [SECTION:TEXT_ENCODING_AND_PREPROCESS] UTF-16/HTML entity decoding, Obsidian syntax, clipboard
+//   [SECTION:DIB_BACKBUFFER] 32-bit BGRA DIB backbuffer with SSE2 opaque alpha fixup
+//   [SECTION:DWRITE_INLINE_AND_RENDERER] Custom DirectWrite effects, inline objects, text renderer
+//   [SECTION:MARKDOWN_AST_MODELS] Internal Markdown block/inline/table AST and parser state
+//   [SECTION:MD4C_PARSER_AND_POSTPROCESS] md4c callbacks, inline HTML, callouts, blank spacers
+//   [SECTION:LAYOUT_AND_VISUAL_MODELS] LaidOutTextBox, PreparedBlock, VisualItem, diagram states
+//   [SECTION:IMPL_STATE_AND_D2D_RESOURCES] Impl state, D2D/DWrite factory lifecycle, resource pools
+//   [SECTION:DWRITE_TEXT_LAYOUT_AND_EVICTION] Pooled TextFormat, layout builders, offscreen eviction
+//   [SECTION:BLOCK_PREBUILD_PIPELINE] Width-independent block prebuild (rebuildBlocks)
+//   [SECTION:MINDMAP_LAYOUT_AND_INTERACTION] Mindmap sizing, layout/geometry cache, pan/zoom/hit-test
+//   [SECTION:FLOWCHART_LAYOUT_AND_INTERACTION] Flowchart sizing, layout/geometry cache, pan/zoom/hit-test
+//   [SECTION:WIDTH_REFLOW_LAYOUT] Width-dependent visual reflow (reflowForWidth) and table solver
+//   [SECTION:SCROLL_AND_SMOOTH_ANIMATION] Scrollbar sync and QPC exponential-decay smooth scrolling
+//   [SECTION:HIT_TEST_AND_SELECTION] Copy-button/text hit-testing, selection overlays, clipboard export
+//   [SECTION:SPAN_AND_MINDMAP_PAINTING] Wrapped span backdrops, dot-grid brush, mindmap card painting
+//   [SECTION:FLOWCHART_CARD_PAINTING] Flowchart card painting (subgraphs, edges, shapes)
+//   [SECTION:VISUAL_RENDER_AND_BACKBUFFER_PAINT] Visible visual dispatch, device recovery, paintToDc
+//   [SECTION:WIN32_WNDPROC_AND_INPUT] Win32 message loop, input handling, content apply, wndProc
+//   [SECTION:PUBLIC_PREVIEW_API] ParsedMarkdownDoc and MarkdownPreview public facade methods
+//   [SECTION:PDF_PRINT_INFRASTRUCTURE] Print package status sink, scoped DLL loader, atomic rename
+//   [SECTION:PDF_PAGINATION_AND_VECTOR_EXPORT] Multi-pass PDF pagination and D2D PrintControl export
+//   [SECTION:PDF_RASTER_FALLBACK_AND_ENTRY] WIC JPEG encoder, 192-DPI PDF 1.4 writer, export entry
+// @invariants
+//   - Software ID2D1DCRenderTarget runs at 96x96 DPI so 1 D2D unit equals 1 physical pixel;
+//     all layout coordinates are pre-scaled by (currentDpi() / 96.0f).
+//   - Two-stage layout pipeline: rebuildBlocks() builds width-independent TextLayouts/diagrams
+//     and releases parsed.blocks; reflowForWidth() positions VisualItems without re-parsing.
+//   - Documents with >80 blocks lazily evict offscreen IDWriteTextLayout instances outside
+//     [-3*vh, +4*vh] and rebuild them on demand during reflow, hit-test, or paint.
+//   - Inline objects (code pills, inline math) occupy U+FFFC slots in displayText and expand
+//     back to source text on clipboard copy via LaidOutTextBox::inlineReplacements.
+//   - PDF export tries vector ID2D1PrintControl (Microsoft Print to PDF) first, then falls back
+//     to a zero-dependency 192-DPI WIC JPEG PDF 1.4 writer, committing atomically via .pdf.tmp.
 // ============================================================================
 
 #include "preview_view.h"
@@ -23,6 +53,7 @@
 #include "math_render.h"
 #include "mindmap.h"
 #include "pixel_draw.h"
+#include "scroll_sync.h"
 #include "syntax.h"
 #include "md4c.h"
 extern "C" {
@@ -65,14 +96,15 @@ extern "C" {
 namespace moying {
 namespace {
 
+// ----------------------------------------------------------------------------
+// [SECTION:COM_D2D_HELPERS] ComPtr, D2D geometry, color, and continuous-corner helpers
+// ----------------------------------------------------------------------------
+
 constexpr wchar_t kPreviewClass[] = L"MoyingD2DPreview";
+// Object Replacement Character placeholder in IDWriteTextLayout for inline pills and math boxes.
 constexpr wchar_t kInlineObjectChar = L'\uFFFC';
 
-// ---------------------------------------------------------------------------
-// 基础 COM 智能指针、Direct2D 连续曲率几何与文本/剪贴板工具
-// ---------------------------------------------------------------------------
-
-// 轻量级 COM 智能指针，自动管理 IUnknown 引用计数
+// Minimal intrusive COM smart pointer; put() releases any existing interface before out-param write.
 template <typename T>
 class ComPtr {
 public:
@@ -135,7 +167,7 @@ D2D1_POINT_2F makePointF(float x, float y) {
     return D2D1_POINT_2F{x, y};
 }
 
-// 使用 Apple 连续曲率圆角算法构造 Direct2D 路径几何体（支持按四角独立开关圆角）
+// Builds an Apple-style continuous-curvature rounded rectangle path geometry.
 ComPtr<ID2D1PathGeometry> buildContinuousRectGeometry(
     ID2D1Factory* factory, float l, float t, float r, float b, float radius,
     bool roundTL = true, bool roundTR = true, bool roundBR = true, bool roundBL = true) {
@@ -158,6 +190,7 @@ ComPtr<ID2D1PathGeometry> buildContinuousRectGeometry(
     return geom;
 }
 
+// Fallback: uses standard circular FillRoundedRectangle if path geometry creation fails.
 void fillContinuousRect(
     ID2D1Factory* factory, ID2D1RenderTarget* rt, ID2D1Brush* brush,
     float l, float t, float r, float b, float radius,
@@ -171,6 +204,7 @@ void fillContinuousRect(
     }
 }
 
+// Fallback: uses standard circular DrawRoundedRectangle if path geometry creation fails.
 void drawContinuousRect(
     ID2D1Factory* factory, ID2D1RenderTarget* rt, ID2D1Brush* brush,
     float l, float t, float r, float b, float radius, float strokeWidth,
@@ -195,6 +229,11 @@ bool ptInRectF(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:TEXT_ENCODING_AND_PREPROCESS] UTF-16/HTML entity decoding, Obsidian syntax, clipboard
+// ----------------------------------------------------------------------------
+
+// Appends a Unicode scalar value to a UTF-16 string, mapping invalid/surrogate values to U+FFFD.
 void appendCodepointUtf16(std::wstring& out, unsigned cp) {
     if ((cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff || cp == 0) cp = 0xfffd;
     if (cp > 0xffff) {
@@ -206,30 +245,7 @@ void appendCodepointUtf16(std::wstring& out, unsigned cp) {
     }
 }
 
-// 解码 HTML 数字字符引用（&#123; / &#x1A;）及命名实体（如 &nbsp;、&mdash;）为 UTF-16
-std::wstring decodeEntity(std::string_view t) {
-    std::wstring out;
-    if (t.size() > 3 && t[1] == '#') {
-        const bool hex = t[2] == 'x' || t[2] == 'X';
-        unsigned cp = 0;
-        const char* end = t.data() + t.size() - 1;
-        const auto res = std::from_chars(t.data() + (hex ? 3 : 2), end, cp, hex ? 16 : 10);
-        if (res.ec == std::errc{} && res.ptr == end) {
-            appendCodepointUtf16(out, cp);
-        } else {
-            appendCodepointUtf16(out, 0xfffd);
-        }
-        return out;
-    }
-    if (const auto* item = entity_lookup(t.data(), t.size())) {
-        appendCodepointUtf16(out, item->codepoints[0]);
-        if (item->codepoints[1]) appendCodepointUtf16(out, item->codepoints[1]);
-        return out;
-    }
-    return toWide(t);
-}
-
-// 严格按 RFC 3629 将 UTF-8 字节串转为 UTF-16，遇到截断或非法字节序列时替换为 U+FFFD
+// Strict RFC-3629 UTF-8 to UTF-16 decoder replacing overlong, truncated, and surrogate bytes with U+FFFD.
 std::wstring utf8ToWideStrict(std::string_view s) {
     std::wstring out;
     out.reserve(s.size());
@@ -272,6 +288,28 @@ std::wstring utf8ToWideStrict(std::string_view s) {
     return out;
 }
 
+std::wstring decodeEntity(std::string_view t) {
+    std::wstring out;
+    if (t.size() > 3 && t[1] == '#') {
+        const bool hex = t[2] == 'x' || t[2] == 'X';
+        unsigned cp = 0;
+        const char* end = t.data() + t.size() - 1;
+        const auto res = std::from_chars(t.data() + (hex ? 3 : 2), end, cp, hex ? 16 : 10);
+        if (res.ec == std::errc{} && res.ptr == end) {
+            appendCodepointUtf16(out, cp);
+        } else {
+            appendCodepointUtf16(out, 0xfffd);
+        }
+        return out;
+    }
+    if (const auto* item = entity_lookup(t.data(), t.size())) {
+        appendCodepointUtf16(out, item->codepoints[0]);
+        if (item->codepoints[1]) appendCodepointUtf16(out, item->codepoints[1]);
+        return out;
+    }
+    return utf8ToWideStrict(t);
+}
+
 std::wstring decodeMdAttributeWide(const MD_ATTRIBUTE& attr) {
     if (!attr.text || attr.size == 0) return {};
     if (!attr.substr_offsets || !attr.substr_types) {
@@ -309,19 +347,77 @@ std::string decodeMdAttributeUtf8(const MD_ATTRIBUTE& attr) {
     return out;
 }
 
+// PUA sentinels emitted by preprocessObsidianSyntax to carry ==highlight== spans through md4c.
 inline constexpr wchar_t kHighlightSentinelStart = L'\uE011';
 inline constexpr wchar_t kHighlightSentinelEnd = L'\uE012';
 inline constexpr std::string_view kHighlightSentinelStartUtf8 = "\xEE\x80\x91";
 inline constexpr std::string_view kHighlightSentinelEndUtf8 = "\xEE\x80\x92";
 
-// 预处理 Obsidian 行内注释 %%comment%%（移除）与 ==highlight==（转为 PUA 哨兵），
-// 自动避开围栏代码块、数学公式哨兵及行内反引号代码段
+// Pre-scans Markdown to strip Obsidian %%comments%% and tag ==highlights== with PUA sentinels,
+// while leaving fenced/indented code blocks, inline backtick spans, and math sentinels untouched.
 std::string preprocessObsidianSyntax(std::string_view md) {
     std::string out;
     out.reserve(md.size());
 
+    struct OpenList {
+        int quoteDepth = 0;
+        size_t markerIndent = 0;
+        size_t contentCol = 0;
+        char markerKind = 0;
+    };
+    std::vector<OpenList> listStack;
+
+    auto detectListMarker = [](std::string_view body, size_t& markerW, size_t& markerB, char& markerKind) -> bool {
+        if (body.empty()) return false;
+        if ((body[0] == '-' || body[0] == '*' || body[0] == '+') &&
+            (body.size() == 1 || body[1] == ' ' || body[1] == '\t')) {
+            markerKind = body[0];
+            if (body.size() == 1) {
+                markerW = 2;
+                markerB = 1;
+            } else {
+                markerW = (body[1] == '\t') ? 4 : 2;
+                markerB = 2;
+            }
+            return true;
+        }
+        size_t digits = 0;
+        while (digits < body.size() && digits < 9 && body[digits] >= '0' && body[digits] <= '9') ++digits;
+        if (digits > 0 && digits < body.size() && (body[digits] == '.' || body[digits] == ')') &&
+            (digits + 1 == body.size() || body[digits + 1] == ' ' || body[digits + 1] == '\t')) {
+            markerKind = body[digits];
+            if (digits + 1 == body.size()) {
+                markerW = digits + 2;
+                markerB = digits + 1;
+            } else {
+                markerW = digits + 1 + ((body[digits + 1] == '\t') ? 3 : 1);
+                markerB = digits + 2;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    auto matchFenceOpen = [](std::string_view s, size_t& outWidth, char& outChar) -> bool {
+        size_t idx = 0;
+        while (idx < s.size() && s[idx] == ' ') ++idx;
+        if (idx + 2 >= s.size()) return false;
+        const char fc = s[idx];
+        if (fc != '`' && fc != '~') return false;
+        size_t k = idx;
+        while (k < s.size() && s[k] == fc) ++k;
+        const size_t fw = k - idx;
+        if (fw < 3) return false;
+        if (fc == '`' && s.find('`', k) != std::string_view::npos) return false;
+        outWidth = fw;
+        outChar = fc;
+        return true;
+    };
+
     size_t fenceWidth = 0;
     char fenceChar = 0;
+    int fenceQuoteDepth = 0;
+    size_t fenceBaseIndent = 0;
     bool prevBlankOrIndented = true;
 
     for (size_t pos = 0; pos < md.size();) {
@@ -330,12 +426,13 @@ std::string preprocessObsidianSyntax(std::string_view md) {
         const size_t nextPos = (nl == std::string_view::npos) ? md.size() : (nl + 1);
         const std::string_view line = md.substr(pos, lineEnd - pos);
 
-        // Strip leading blockquotes cleanly when checking fence/indented lines
         size_t qPos = 0;
+        int quoteDepth = 0;
         while (qPos < line.size()) {
             size_t sp = qPos;
             while (sp < line.size() && line[sp] == ' ' && sp - qPos < 3) ++sp;
             if (sp < line.size() && line[sp] == '>') {
+                ++quoteDepth;
                 qPos = sp + 1;
                 if (qPos < line.size() && line[qPos] == ' ') ++qPos;
             } else {
@@ -344,59 +441,134 @@ std::string preprocessObsidianSyntax(std::string_view md) {
         }
         size_t fIdx = qPos;
         size_t indentCols = 0;
-        while (fIdx < line.size() && (line[fIdx] == ' ' || line[fIdx] == '\t')) {
-            indentCols += (line[fIdx] == '\t') ? 4 : 1;
+        const size_t lineBodyEnd = (line.size() > fIdx && line.back() == '\r') ? (line.size() - 1) : line.size();
+        while (fIdx < lineBodyEnd && (line[fIdx] == ' ' || line[fIdx] == '\t')) {
+            indentCols += (line[fIdx] == '\t') ? (4 - (indentCols % 4)) : 1;
             ++fIdx;
         }
-        const bool isBlank = (fIdx >= line.size() || (fIdx + 1 == line.size() && line[fIdx] == '\r'));
+        const bool isBlank = (fIdx >= lineBodyEnd);
 
         if (fenceWidth > 0) {
-            out.append(md.substr(pos, nextPos - pos));
-            if (indentCols <= 3 && fIdx < line.size() && line[fIdx] == fenceChar) {
-                size_t k = fIdx;
-                while (k < line.size() && line[k] == fenceChar) ++k;
-                if (k - fIdx >= fenceWidth) {
-                    bool tailWs = true;
-                    for (size_t t = k; t < line.size(); ++t) {
-                        if (line[t] != ' ' && line[t] != '\t' && line[t] != '\r') { tailWs = false; break; }
-                    }
-                    if (tailWs) fenceWidth = 0;
-                }
-            }
-            prevBlankOrIndented = false;
-            pos = nextPos;
-            continue;
-        }
-
-        if (indentCols <= 3 && fIdx + 2 < line.size() && (line[fIdx] == '`' || line[fIdx] == '~')) {
-            const char fc = line[fIdx];
-            size_t k = fIdx;
-            while (k < line.size() && line[k] == fc) ++k;
-            const size_t fw = k - fIdx;
-            if (fw >= 3 && (fc == '~' || line.find('`', k) == std::string_view::npos)) {
-                fenceWidth = fw;
-                fenceChar = fc;
+            if (quoteDepth < fenceQuoteDepth ||
+                (fenceBaseIndent > 0 && !isBlank && quoteDepth == fenceQuoteDepth && indentCols < fenceBaseIndent)) {
+                fenceWidth = 0;
+            } else {
                 out.append(md.substr(pos, nextPos - pos));
+                if (!isBlank && quoteDepth == fenceQuoteDepth &&
+                    indentCols >= fenceBaseIndent && indentCols <= fenceBaseIndent + 3 &&
+                    line[fIdx] == fenceChar) {
+                    size_t k = fIdx;
+                    while (k < lineBodyEnd && line[k] == fenceChar) ++k;
+                    if (k - fIdx >= fenceWidth) {
+                        bool tailWs = true;
+                        for (size_t t = k; t < lineBodyEnd; ++t) {
+                            if (line[t] != ' ' && line[t] != '\t') { tailWs = false; break; }
+                        }
+                        if (tailWs) fenceWidth = 0;
+                    }
+                }
                 prevBlankOrIndented = false;
                 pos = nextPos;
                 continue;
             }
         }
 
-        if (indentCols >= 4 && prevBlankOrIndented && !isBlank) {
+        while (!listStack.empty() && listStack.back().quoteDepth > quoteDepth) {
+            listStack.pop_back();
+        }
+        if (isBlank) {
             out.append(md.substr(pos, nextPos - pos));
             prevBlankOrIndented = true;
             pos = nextPos;
             continue;
         }
-        prevBlankOrIndented = isBlank;
 
-        // Scan inline text of line
+        const std::string_view body = line.substr(fIdx, lineBodyEnd - fIdx);
+        size_t markerW = 0;
+        size_t markerB = 0;
+        char markerKind = 0;
+        const bool isList = detectListMarker(body, markerW, markerB, markerKind);
+        while (!listStack.empty() && listStack.back().quoteDepth == quoteDepth &&
+               indentCols < listStack.back().contentCol) {
+            if (isList && indentCols >= listStack.back().markerIndent && markerKind == listStack.back().markerKind) {
+                listStack.pop_back();
+                break;
+            }
+            if (prevBlankOrIndented) {
+                listStack.pop_back();
+            } else {
+                break;
+            }
+        }
+
+        size_t baseIndent = (!listStack.empty() && listStack.back().quoteDepth == quoteDepth)
+            ? listStack.back().contentCol
+            : 0;
+
+        if (indentCols >= baseIndent + 4 && prevBlankOrIndented) {
+            out.append(md.substr(pos, nextPos - pos));
+            prevBlankOrIndented = true;
+            pos = nextPos;
+            continue;
+        }
+
+        if (isList && indentCols <= baseIndent + 3) {
+            listStack.push_back({quoteDepth, indentCols, indentCols + markerW, markerKind});
+            baseIndent = listStack.back().contentCol;
+            if (markerB < body.size() && matchFenceOpen(body.substr(markerB), fenceWidth, fenceChar)) {
+                fenceQuoteDepth = quoteDepth;
+                fenceBaseIndent = baseIndent;
+                out.append(md.substr(pos, nextPos - pos));
+                prevBlankOrIndented = false;
+                pos = nextPos;
+                continue;
+            }
+        } else if (indentCols <= baseIndent + 3 && matchFenceOpen(body, fenceWidth, fenceChar)) {
+            fenceQuoteDepth = quoteDepth;
+            fenceBaseIndent = baseIndent;
+            out.append(md.substr(pos, nextPos - pos));
+            prevBlankOrIndented = false;
+            pos = nextPos;
+            continue;
+        }
+
+        prevBlankOrIndented = false;
+
         std::string processed;
         processed.reserve(line.size());
+        uint64_t unclosedTickMask = 0;
+        std::unordered_set<size_t> unclosedLargeTicks;
+        bool noClosingHighlight = false;
+        auto isUnclosedTick = [&](size_t ticks) -> bool {
+            return (ticks < 64) ? ((unclosedTickMask & (1ULL << ticks)) != 0)
+                                : (unclosedLargeTicks.find(ticks) != unclosedLargeTicks.end());
+        };
+        auto markUnclosedTick = [&](size_t ticks) {
+            if (ticks < 64) {
+                unclosedTickMask |= (1ULL << ticks);
+            } else {
+                unclosedLargeTicks.insert(ticks);
+            }
+        };
+        auto findClosingTicks = [&](size_t start, size_t ticks) -> size_t {
+            if (isUnclosedTick(ticks)) return std::string_view::npos;
+            size_t j = start;
+            while (j < line.size()) {
+                if (line[j] == '`') {
+                    size_t ct = 0;
+                    while (j + ct < line.size() && line[j + ct] == '`') ++ct;
+                    if (ct == ticks) return j + ct;
+                    j += ct;
+                    continue;
+                }
+                ++j;
+            }
+            markUnclosedTick(ticks);
+            return std::string_view::npos;
+        };
+
         size_t i = 0;
         while (i < line.size()) {
-            // Preserve math sentinels verbatim
             if (i + 3 <= line.size() && line.compare(i, 3, "\xEE\x80\x81") == 0) {
                 const size_t endSent = line.find("\xEE\x80\x82", i + 3);
                 if (endSent != std::string_view::npos) {
@@ -410,25 +582,10 @@ std::string preprocessObsidianSyntax(std::string_view md) {
                 i += 2;
                 continue;
             }
-            // Skip inline code spans (matched backtick count)
             if (line[i] == '`') {
                 size_t ticks = 0;
                 while (i + ticks < line.size() && line[i + ticks] == '`') ++ticks;
-                size_t j = i + ticks;
-                size_t closeAt = std::string_view::npos;
-                while (j < line.size()) {
-                    if (line[j] == '`') {
-                        size_t ct = 0;
-                        while (j + ct < line.size() && line[j + ct] == '`') ++ct;
-                        if (ct == ticks) {
-                            closeAt = j + ct;
-                            break;
-                        }
-                        j += ct;
-                        continue;
-                    }
-                    ++j;
-                }
+                const size_t closeAt = findClosingTicks(i + ticks, ticks);
                 if (closeAt != std::string_view::npos) {
                     processed.append(line.substr(i, closeAt - i));
                     i = closeAt;
@@ -438,7 +595,6 @@ std::string preprocessObsidianSyntax(std::string_view md) {
                 }
                 continue;
             }
-            // Hide %% ... %% inline Obsidian comment
             if (i + 1 < line.size() && line[i] == '%' && line[i + 1] == '%') {
                 const size_t closeC = line.find("%%", i + 2);
                 if (closeC != std::string_view::npos) {
@@ -446,8 +602,7 @@ std::string preprocessObsidianSyntax(std::string_view md) {
                     continue;
                 }
             }
-            // Convert ==text== to PUA highlight sentinels (preserving nested Markdown)
-            if (i + 1 < line.size() && line[i] == '=' && line[i + 1] == '=') {
+            if (!noClosingHighlight && i + 1 < line.size() && line[i] == '=' && line[i + 1] == '=') {
                 size_t runEq = 0;
                 while (i + runEq < line.size() && line[i + runEq] == '=') ++runEq;
                 if (runEq == 2 && i + 2 < line.size() && line[i + 2] != ' ' && line[i + 2] != '\t') {
@@ -462,18 +617,8 @@ std::string preprocessObsidianSyntax(std::string_view md) {
                         if (line[j] == '`') {
                             size_t ct = 0;
                             while (j + ct < line.size() && line[j + ct] == '`') ++ct;
-                            size_t k = j + ct;
-                            while (k < line.size()) {
-                                if (line[k] == '`') {
-                                    size_t dt = 0;
-                                    while (k + dt < line.size() && line[k + dt] == '`') ++dt;
-                                    k += dt;
-                                    if (dt == ct) break;
-                                    continue;
-                                }
-                                ++k;
-                            }
-                            j = k;
+                            const size_t tickEnd = findClosingTicks(j + ct, ct);
+                            j = (tickEnd != std::string_view::npos) ? tickEnd : (j + ct);
                             continue;
                         }
                         if (line[j] == '=' && j + 1 < line.size() && line[j + 1] == '=') {
@@ -495,6 +640,7 @@ std::string preprocessObsidianSyntax(std::string_view md) {
                         i = closeAt + 2;
                         continue;
                     }
+                    noClosingHighlight = true;
                 }
                 processed.append(line.substr(i, runEq));
                 i += runEq;
@@ -531,6 +677,7 @@ bool isHtmlBreakTag(std::string_view html) {
     return s == e;
 }
 
+// Win32: transfers HGLOBAL ownership to the clipboard on SetClipboardData success; frees mem on failure.
 void copyTextToClipboard(HWND hwnd, const std::wstring& text) {
     if (!hwnd || text.empty()) return;
     if (!OpenClipboard(hwnd)) return;
@@ -541,15 +688,22 @@ void copyTextToClipboard(HWND hwnd, const std::wstring& text) {
         if (void* dst = GlobalLock(mem)) {
             std::memcpy(dst, text.c_str(), bytes);
             GlobalUnlock(mem);
+            if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+                GlobalFree(mem);
+            }
+        } else {
+            GlobalFree(mem);
         }
-        SetClipboardData(CF_UNICODETEXT, mem);
     }
     CloseClipboard();
 }
 
-// 可复用的 32bpp Top-Down DIB 后备缓冲：供 ID2D1DCRenderTarget 绑定实现无撕裂离屏渲染，
-// 按 64px 步进对齐分配并在窗口缩小时释放多余内存
-// Reusable 32bpp top-down GDI DIB section for zero-tear, zero-stall DC Direct2D rendering
+// ----------------------------------------------------------------------------
+// [SECTION:DIB_BACKBUFFER] 32-bit BGRA DIB backbuffer with SSE2 opaque alpha fixup
+// ----------------------------------------------------------------------------
+
+// Top-down 32-bit BGRA DIB section used as the software D2D DC render target backing store.
+// Perf: allocates in 64-px buckets and shrinks only below 2/3 capacity to avoid resize churn.
 class DibBackbuffer {
 public:
     DibBackbuffer() = default;
@@ -570,7 +724,7 @@ public:
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             bmi.bmiHeader.biWidth = allocW;
-            bmi.bmiHeader.biHeight = -allocH; // top-down 32bpp B8G8R8A8
+            bmi.bmiHeader.biHeight = -allocH;
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
@@ -590,6 +744,7 @@ public:
         return memDc_;
     }
 
+    // Win32: D2D1_ALPHA_MODE_IGNORE leaves alpha bytes undefined; force 0xFF for DWM/layered blits.
     void makeOpaque(int width, int height) {
         if (!bits_ || capW_ <= 0 || capH_ <= 0) return;
         const int w = std::min(width, capW_);
@@ -676,22 +831,19 @@ private:
     int capH_ = 0;
 };
 
-// 自定义 DirectWrite 绘制效果、文本渲染器、行内代码胶囊与行内数学公式对象
-// ---------------------------------------------------------------------------
-// Custom DirectWrite drawing effect, renderer, Code Pill, and Inline Math
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:DWRITE_INLINE_AND_RENDERER] Custom DirectWrite effects, inline objects, text renderer
+// ----------------------------------------------------------------------------
 
-// {76F8278E-3B2F-49A1-978F-48A6D628B6D1}
 static const GUID IID_MoyingColorEffect = {
     0x76f8278e, 0x3b2f, 0x49a1, {0x97, 0x8f, 0x48, 0xa6, 0xd6, 0x28, 0xb6, 0xd1}
 };
 
-// {4A5B32E1-8C19-4F36-9B62-0D9E8E5A71C3}
 static const GUID IID_MoyingCodePill = {
     0x4a5b32e1, 0x8c19, 0x4f36, {0x9b, 0x62, 0x0d, 0x9e, 0x8e, 0x5a, 0x71, 0xc3}
 };
 
-// 附加到 DirectWrite 文本区间的颜色/上下标偏移效果对象，用于在单段布局中区分链接、弱化文字、高亮及上下标基线
+// Custom DirectWrite client drawing effect carrying optional foreground color and sup/sub Y-shift.
 class ColorDrawingEffect final : public IUnknown {
 public:
     explicit ColorDrawingEffect(D2D1_COLOR_F c, float yShift = 0.0f, bool explicitColor = true)
@@ -722,7 +874,6 @@ private:
     std::atomic<ULONG> refCount_{1};
 };
 
-// 贯穿 DirectWrite 渲染回调的共享绘制上下文（屏幕渲染与 PDF 矢量打印共用）
 struct DrawContext {
     ID2D1Factory* d2dFactory = nullptr;
     ID2D1RenderTarget* rt = nullptr;
@@ -731,8 +882,7 @@ struct DrawContext {
     float strokeScale = 1.0f;
 };
 
-// 行内短代码胶囊内联对象（实现 IDWriteInlineObject）：
-// 将较短的 `code` 作为原子内联单元嵌入文本流，首次绘制时缓存局部原点连续圆角路径并复用
+// Inline code pill embedded at a U+FFFC slot; caches local-space squircle paths across scrolls.
 class CodePillInlineObject final : public IDWriteInlineObject {
 public:
     CodePillInlineObject(
@@ -797,7 +947,6 @@ public:
         const float pillTop = std::round(originY);
         const float pillH = std::round(pillHeight_);
 
-        // 首次绘制时按局部原点 (0,0) 构建并缓存连续圆角几何体，避免每帧重复创建/销毁 COM 路径对象
         if (!fillGeom_ && ctx->d2dFactory && pillW > 0.0f && pillH > 0.0f) {
             fillGeom_ = buildContinuousRectGeometry(ctx->d2dFactory, 0.0f, 0.0f, pillW, pillH, pillRadius_);
             const float half = borderWidth_ * 0.5f;
@@ -877,8 +1026,7 @@ private:
     D2D1_COLOR_F fgColor_{};
 };
 
-// 行内 LaTeX 公式内联对象（实现 IDWriteInlineObject）：
-// 将已排版的 MathBox 按基线对齐嵌入 DirectWrite 段落行内，并透传删除线/链接下划线修饰
+// Inline LaTeX formula embedded at a U+FFFC slot, aligned to MathBox::ascent baseline.
 class MathInlineObject final : public IDWriteInlineObject {
 public:
     MathInlineObject(
@@ -983,8 +1131,8 @@ private:
     float ruleThickness_ = 1.0f;
 };
 
-// 自定义 DirectWrite 文本渲染器（IDWriteTextRenderer）：
-// 负责解析 ColorDrawingEffect 局部着色，并绘制字形 Run、下划线、删除线及各类内联对象
+// Custom IDWriteTextRenderer resolving ColorDrawingEffect color/baseline-shift into D2D calls.
+// Invariant: GetPixelsPerDip returns 1.0f because layout units are already physical pixels.
 class D2DTextRenderer final : public IDWriteTextRenderer {
 public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -1122,12 +1270,10 @@ private:
     std::atomic<ULONG> refCount_{1};
 };
 
-// Markdown 文档 AST 与 md4c 解析回调（每次 setMarkdown 执行一次）
-// ---------------------------------------------------------------------------
-// Parsed Markdown Document AST (built once per setMarkdown call via md4c)
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:MARKDOWN_AST_MODELS] Internal Markdown block/inline/table AST and parser state
+// ----------------------------------------------------------------------------
 
-// GitHub 风格引用提示块类型（[!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION]）
 enum class CalloutKind : unsigned char {
     None = 0,
     Note,
@@ -1149,7 +1295,7 @@ struct InlineRun {
     bool muted = false;
     bool highlight = false;
     bool underline = false;
-    int8_t scriptPos = 0; // +1 = superscript, -1 = subscript
+    int8_t scriptPos = 0;
     std::wstring href;
 };
 
@@ -1161,6 +1307,7 @@ struct TableCellAst {
 
 struct TableRowAst {
     bool isHeader = false;
+    int sourceLine = 0;
     std::vector<TableCellAst> cells;
 };
 
@@ -1181,7 +1328,7 @@ struct BlockAst {
     int headingLevel = 1;
     int blankLines = 0;
     int quoteDepth = 0;
-    std::vector<uint32_t> quoteIds; // Active blockquote container IDs from outer to inner
+    std::vector<uint32_t> quoteIds;
     int listDepth = 0;
     bool isListItemStart = false;
     bool listOrdered = false;
@@ -1195,6 +1342,8 @@ struct BlockAst {
     std::wstring mathLatex;
     MindmapDoc mindmap;
     FlowGraph flowchart;
+    int sourceStartLine = 0;
+    int sourceEndLine = 0;
     int codeBodyStartLine = 0;
     std::vector<InlineRun> runs;
     int tableCols = 0;
@@ -1202,17 +1351,72 @@ struct BlockAst {
 };
 
 struct ParsedDocument {
+    int totalSourceLines = 1;
     std::vector<BlockAst> blocks;
     std::unordered_map<uint32_t, CalloutKind> quoteCallouts;
     std::unordered_map<uint32_t, int> quoteOuterListDepth;
 };
 
-// md4c 流式解析状态机：维护嵌套引用栈、列表计数器栈、行内样式深度及数学占位符还原
+// Accumulates md4c streaming events into a flat ParsedDocument block list with quote/list nesting.
 struct ParseState {
     const std::vector<ExtractedMath>* mathItems = nullptr;
     const std::vector<ScannedFenceBlock>* scannedFences = nullptr;
+    const std::vector<MD_OFFSET>* spacerLineStarts = nullptr;
+    const std::vector<int>* spacerOrigLines = nullptr;
+    int totalSourceLines = 1;
     size_t nextFenceCursor = 0;
     ParsedDocument doc;
+
+    bool hasPendingLeafRange = false;
+    MD_BLOCKTYPE pendingLeafType = MD_BLOCK_DOC;
+    int pendingLeafStartLine = 0;
+    int pendingLeafEndLine = 0;
+
+    bool hasPendingTrRange = false;
+    int pendingTrLine = 0;
+    int lastMappedLine = 0;
+
+    int mapOffsetToOrigLine(MD_OFFSET off) const {
+        if (!spacerLineStarts || spacerLineStarts->empty() ||
+            !spacerOrigLines || spacerOrigLines->empty()) {
+            return 0;
+        }
+        const auto it = std::upper_bound(spacerLineStarts->begin(), spacerLineStarts->end(), off);
+        size_t idx = (it == spacerLineStarts->begin())
+            ? 0u
+            : static_cast<size_t>((it - spacerLineStarts->begin()) - 1);
+        if (idx >= spacerOrigLines->size()) {
+            idx = spacerOrigLines->size() - 1;
+        }
+        return std::clamp((*spacerOrigLines)[idx], 0, std::max(0, totalSourceLines - 1));
+    }
+
+    void recordBlockRange(MD_BLOCKTYPE type, MD_OFFSET beg, MD_OFFSET end) {
+        const int sLine = mapOffsetToOrigLine(beg);
+        const int eLineRaw = mapOffsetToOrigLine(end);
+        const int eLine = std::clamp(std::max(sLine + 1, eLineRaw + 1), sLine + 1, std::max(1, totalSourceLines));
+        lastMappedLine = sLine;
+        if (type == MD_BLOCK_TR) {
+            hasPendingTrRange = true;
+            pendingTrLine = sLine;
+        } else {
+            hasPendingLeafRange = true;
+            pendingLeafType = type;
+            pendingLeafStartLine = sLine;
+            pendingLeafEndLine = eLine;
+        }
+    }
+
+    void consumeLeafRange(MD_BLOCKTYPE expectedType, BlockAst& b) {
+        if (hasPendingLeafRange && pendingLeafType == expectedType) {
+            b.sourceStartLine = pendingLeafStartLine;
+            b.sourceEndLine = pendingLeafEndLine;
+            hasPendingLeafRange = false;
+        } else {
+            b.sourceStartLine = std::clamp(lastMappedLine, 0, std::max(0, totalSourceLines - 1));
+            b.sourceEndLine = std::min(std::max(1, totalSourceLines), b.sourceStartLine + 1);
+        }
+    }
 
     struct ListFrame {
         bool ordered = false;
@@ -1252,6 +1456,7 @@ struct ParseState {
     bool englishUi = false;
     std::vector<std::wstring> linkStack;
 
+    // Resets only HTML-opened formatting depths at block/cell boundaries so unclosed tags cannot leak.
     void resetInlineHtmlStates() {
         while (htmlBoldDepth > 0) { if (boldDepth > 0) --boldDepth; --htmlBoldDepth; }
         while (htmlItalicDepth > 0) { if (italicDepth > 0) --italicDepth; --htmlItalicDepth; }
@@ -1294,6 +1499,7 @@ struct ParseState {
         if (inCell || inParagraph || inHeading || inCode) return;
         BlockAst b{};
         b.kind = BlockKind::Paragraph;
+        consumeLeafRange(MD_BLOCK_P, b);
         attachContext(b);
         doc.blocks.push_back(std::move(b));
         inParagraph = true;
@@ -1401,9 +1607,9 @@ struct ParseState {
                     const auto& item = (*mathItems)[idx];
                     if (codeSpanDepth > 0) {
                         const std::wstring rawDelim = item.display ? L"$$" : L"$";
-                        appendInlineRun(rawDelim + toWide(item.latex) + rawDelim, false, false);
+                        appendInlineRun(rawDelim + utf8ToWideStrict(item.latex) + rawDelim, false, false);
                     } else {
-                        appendInlineRun(toWide(item.latex), true, item.display);
+                        appendInlineRun(utf8ToWideStrict(item.latex), true, item.display);
                     }
                     pos = close + 1;
                     continue;
@@ -1427,6 +1633,11 @@ struct ParseState {
     }
 };
 
+// ----------------------------------------------------------------------------
+// [SECTION:MD4C_PARSER_AND_POSTPROCESS] md4c callbacks, inline HTML, callouts, blank spacers
+// ----------------------------------------------------------------------------
+
+// Guards C md4c callbacks against C++ exception unwinding across C stack frames.
 template <class F>
 int mdSafe(void* userdata, F&& fn) noexcept {
     try {
@@ -1437,7 +1648,16 @@ int mdSafe(void* userdata, F&& fn) noexcept {
     }
 }
 
-// md4c 块级进入回调：建立引用/列表上下文并压入标题、段落、代码块、分隔线或表格 AST 节点
+int mdBlockRange(MD_BLOCKTYPE type, MD_OFFSET beg, MD_OFFSET end, void* userdata) {
+    return mdSafe(userdata, [&](ParseState& st) {
+        st.recordBlockRange(type, beg, end);
+    });
+}
+
+void mdBlockRangeBridge(MD_BLOCKTYPE type, MD_OFFSET beg, MD_OFFSET end, void* userdata) {
+    (void)mdBlockRange(type, beg, end, userdata);
+}
+
 int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
     return mdSafe(userdata, [&](ParseState& st) {
         switch (type) {
@@ -1483,6 +1703,7 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
             BlockAst b{};
             b.kind = BlockKind::Heading;
             b.headingLevel = static_cast<int>(std::clamp(d ? d->level : 1u, 1u, 6u));
+            st.consumeLeafRange(MD_BLOCK_H, b);
             st.attachContext(b);
             st.doc.blocks.push_back(std::move(b));
             st.inHeading = true;
@@ -1492,6 +1713,7 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
             st.closeParagraphIfOpen();
             BlockAst b{};
             b.kind = BlockKind::Paragraph;
+            st.consumeLeafRange(MD_BLOCK_P, b);
             st.attachContext(b);
             st.doc.blocks.push_back(std::move(b));
             st.inParagraph = true;
@@ -1501,6 +1723,7 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
             st.closeParagraphIfOpen();
             BlockAst b{};
             b.kind = BlockKind::Hr;
+            st.consumeLeafRange(MD_BLOCK_HR, b);
             st.attachContext(b);
             st.doc.blocks.push_back(std::move(b));
             break;
@@ -1516,6 +1739,10 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
             }
             BlockAst b{};
             b.kind = BlockKind::CodeBlock;
+            st.consumeLeafRange(MD_BLOCK_CODE, b);
+            if (!isBlankSpacer && d && d->fence_char != 0) {
+                b.codeBodyStartLine = std::min(std::max(1, st.totalSourceLines), b.sourceStartLine + 1);
+            }
             if (isBlankSpacer) {
                 b.quoteIds = st.activeQuoteIds;
                 b.quoteDepth = static_cast<int>(st.activeQuoteIds.size());
@@ -1540,6 +1767,7 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
             const auto* d = static_cast<const MD_BLOCK_TABLE_DETAIL*>(detail);
             BlockAst b{};
             b.kind = BlockKind::Table;
+            st.consumeLeafRange(MD_BLOCK_TABLE, b);
             st.attachContext(b);
             b.tableCols = std::max(1, static_cast<int>(d ? d->col_count : 1u));
             st.doc.blocks.push_back(std::move(b));
@@ -1553,6 +1781,12 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
             if (st.inTable && !st.doc.blocks.empty() && st.doc.blocks.back().kind == BlockKind::Table) {
                 TableRowAst row{};
                 row.isHeader = st.inThead;
+                if (st.hasPendingTrRange) {
+                    row.sourceLine = st.pendingTrLine;
+                    st.hasPendingTrRange = false;
+                } else {
+                    row.sourceLine = st.doc.blocks.back().sourceStartLine;
+                }
                 st.doc.blocks.back().tableRows.push_back(std::move(row));
             }
             break;
@@ -1574,7 +1808,6 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
     });
 }
 
-// md4c 块级退出回调：将仅含单个块级公式的段落提升为 MathBlock，并识别思维导图/流程图围栏代码块
 int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
     return mdSafe(userdata, [&](ParseState& st) {
         switch (type) {
@@ -1598,7 +1831,6 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
             break;
         case MD_BLOCK_P: {
             st.inParagraph = false;
-            // Promote paragraph containing ONLY a single display math run into BlockKind::MathBlock
             if (!st.doc.blocks.empty() && st.doc.blocks.back().kind == BlockKind::Paragraph) {
                 auto& b = st.doc.blocks.back();
                 int displayMathIdx = -1;
@@ -1641,7 +1873,9 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
                     const auto res = std::from_chars(s, e, idx);
                     if (res.ec == std::errc{} && res.ptr == e && idx < st.mathItems->size()) {
                         b.kind = BlockKind::MathBlock;
-                        b.mathLatex = toWide((*st.mathItems)[idx].latex);
+                        b.mathLatex = utf8ToWideStrict((*st.mathItems)[idx].latex);
+                        b.sourceStartLine = (*st.mathItems)[idx].sourceStartLine;
+                        b.sourceEndLine = std::max(b.sourceStartLine + 1, (*st.mathItems)[idx].sourceEndLine);
                         b.codeText.clear();
                         b.codeUtf8.clear();
                     }
@@ -1663,23 +1897,36 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
                         st.doc.blocks.pop_back();
                     }
                 } else if (isMathFenceLang(b.codeLangUtf8)) {
-                    // Advance fence cursor for explicit ```math / ```katex fenced blocks
+                    const int bodyLineCount = b.codeUtf8.empty()
+                        ? 0
+                        : 1 + static_cast<int>(std::count(b.codeUtf8.begin(), b.codeUtf8.end(), '\n'));
+                    int bodyStartLine = b.codeBodyStartLine;
                     if (st.scannedFences) {
                         const std::string wantLang = normalizeCodeLang(b.codeLangUtf8);
                         for (size_t fi = st.nextFenceCursor; fi < st.scannedFences->size(); ++fi) {
                             if ((*st.scannedFences)[fi].normLang == wantLang) {
+                                bodyStartLine = (*st.scannedFences)[fi].bodyStartLine;
                                 st.nextFenceCursor = fi + 1;
                                 break;
                             }
                         }
+                    }
+                    b.codeBodyStartLine = bodyStartLine;
+                    if (!b.codeLangUtf8.empty() || b.codeBodyStartLine > b.sourceStartLine) {
+                        b.sourceEndLine = std::clamp(
+                            std::max(b.sourceEndLine, b.codeBodyStartLine + bodyLineCount + 1),
+                            b.sourceStartLine + 1, std::max(1, st.totalSourceLines));
                     }
                     b.kind = BlockKind::MathBlock;
                     b.mathLatex = utf8ToWideStrict(b.codeUtf8);
                     b.codeText.clear();
                     b.codeUtf8.clear();
                 } else {
+                    const int bodyLineCount = b.codeUtf8.empty()
+                        ? 0
+                        : 1 + static_cast<int>(std::count(b.codeUtf8.begin(), b.codeUtf8.end(), '\n'));
                     b.codeText = utf8ToWideStrict(b.codeUtf8);
-                    int bodyStartLine = 0;
+                    int bodyStartLine = b.codeBodyStartLine;
                     if (st.scannedFences && !b.codeLangUtf8.empty()) {
                         const std::string wantLang = normalizeCodeLang(b.codeLangUtf8);
                         for (size_t fi = st.nextFenceCursor; fi < st.scannedFences->size(); ++fi) {
@@ -1691,6 +1938,11 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
                         }
                     }
                     b.codeBodyStartLine = bodyStartLine;
+                    if (!b.codeLangUtf8.empty() || b.codeBodyStartLine > b.sourceStartLine) {
+                        b.sourceEndLine = std::clamp(
+                            std::max(b.sourceEndLine, b.codeBodyStartLine + bodyLineCount + 1),
+                            b.sourceStartLine + 1, std::max(1, st.totalSourceLines));
+                    }
                     if (isMindmapFenceBlock(b.codeLangUtf8, b.codeUtf8)) {
                         MindmapDoc mm = parseMindmap(b.codeUtf8, b.codeLangUtf8, bodyStartLine);
                         if (mm.valid) {
@@ -1922,15 +2174,14 @@ int mdText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) 
                 if (isHtmlBreakTag(sv)) {
                     st.appendInlineRun(L"\n", false, false);
                 } else if (handleInlineHtmlTag(st, sv)) {
-                    // Applied inline style toggle or hidden comment
                 } else {
-                    st.pushTextWithMathSentinels(toWide(sv));
+                    st.pushTextWithMathSentinels(utf8ToWideStrict(sv));
                 }
             }
             break;
         default:
             if (text && size > 0) {
-                st.pushTextWithMathSentinels(toWide(std::string_view(text, size)));
+                st.pushTextWithMathSentinels(utf8ToWideStrict(std::string_view(text, size)));
             }
             break;
         }
@@ -1971,7 +2222,7 @@ CalloutKind matchCalloutPrefix(std::wstring_view text, size_t& consumedLen) {
     return CalloutKind::None;
 }
 
-// 后处理扫描各引用容器的首段，识别 GitHub Callout 标记（[!NOTE] 等）并剥离标签前缀
+// Detects GFM/Obsidian [!NOTE|TIP|IMPORTANT|WARNING|CAUTION] tags on the first paragraph of each quote.
 void detectQuoteCallouts(ParsedDocument& doc) {
     std::unordered_map<uint32_t, bool> seenQuote;
     std::vector<size_t> removeIndices;
@@ -2002,7 +2253,6 @@ void detectQuoteCallouts(ParsedDocument& doc) {
                     b.runs.erase(b.runs.begin());
                 }
                 if (b.runs.empty()) {
-                    // Only remove if another block still belongs to this same quote container
                     if (i + 1 < doc.blocks.size() &&
                         std::find(doc.blocks[i + 1].quoteIds.begin(), doc.blocks[i + 1].quoteIds.end(), qid) !=
                             doc.blocks[i + 1].quoteIds.end()) {
@@ -2026,7 +2276,7 @@ void detectQuoteCallouts(ParsedDocument& doc) {
     }
 }
 
-// 规范化空行占位块：合并因不可见节点（如链接定义）而相邻的空行块，并剔除文档或引用容器首尾孤立空行
+// Merges adjacent BlankSpacers in the same quote chain and strips leading/trailing boundary spacers.
 void normalizeBlankSpacers(ParsedDocument& doc) {
     bool changed = true;
     while (changed) {
@@ -2036,6 +2286,7 @@ void normalizeBlankSpacers(ParsedDocument& doc) {
             const auto& b = doc.blocks[i + 1];
             if (a.kind == BlockKind::BlankSpacer && b.kind == BlockKind::BlankSpacer && a.quoteIds == b.quoteIds) {
                 a.blankLines = std::min(1000, a.blankLines + b.blankLines);
+                a.sourceEndLine = std::max(a.sourceEndLine, b.sourceEndLine);
                 doc.blocks.erase(doc.blocks.begin() + static_cast<ptrdiff_t>(i + 1));
                 changed = true;
             } else {
@@ -2075,24 +2326,59 @@ void normalizeBlankSpacers(ParsedDocument& doc) {
     }
 }
 
-// 解析完整 Markdown 文本：先抽取公式与代码块围栏行号、保留连续多余空行，再运行 md4c 解析并识别 Callout
+// Full parse pipeline: math extraction -> Obsidian syntax -> blank spacers -> md4c -> callout/spacer passes.
 ParsedDocument parseMarkdownDoc(std::string_view utf8, bool englishUi = false) {
+    int totalSourceLines = 1;
+    for (char ch : utf8) {
+        if (ch == '\n') ++totalSourceLines;
+    }
     const MathPreprocessResult pre = extractMarkdownMath(utf8);
     const std::string withObsidian = preprocessObsidianSyntax(pre.markdown);
-    const std::string withSpacers = preserveExtraBlankLines(withObsidian);
+    std::vector<int> spacerLineMap;
+    const std::string withSpacers = preserveExtraBlankLines(withObsidian, &spacerLineMap);
+    std::vector<MD_OFFSET> spacerLineStarts;
+    std::vector<int> spacerOrigLines;
+    if (!withSpacers.empty()) {
+        spacerLineStarts.reserve(spacerLineMap.size() + 1);
+        spacerOrigLines.reserve(spacerLineMap.size() + 1);
+        size_t lineStart = 0;
+        for (size_t li = 0; lineStart < withSpacers.size(); ++li) {
+            spacerLineStarts.push_back(static_cast<MD_OFFSET>(lineStart));
+            int origLine = 0;
+            if (!spacerLineMap.empty()) {
+                const size_t smIdx = std::min(li, spacerLineMap.size() - 1);
+                const int obsLine = std::max(0, spacerLineMap[smIdx]);
+                if (!pre.lineMap.empty()) {
+                    const size_t pmIdx = std::min(static_cast<size_t>(obsLine), pre.lineMap.size() - 1);
+                    origLine = std::clamp(pre.lineMap[pmIdx], 0, totalSourceLines - 1);
+                } else {
+                    origLine = std::clamp(obsLine, 0, totalSourceLines - 1);
+                }
+            }
+            spacerOrigLines.push_back(origLine);
+            const size_t nl = withSpacers.find('\n', lineStart);
+            if (nl == std::string::npos) break;
+            lineStart = nl + 1;
+        }
+    }
+
     const std::vector<ScannedFenceBlock> scannedFences = scanFencedCodeBlocks(utf8);
     ParseState st{};
     st.mathItems = &pre.items;
     st.scannedFences = &scannedFences;
+    st.spacerLineStarts = &spacerLineStarts;
+    st.spacerOrigLines = &spacerOrigLines;
+    st.totalSourceLines = totalSourceLines;
+    st.doc.totalSourceLines = totalSourceLines;
     st.englishUi = englishUi;
     MD_PARSER parser{};
-    // Keep MD_FLAG_NOHTMLBLOCKS for safety, allow inline HTML tags so <br>/<br/> works cleanly in tables & paragraphs.
     parser.flags = MD_DIALECT_GITHUB | MD_FLAG_NOHTMLBLOCKS;
     parser.enter_block = mdEnterBlock;
     parser.leave_block = mdLeaveBlock;
     parser.enter_span = mdEnterSpan;
     parser.leave_span = mdLeaveSpan;
     parser.text = mdText;
+    parser.block_range = mdBlockRangeBridge;
     if (withSpacers.size() <= std::numeric_limits<MD_SIZE>::max()) {
         md_parse(withSpacers.empty() ? "" : withSpacers.data(), static_cast<MD_SIZE>(withSpacers.size()), &parser, &st);
     }
@@ -2101,11 +2387,11 @@ ParsedDocument parseMarkdownDoc(std::string_view utf8, bool englishUi = false) {
     return std::move(st.doc);
 }
 
-// 预构建的 DirectWrite 排版块与快速重排图元
-// ---------------------------------------------------------------------------
-// Prepared DirectWrite Blocks & Fast Reflow Primitives
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:LAYOUT_AND_VISUAL_MODELS] LaidOutTextBox, PreparedBlock, VisualItem, diagram states
+// ----------------------------------------------------------------------------
 
+// Maps a U+FFFC inline object position back to plain text for clipboard copy and selection overlays.
 struct InlineReplacement {
     uint32_t pos = 0;
     std::wstring text;
@@ -2177,8 +2463,7 @@ struct InlineAttachment {
     ComPtr<IDWriteInlineObject> obj;
 };
 
-// 单个可重排、可划选的文本盒子：封装 IDWriteTextLayout、链接命中区间及内联对象原始文本映射；
-// reflowWidth() 针对未折行的左对齐文本做快速短路，extractRange() 复制时将占位符还原为代码/LaTeX 源码
+// Positioned DirectWrite text box with reflow memoization and optional offscreen layout eviction metadata.
 struct LaidOutTextBox {
     float x = 0.0f;
     float y = 0.0f;
@@ -2200,7 +2485,6 @@ struct LaidOutTextBox {
     std::vector<WrappedCodeSpan> wrappedCodeSpans;
     std::vector<WrappedHighlightSpan> wrappedHighlightSpans;
     std::vector<LinkHitSpan> links;
-    // 大文档惰性驱逐与按需重建状态（仅 preparedBlocks.size() > 80 时填充 spanStyles/inlineObjects/codeLangNorm）
     bool canEvict = false;
     bool isCodeBlock = false;
     float fontPx = 0.0f;
@@ -2222,6 +2506,7 @@ struct LaidOutTextBox {
     bool hasHitRect = false;
     D2D1_RECT_F hitRect{};
 
+    // Perf: skips SetMaxWidth/GetMetrics when leading-aligned text fits unwrapped in both old and new widths.
     bool needsReflow(float newWidth) const {
         const float targetW = std::max(20.0f, newWidth);
         if (hasMeasuredOnce && !didSoftWrap && textAlign == DWRITE_TEXT_ALIGNMENT_LEADING &&
@@ -2239,8 +2524,6 @@ struct LaidOutTextBox {
             }
             return;
         }
-        // 左对齐且未发生自动折行的文本块（如标题、短表格单元格、未超宽代码块），
-        // 只要新旧宽度均大于内容自然宽度，排版结果完全一致，可直接跳过 DirectWrite 重排。
         if (hasMeasuredOnce && !didSoftWrap && textAlign == DWRITE_TEXT_ALIGNMENT_LEADING &&
             width >= unwrappedWidth + 1.0f && lastMaxWidth >= unwrappedWidth + 1.0f) {
             return;
@@ -2302,10 +2585,11 @@ struct LaidOutTextBox {
 
 struct PreparedTableRow {
     bool isHeader = false;
+    int sourceLine = 0;
     std::vector<size_t> cellBoxIndices;
 };
 
-// 与容器宽度无关的预构建块级对象（承载 DirectWrite 文本索引、公式盒、表格列宽指标及图表节点排版）
+// Width-independent block artifact built by rebuildBlocks() and positioned by reflowForWidth().
 struct PreparedBlock {
     BlockKind kind = BlockKind::Paragraph;
     int headingLevel = 1;
@@ -2318,6 +2602,9 @@ struct PreparedBlock {
     unsigned listIndex = 1;
     bool isTask = false;
     bool taskChecked = false;
+    int sourceStartLine = 0;
+    int sourceEndLine = 0;
+    int codeBodyStartLine = 0;
     size_t textBoxIndex = 0;
     std::wstring codeLangDisplay;
     std::shared_ptr<MathBox> mathBox;
@@ -2342,7 +2629,7 @@ struct PreparedBlock {
     std::vector<PreparedTableRow> tableRows;
 };
 
-// 重排阶段产出的扁平化视觉绘制项，按绘制顺序排列（引用卡片、表格框架、代码/公式/图表卡片、文本盒等）
+// Flat paint-list entry in document-space physical pixels, emitted in back-to-front draw order.
 struct VisualItem {
     enum class Kind {
         HeadingRule,
@@ -2435,24 +2722,24 @@ CalloutStyleInfo calloutStyle(CalloutKind kind, bool dark, COLORREF fallbackPrim
 
 COLORREF mindmapBranchColor(int branchIndex, bool dark, COLORREF fallbackPrimary) {
     static constexpr COLORREF kDarkBranches[] = {
-        RGB(0x6C, 0xB4, 0xFF), // Sky Blue
-        RGB(0x56, 0xD3, 0x99), // Mint Emerald
-        RGB(0xF5, 0xB8, 0x56), // Warm Amber
-        RGB(0xF6, 0x7D, 0x92), // Coral Rose
-        RGB(0xB5, 0x92, 0xFF), // Lavender Violet
-        RGB(0x4E, 0xCF, 0xD6), // Cyan Teal
-        RGB(0xF5, 0x98, 0x67), // Peach Orange
-        RGB(0x98, 0xD4, 0x64), // Lime Sage
+        RGB(0x6C, 0xB4, 0xFF),
+        RGB(0x56, 0xD3, 0x99),
+        RGB(0xF5, 0xB8, 0x56),
+        RGB(0xF6, 0x7D, 0x92),
+        RGB(0xB5, 0x92, 0xFF),
+        RGB(0x4E, 0xCF, 0xD6),
+        RGB(0xF5, 0x98, 0x67),
+        RGB(0x98, 0xD4, 0x64),
     };
     static constexpr COLORREF kLightBranches[] = {
-        RGB(0x1D, 0x6F, 0xD8), // Cobalt Blue
-        RGB(0x14, 0x82, 0x55), // Forest Emerald
-        RGB(0xC0, 0x76, 0x04), // Ochre Amber
-        RGB(0xC9, 0x3A, 0x56), // Crimson Rose
-        RGB(0x76, 0x4B, 0xE8), // Royal Violet
-        RGB(0x0D, 0x7E, 0x88), // Ocean Teal
-        RGB(0xC6, 0x58, 0x18), // Terracotta
-        RGB(0x4C, 0x7D, 0x10), // Olive Green
+        RGB(0x1D, 0x6F, 0xD8),
+        RGB(0x14, 0x82, 0x55),
+        RGB(0xC0, 0x76, 0x04),
+        RGB(0xC9, 0x3A, 0x56),
+        RGB(0x76, 0x4B, 0xE8),
+        RGB(0x0D, 0x7E, 0x88),
+        RGB(0xC6, 0x58, 0x18),
+        RGB(0x4C, 0x7D, 0x10),
     };
     if (branchIndex < 0) return fallbackPrimary;
     const size_t idx = static_cast<size_t>(branchIndex) % 8u;
@@ -2496,25 +2783,21 @@ ComPtr<ID2D1PathGeometry> buildCloudGeometry(ID2D1Factory* factory, float l, flo
     const float qx1 = l + w * 0.25f;
     const float qx3 = l + w * 0.75f;
     sink->BeginFigure(makePointF(l + bulgeX, t + bulgeY * 0.5f), D2D1_FIGURE_BEGIN_FILLED);
-    // Top double lobe
     sink->AddBezier({makePointF(qx1 - w * 0.08f, t - bulgeY * 0.55f),
                      makePointF(mx - w * 0.04f, t - bulgeY * 0.55f),
                      makePointF(mx, t + bulgeY * 0.15f)});
     sink->AddBezier({makePointF(mx + w * 0.04f, t - bulgeY * 0.55f),
                      makePointF(qx3 + w * 0.08f, t - bulgeY * 0.55f),
                      makePointF(r - bulgeX, t + bulgeY * 0.5f)});
-    // Right cap
     sink->AddBezier({makePointF(r + bulgeX * 0.65f, t + h * 0.22f),
                      makePointF(r + bulgeX * 0.65f, b - h * 0.22f),
                      makePointF(r - bulgeX, b - bulgeY * 0.5f)});
-    // Bottom double lobe
     sink->AddBezier({makePointF(qx3 + w * 0.08f, b + bulgeY * 0.55f),
                      makePointF(mx + w * 0.04f, b + bulgeY * 0.55f),
                      makePointF(mx, b - bulgeY * 0.15f)});
     sink->AddBezier({makePointF(mx - w * 0.04f, b + bulgeY * 0.55f),
                      makePointF(qx1 - w * 0.08f, b + bulgeY * 0.55f),
                      makePointF(l + bulgeX, b - bulgeY * 0.5f)});
-    // Left cap
     sink->AddBezier({makePointF(l - bulgeX * 0.65f, b - h * 0.22f),
                      makePointF(l - bulgeX * 0.65f, t + h * 0.22f),
                      makePointF(l + bulgeX, t + bulgeY * 0.5f)});
@@ -2532,21 +2815,18 @@ struct MindmapToolbarHit {
     D2D1_RECT_F fitBtnRect{};
 };
 
-// 思维导图交互运行时状态：持久化布局模式、节点折叠集合、画布平移/缩放相机、工具栏热区与几何缓存
+// Per-mindmap interactive viewport camera, collapse set, cached D2D paths, and toolbar hit rects.
 struct MindmapRuntimeState {
     MindmapLayoutMode layoutMode = MindmapLayoutMode::RightTree;
     std::unordered_set<uint32_t> collapsedIds;
     std::wstring lastRootText;
     MindmapLayout layout;
     bool layoutDirty = true;
-    // 缓存世界坐标系下的连线与节点路径几何体，拖拽/缩放画布时直接复用
     std::vector<ComPtr<ID2D1PathGeometry>> edgeGeoms;
     std::vector<ComPtr<ID2D1PathGeometry>> nodeGeoms;
     float geomScale = 0.0f;
     bool geomsDirty = true;
 
-    // Camera transform: docX = canvasRect.left + panX + worldX * zoom
-    //                   docY = canvasRect.top  + panY + worldY * zoom
     float panX = 0.0f;
     float panY = 0.0f;
     float zoom = 1.0f;
@@ -2563,7 +2843,7 @@ struct MindmapRuntimeState {
     uint32_t hoveredNodeId = 0;
     uint32_t hoveredToggleNodeId = 0;
     uint32_t activeNodeId = 0;
-    int hoveredBtn = -1; // 0=layout, 1=zoomOut, 2=zoomIn, 3=fit
+    int hoveredBtn = -1;
 };
 
 ComPtr<ID2D1PathGeometry> buildDiamondGeometry(
@@ -2621,12 +2901,11 @@ ComPtr<ID2D1PathGeometry> buildArrowheadGeometry(
     return geom;
 }
 
-// 流程图交互运行时状态：持久化布局结果、画布平移/缩放相机、工具栏热区、悬停/激活节点及几何缓存
+// Per-flowchart interactive viewport camera, cached D2D paths, and toolbar hit rects.
 struct FlowchartRuntimeState {
     FlowLayout layout;
     bool layoutDirty = true;
     std::string lastSignature;
-    // 缓存世界坐标系下的子图、连线、箭头、标签胶囊与节点路径几何体
     std::vector<ComPtr<ID2D1PathGeometry>> subgraphGeoms;
     std::vector<ComPtr<ID2D1PathGeometry>> edgeGeoms;
     std::vector<ComPtr<ID2D1PathGeometry>> arrowEndGeoms;
@@ -2651,19 +2930,16 @@ struct FlowchartRuntimeState {
 
     int hoveredNodeIdx = -1;
     int activeNodeIdx = -1;
-    int hoveredBtn = -1; // 1=zoomOut, 2=zoomIn, 3=fit
+    int hoveredBtn = -1;
 };
 
-} // namespace
+}
 
-// ---------------------------------------------------------------------------
-// MarkdownPreview::Impl —— 预览控件核心实现（渲染资源、布局重排、交互与消息循环）
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:IMPL_STATE_AND_D2D_RESOURCES] Impl state, D2D/DWrite factory lifecycle, resource pools
+// ----------------------------------------------------------------------------
 
-// 封装预览视图的全部状态与管线：
-// - Direct2D / DirectWrite 工厂与设备相关渲染目标、画刷、DibBackbuffer；
-// - 解析 AST（parsed）、预构建块（preparedBlocks / textBoxes）与重排图元（visuals）；
-// - 垂直平滑滚动、划词选择、链接/复制按钮反馈以及思维导图/流程图画布交互状态。
+// 64-bit FNV-1a hash used to skip redundant re-parses and verify live sourceProvider freshness.
 uint64_t hashUtf8Source(std::string_view s) {
     uint64_t h = 14695981039346656037ULL;
     for (unsigned char c : s) {
@@ -2722,7 +2998,6 @@ struct MarkdownPreview::Impl {
     int backbufferH = 0;
     float backbufferScrollY = -1.0f;
 
-    // Cached formats rebuilt only when font size or DPI changes
     ComPtr<IDWriteTextFormat> listNumFmt;
     ComPtr<IDWriteTextFormat> codeLangFmt;
     ComPtr<IDWriteTextFormat> copyBtnFmt;
@@ -2730,7 +3005,6 @@ struct MarkdownPreview::Impl {
     ComPtr<IDWriteTextFormat> mindmapBadgeFmt;
     ComPtr<IDWriteTextFormat> mindmapHintFmt;
 
-    // 16 项 IDWriteTextFormat LRU 池（仅存创建时固化不可变属性的格式对象）
     struct TextFormatPoolKey {
         std::wstring family;
         std::wstring fallbackFamily;
@@ -2769,7 +3043,6 @@ struct MarkdownPreview::Impl {
     std::vector<TextFormatPoolEntry> textFormatPool;
     uint64_t textFormatPoolTick = 0;
 
-    // 跨段落/单元格复用的 ColorDrawingEffect 对象池
     ComPtr<ColorDrawingEffect> sharedLinkEffect;
     ComPtr<ColorDrawingEffect> sharedMutedEffect;
     ComPtr<ColorDrawingEffect> sharedCodeEffect;
@@ -2787,7 +3060,6 @@ struct MarkdownPreview::Impl {
     COLORREF sharedEffectsMuted = 0;
     COLORREF sharedEffectsCode = 0;
 
-    // 24 项局部原点 (0,0) Apple 连续圆角几何 LRU 缓存（供大卡片/边框复用）
     struct RoundRectGeomKey {
         int wTenths = 0;
         int hTenths = 0;
@@ -2822,6 +3094,8 @@ struct MarkdownPreview::Impl {
     float contentHeightPx = 0.0f;
     float scrollYPx = 0.0f;
     double savedScrollRatio = -1.0;
+    int totalSourceLines = 1;
+    std::vector<ScrollAnchor> scrollAnchors;
     bool suppressScrollCb = false;
     bool blocksDirty = true;
     bool reflowDirty = true;
@@ -2831,7 +3105,6 @@ struct MarkdownPreview::Impl {
     int lastSbPage = -1;
     int lastSbPos = -1;
 
-    // Smooth vertical scrolling + Copy feedback timer + Bounded paint recovery retry timer + Lazy layout eviction timer
     static constexpr UINT_PTR kSmoothTimerId = 1;
     static constexpr UINT_PTR kCopyFeedbackTimerId = 2;
     static constexpr UINT_PTR kPaintRetryTimerId = 3;
@@ -2853,7 +3126,6 @@ struct MarkdownPreview::Impl {
     LONGLONG lastWheelQpc = 0;
     UINT cachedFrameIntervalMs = 0;
 
-    // Selection, link, and copy-button interaction
     bool selecting = false;
     bool movedDuringPress = false;
     POINT pressClientPt{};
@@ -2863,7 +3135,6 @@ struct MarkdownPreview::Impl {
     int hoveredCopyBlock = -1;
     int copiedBlock = -1;
 
-    // Interactive Mind Map & Flowchart canvas state
     int activeMindmapBlock = -1;
     int hoveredMindmapIdx = -1;
     int hoveredFlowchartIdx = -1;
@@ -2912,7 +3183,6 @@ struct MarkdownPreview::Impl {
         return std::max(0.0f, contentHeightPx - static_cast<float>(viewHeightPx));
     }
 
-    // 初始化设备无关工厂（ID2D1Factory、虚线描边样式、IDWriteFactory 与自定义文本渲染器）
     bool initFactories() {
         if (!d2dFactory) {
             const HRESULT hr = createD2D1FactoryDynamic(
@@ -3088,7 +3358,7 @@ struct MarkdownPreview::Impl {
         }
     }
 
-    // 按需创建设备相关 DC 渲染目标与主画刷（在设备丢失或窗口重建后自动恢复）
+    // Win32: binds a 96-DPI software ID2D1DCRenderTarget so D2D coordinates map 1:1 to physical DIB pixels.
     bool ensureDeviceResources() {
         if (!initFactories()) return false;
         if (dcTarget && brush) return true;
@@ -3125,6 +3395,11 @@ struct MarkdownPreview::Impl {
         return fonts.code.empty() ? defaultCodeFontFamily() : fonts.code.c_str();
     }
 
+    // ----------------------------------------------------------------------------
+    // [SECTION:DWRITE_TEXT_LAYOUT_AND_EVICTION] Pooled TextFormat, layout builders, offscreen eviction
+    // ----------------------------------------------------------------------------
+
+    // Perf: pools up to kMaxTextFormatPool (16) LRU IDWriteTextFormat objects quantized to 0.1 px.
     ComPtr<IDWriteTextFormat> createTextFormat(
         const wchar_t* family,
         float fontPx,
@@ -3184,7 +3459,6 @@ struct MarkdownPreview::Impl {
             px::systemDefaultLocaleName(),
             fmt.put());
         if (FAILED(hr) || !fmt) return fmt;
-        // EMERGENCY_BREAK wraps cleanly on words and breaks super-long unbroken tokens before they overflow containers!
         fmt->SetWordWrapping(wrap);
         fmt->SetTextAlignment(align);
         if (paraAlign != DWRITE_PARAGRAPH_ALIGNMENT_NEAR) {
@@ -3212,7 +3486,8 @@ struct MarkdownPreview::Impl {
         return fmt;
     }
 
-    // 首次构建与大文档惰性重建共用的富文本 DirectWrite 布局装配器
+    // Builds an IDWriteTextLayout for rich inline runs; switches to proportional line spacing when
+    // tall inline math is present so tall formulas expand line height instead of clipping vertically.
     bool buildRichTextLayoutInto(
         LaidOutTextBox& box,
         const std::vector<RichSpanStyle>& spanStyles,
@@ -3353,7 +3628,7 @@ struct MarkdownPreview::Impl {
         return true;
     }
 
-    // 首次构建与大文档惰性重建共用的代码块 DirectWrite 布局装配器
+    // Builds a syntax-highlighted monospace IDWriteTextLayout using shared per-token drawing effects.
     bool buildCodeBlockLayoutInto(
         LaidOutTextBox& box,
         std::string_view codeUtf8,
@@ -3413,7 +3688,6 @@ struct MarkdownPreview::Impl {
         return true;
     }
 
-    // 按需物化已被视口驱逐的 LaidOutTextBox::layout（绘制、命中测试、跨宽重排或 PDF 分页前调用）
     bool ensureTextBoxLayout(LaidOutTextBox& tb) {
         if (tb.layout) return true;
         if (tb.isMathBlock || !tb.canEvict) return false;
@@ -3429,6 +3703,8 @@ struct MarkdownPreview::Impl {
         SetTimer(hwnd, kLayoutEvictTimerId, 300, nullptr);
     }
 
+    // Perf: for large docs (>80 blocks), drops offscreen TextLayouts and pill path geometries outside
+    // [-3*vh, +4*vh] on a 300 ms debounce timer; rebuilt lazily by ensureTextBoxLayout().
     void evictOffscreenLayouts() {
         if (printMode || preparedBlocks.size() <= 80u) return;
         const float vh = static_cast<float>(std::max(1, viewHeightPx));
@@ -3489,9 +3765,8 @@ struct MarkdownPreview::Impl {
         return layoutLatexMath(latex, dwriteFactory.get(), fontPx, displayStyle, scale, &fonts);
     }
 
-    // 一次性构造与宽度无关的富文本盒子：处理行内公式（MathInlineObject）、短代码原子胶囊
-    // （CodePillInlineObject）、超长可折行代码段、中英混排字体回退以及链接/斜体/删除线样式
-    // Build a DirectWrite rich-text box ONCE (independent of container width).
+    // Builds a LaidOutTextBox from inline runs, choosing atomic CodePillInlineObject for short single-line
+    // code spans and wrap-capable wrappedCodeSpans backdrops for long or multiline code spans.
     size_t buildRichTextBox(
         const std::vector<InlineRun>& runs,
         float fontPx,
@@ -3543,7 +3818,6 @@ struct MarkdownPreview::Impl {
         const D2D1_COLOR_F linkColor = toD2dColor(palette.primary);
         const D2D1_COLOR_F mutedColor = toD2dColor(palette.onSurfaceVariant);
 
-        // 仅当本块含行内代码时才获取等宽字体格式，避免无代码的段落/标题白白构建字体回退链
         bool blockHasInlineCode = false;
         for (const auto& cr : runs) {
             if (cr.code && !cr.text.empty()) {
@@ -3564,7 +3838,6 @@ struct MarkdownPreview::Impl {
         for (const auto& r : runs) {
             if (r.text.empty()) continue;
 
-            // Inline LaTeX Math ($...$ or inline $$...$$)
             if (r.math && dwriteFactory) {
                 auto mbox = getOrLayoutMath(r.text, fontPx * 1.04f, r.mathDisplay, scale, mathCache);
                 if (mbox) {
@@ -3592,7 +3865,6 @@ struct MarkdownPreview::Impl {
                 }
             }
 
-            // Inline Code Pill (atomic only if short and safely narrower than container/table cell)
             const bool canTryAtomicPill = r.code && codeFmt && dwriteFactory &&
                 r.text.size() <= maxAtomicChars && r.text.find(L'\n') == std::wstring::npos;
 
@@ -3691,7 +3963,7 @@ struct MarkdownPreview::Impl {
         float idealW = 64.0f;
     };
 
-    // 逐行测量表格单元格的自然理想宽度（idealW）与最长不可断词宽（minW），供列宽平衡分配使用
+    // Estimates table cell minimum (longest unbreakable token) and ideal (single-line) widths in px.
     CellWidthMetrics measureCellWidths(
         const TableCellAst& cell,
         float fontPx,
@@ -3709,7 +3981,6 @@ struct MarkdownPreview::Impl {
         auto bodyFmt = createTextFormat(bodyFont, fontPx,
             cell.isHeader ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true, DWRITE_WORD_WRAPPING_NO_WRAP);
-        // 仅当单元格含行内代码时才获取等宽字体格式，避免无代码单元格白白构建字体回退链
         bool cellHasInlineCode = false;
         for (const auto& cr : cell.runs) {
             if (cr.code && !cr.text.empty()) {
@@ -3736,7 +4007,6 @@ struct MarkdownPreview::Impl {
             return 0.0f;
         };
 
-        // Measure line-by-line (split on \n / <br>) so multi-line cells report accurate max line width!
         float curLineW = 0.0f;
         float maxLineW = 0.0f;
         float maxTokenW = 48.0f * scale;
@@ -3762,7 +4032,6 @@ struct MarkdownPreview::Impl {
                 if (!seg.empty()) {
                     const float sw = measurePiece(seg, fmt, primaryFam);
                     curLineW += sw + (r.code && seg.size() <= 18 ? (padX + marginX) * 2.0f : 0.0f);
-                    // Track widest short unbreakable word for sensible min column floor
                     size_t ws = 0;
                     while (ws < seg.size()) {
                         while (ws < seg.size() && (seg[ws] == L' ' || seg[ws] == L'\t')) ++ws;
@@ -3789,9 +4058,14 @@ struct MarkdownPreview::Impl {
         return out;
     }
 
-    // 重建全部预构建块（创建 DirectWrite 排版、语法高亮着色、公式盒与图表节点测量），
-    // 仅在文档内容、主题、字号、字体或 DPI 变化时触发，并尽量保留已有思维导图/流程图的视口与折叠状态
-    // Expensive COM object construction: ONLY runs when Markdown, theme, font size, or DPI changes!
+    // ----------------------------------------------------------------------------
+    // [SECTION:BLOCK_PREBUILD_PIPELINE] Width-independent block prebuild (rebuildBlocks)
+    // ----------------------------------------------------------------------------
+
+    // Stage 1 layout: builds DPI-scaled text boxes, math boxes, diagram layouts, and table column
+    // width metrics independently of viewport width.
+    // Invariant: frees parsed.blocks upon completion (astBlocksLoaded = false); later rebuilds
+    // lazily re-parse from resolveSourceUtf8() if needed.
     void rebuildBlocks() {
         blocksDirty = false;
         reflowDirty = true;
@@ -3808,6 +4082,7 @@ struct MarkdownPreview::Impl {
             mindmapStates.clear();
             flowchartStates.clear();
             activeMindmapBlock = -1;
+            scrollAnchors.clear();
             return;
         }
 
@@ -3818,12 +4093,14 @@ struct MarkdownPreview::Impl {
                 astBlocksLoaded = !parsed.blocks.empty();
             }
         }
+        totalSourceLines = std::max(1, parsed.totalSourceLines);
 
         if (parsed.blocks.empty()) {
             builtDpi = currentDpi();
             mindmapStates.clear();
             flowchartStates.clear();
             activeMindmapBlock = -1;
+            scrollAnchors.clear();
             std::vector<BlockAst>().swap(parsed.blocks);
             astBlocksLoaded = false;
             return;
@@ -3887,6 +4164,9 @@ struct MarkdownPreview::Impl {
             pb.listIndex = b.listIndex;
             pb.isTask = b.isTask;
             pb.taskChecked = b.taskChecked;
+            pb.sourceStartLine = b.sourceStartLine;
+            pb.sourceEndLine = b.sourceEndLine;
+            pb.codeBodyStartLine = b.codeBodyStartLine;
             pb.codeLangDisplay = b.codeLangDisplay;
             pb.tableCols = b.tableCols;
 
@@ -3910,7 +4190,6 @@ struct MarkdownPreview::Impl {
             }
             case BlockKind::Paragraph: {
                 const bool inQuote = b.quoteDepth > 0;
-                // Upright typography inside blockquotes (no faux-oblique CJK!), preserving *italic* distinction
                 const D2D1_COLOR_F pColor = inQuote
                     ? toD2dColor(palette.onSurfaceVariant)
                     : toD2dColor(palette.onSurface);
@@ -3952,7 +4231,6 @@ struct MarkdownPreview::Impl {
             case BlockKind::MathBlock: {
                 pb.mathBox = getOrLayoutMath(b.mathLatex, baseFontPx * 1.18f, true, s, &mathBoxCache);
 
-                // Register a hidden selectable textBox holding `$$...$$` so Ctrl+A / Ctrl+C copies original LaTeX
                 LaidOutTextBox box{};
                 box.minLineHeight = pb.mathBox ? pb.mathBox->height() : bodyLineSpacing;
                 box.defaultColor = toD2dColor(palette.onSurface);
@@ -3973,8 +4251,6 @@ struct MarkdownPreview::Impl {
                     mindmapStates.resize(mmIdx + 1);
                 }
                 auto& st = mindmapStates[mmIdx];
-                // Preserve layoutMode / collapsedIds / camera while editing the same mind map;
-                // prune invalid node IDs and reset if switched to a completely different root.
                 if (!st.lastRootText.empty() && st.lastRootText != pb.mindmap.root.text) {
                     st.collapsedIds.clear();
                     st.userModifiedView = false;
@@ -3993,7 +4269,6 @@ struct MarkdownPreview::Impl {
                 st.hoveredToggleNodeId = 0;
                 st.hoveredBtn = -1;
 
-                // Register a hidden textBox so Ctrl+A / Ctrl+C includes mind map source cleanly
                 LaidOutTextBox box{};
                 box.minLineHeight = bodyLineSpacing;
                 box.defaultColor = toD2dColor(palette.onSurface);
@@ -4049,6 +4324,7 @@ struct MarkdownPreview::Impl {
                 for (const auto& row : b.tableRows) {
                     PreparedTableRow pr{};
                     pr.isHeader = row.isHeader;
+                    pr.sourceLine = row.sourceLine;
                     pr.cellBoxIndices.reserve(static_cast<size_t>(cols));
 
                     for (int c = 0; c < cols; ++c) {
@@ -4105,7 +4381,11 @@ struct MarkdownPreview::Impl {
         shrinkVectorIfOversized(copyButtons);
     }
 
-    // 为思维导图的所有节点预构建 DirectWrite 文本布局并按形状计算外框尺寸与内边距
+    // ----------------------------------------------------------------------------
+    // [SECTION:MINDMAP_LAYOUT_AND_INTERACTION] Mindmap sizing, layout/geometry cache, pan/zoom/hit-test
+    // ----------------------------------------------------------------------------
+
+    // Pre-measures every mindmap node's DirectWrite text layout and shape-padded box size at current DPI.
     void prepareMindmapNodeLayouts(PreparedBlock& pb, float baseFontPx, float s) {
         pb.mindmapNodeLayouts.clear();
         pb.mindmapNodeSizes.clear();
@@ -4168,7 +4448,7 @@ struct MarkdownPreview::Impl {
                 break;
             }
             if (node.depth >= 2 && node.shape == MindmapNodeShape::Auto) {
-                padX += 3.0f * s; // Extra room for sleek color accent bar
+                padX += 3.0f * s;
             }
 
             pb.mindmapNodeLayouts[node.id] = std::move(tl);
@@ -4205,7 +4485,6 @@ struct MarkdownPreview::Impl {
         st.geomsDirty = true;
     }
 
-    // 按当前思维导图布局一次性构建世界坐标系下的连线与节点路径缓存，避免每帧重复构造 COM 几何体
     void ensureMindmapGeoms(MindmapRuntimeState& st, float s) {
         if (!d2dFactory) return;
         if (!st.geomsDirty && std::abs(st.geomScale - s) < 1e-3f &&
@@ -4269,7 +4548,6 @@ struct MarkdownPreview::Impl {
         st.geomsDirty = false;
     }
 
-    // 将思维导图自动缩放并居中适配至画布可视区域
     void fitMindmapToCanvas(size_t mmIdx, float s) {
         if (mmIdx >= mindmapStates.size()) return;
         auto& st = mindmapStates[mmIdx];
@@ -4301,7 +4579,7 @@ struct MarkdownPreview::Impl {
         st.userModifiedView = true;
     }
 
-    // 切换指定思维导图节点的折叠/展开态，并在用户手动缩放过视角时锚定当前节点位置不跳动
+    // Toggles node collapse state while anchoring the node's screen position if the user panned/zoomed.
     void toggleMindmapNodeCollapse(size_t mmIdx, uint32_t nodeId) {
         if (mmIdx >= mindmapStates.size() || nodeId == 0) return;
         auto& st = mindmapStates[mmIdx];
@@ -4354,7 +4632,6 @@ struct MarkdownPreview::Impl {
         return -1;
     }
 
-    // 思维导图画布命中测试：将文档坐标反变换至世界坐标，优先命中折叠徽章，其次命中节点主体并返回源码行号
     void hitTestMindmapCanvas(
         size_t mmIdx, float docX, float docY,
         uint32_t& outToggleNodeId, uint32_t& outNodeId, int& outSourceLine) const {
@@ -4369,7 +4646,6 @@ struct MarkdownPreview::Impl {
         const float worldY = (docY - st.canvasRect.top - st.panY) / std::max(0.01f, st.zoom);
         const float extraHit = 4.0f / std::max(0.25f, st.zoom);
 
-        // 1. Toggle badges first (higher click priority than node edge)
         for (const auto& n : st.layout.nodes) {
             if (!n.hasToggle) continue;
             const float halfW = (n.collapsed && n.hiddenDescendantCount >= 10)
@@ -4383,7 +4659,6 @@ struct MarkdownPreview::Impl {
             }
         }
 
-        // 2. Node bodies
         for (const auto& n : st.layout.nodes) {
             if (worldX >= n.x && worldX <= n.x + n.width && worldY >= n.y && worldY <= n.y + n.height) {
                 outNodeId = n.id;
@@ -4403,7 +4678,11 @@ struct MarkdownPreview::Impl {
         return -1;
     }
 
-    // 为流程图所有节点及带文本连线预构建 DirectWrite 文本布局，并依据节点形状预留外框安全尺寸
+    // ----------------------------------------------------------------------------
+    // [SECTION:FLOWCHART_LAYOUT_AND_INTERACTION] Flowchart sizing, layout/geometry cache, pan/zoom/hit-test
+    // ----------------------------------------------------------------------------
+
+    // Pre-measures flowchart node labels and edge label pills with shape-specific padding at current DPI.
     void prepareFlowchartLayouts(PreparedBlock& pb, float baseFontPx, float s) {
         pb.flowNodeLayouts.clear();
         pb.flowNodeSizes.clear();
@@ -4450,7 +4729,6 @@ struct MarkdownPreview::Impl {
             float boxH = th + 16.0f * s;
             switch (node.shape) {
             case FlowNodeShape::Diamond:
-                // Generous diamond proportions so label never clips sloped edges
                 boxW = std::ceil(tw * 1.42f + th * 0.90f + 26.0f * s);
                 boxH = std::ceil(th * 1.65f + tw * 0.28f + 20.0f * s);
                 break;
@@ -4550,8 +4828,6 @@ struct MarkdownPreview::Impl {
         st.geomsDirty = true;
     }
 
-    // 按当前流程图布局一次性构建世界坐标系下的几何体缓存（子图/连线/箭头/标签/节点），
-    // 拖拽分栏、平移和缩放时直接复用，不再每帧分配与三角化 PathGeometry。
     void ensureFlowchartGeoms(FlowchartRuntimeState& st, float s) {
         if (!d2dFactory) return;
         if (!st.geomsDirty && std::abs(st.geomScale - s) < 1e-3f &&
@@ -4738,9 +5014,12 @@ struct MarkdownPreview::Impl {
         return -1;
     }
 
-    // 高速宽度重排（零 COM 对象分配，适合拖拽分栏时高频调用）：
-    // 依次排布嵌套引用/Callout、列表标记、标题、段落、代码块、公式块、交互式图表与平衡列宽表格，生成 visuals 列表
-    // Ultra-fast width reflow: zero COM allocations, safe during high-rate splitter dragging!
+    // ----------------------------------------------------------------------------
+    // [SECTION:WIDTH_REFLOW_LAYOUT] Width-dependent visual reflow (reflowForWidth) and table solver
+    // ----------------------------------------------------------------------------
+
+    // Stage 2 layout: positions PreparedBlocks into flat document-space VisualItems for (widthPx, heightPx)
+    // without re-parsing Markdown; solves proportional table columns and clamps scroll state.
     void reflowForWidth(int widthPx, int heightPx) {
         if (blocksDirty || builtDpi != currentDpi()) {
             rebuildBlocks();
@@ -4774,7 +5053,6 @@ struct MarkdownPreview::Impl {
         const float bodyLineSpacing = std::ceil(baseFontPx * 1.72f);
         const float bodyLineBaseline = std::round(bodyLineSpacing * 0.72f);
         const float containerRadius = std::round(apple::kPreviewCardRadiusDp * s);
-        // Scale list indent with font size so large fonts and "10."/"100." never clip or overlap
         const float listIndentStep = std::max(24.0f * s, std::round(baseFontPx * 1.75f));
         const float quoteInnerLeft = std::round(14.0f * s);
         const float quoteInnerRight = 0.0f;
@@ -4799,6 +5077,15 @@ struct MarkdownPreview::Impl {
         };
 
         float y = padTop;
+        std::vector<ScrollAnchor> rawAnchors;
+        if (!printMode) {
+            rawAnchors.reserve(preparedBlocks.size() * 2 + 2);
+        }
+        auto pushAnchor = [&](int docLine, float blockY) {
+            if (printMode) return;
+            const double anchorY = std::max(0.0, static_cast<double>(blockY - padTop));
+            rawAnchors.push_back({static_cast<double>(std::max(0, docLine)), anchorY});
+        };
 
         auto closeQuotesDownTo = [&](size_t targetDepth) {
             const bool closedAny = openQuotes.size() > targetDepth;
@@ -4855,7 +5142,6 @@ struct MarkdownPreview::Impl {
         for (size_t i = 0; i < preparedBlocks.size(); ++i) {
             const auto& b = preparedBlocks[i];
 
-            // 1. Synchronize active blockquote containers (unified multi-block & nested quote cards!)
             size_t common = 0;
             while (common < openQuotes.size() && common < b.quoteIds.size() &&
                    openQuotes[common].id == b.quoteIds[common]) {
@@ -4863,11 +5149,14 @@ struct MarkdownPreview::Impl {
             }
             closeQuotesDownTo(common);
 
+            bool openedCalloutHeader = false;
+            float calloutTopY = y;
             for (size_t d = common; d < b.quoteIds.size(); ++d) {
                 const uint32_t qid = b.quoteIds[d];
                 if (openQuotes.empty() && i > 0) {
                     y += std::round(2.0f * s);
                 }
+                const float cardStartY = y;
                 int outerListD = 0;
                 if (auto it = parsed.quoteOuterListDepth.find(qid); it != parsed.quoteOuterListDepth.end()) {
                     outerListD = it->second;
@@ -4916,6 +5205,10 @@ struct MarkdownPreview::Impl {
                 y += quoteTopPad;
 
                 if (ck != CalloutKind::None) {
+                    if (!openedCalloutHeader) {
+                        openedCalloutHeader = true;
+                        calloutTopY = cardStartY;
+                    }
                     const float hdrH = std::round(22.0f * s);
                     VisualItem ch{};
                     ch.kind = VisualItem::Kind::CalloutHeader;
@@ -4926,7 +5219,6 @@ struct MarkdownPreview::Impl {
                 }
             }
 
-            // Compute whether this block is the last block inside the innermost open quote (for clean bottom padding)
             const bool isLastInInnerQuote = !openQuotes.empty() &&
                 (i + 1 >= preparedBlocks.size() ||
                  preparedBlocks[i + 1].quoteIds.size() < openQuotes.size() ||
@@ -4959,6 +5251,7 @@ struct MarkdownPreview::Impl {
                 }
             }
 
+            const int endAnchorLine = std::max(b.sourceStartLine + 1, b.sourceEndLine);
             switch (b.kind) {
             case BlockKind::Heading: {
                 const int lvl = std::clamp(b.headingLevel, 1, 6);
@@ -4982,15 +5275,20 @@ struct MarkdownPreview::Impl {
                 visuals.push_back(std::move(hVis));
                 y += tb.height;
 
+                const float blockTopY = openedCalloutHeader ? calloutTopY : tb.y;
+                float blockBotY = y;
                 if (lvl == 1) {
                     y += std::round(7.0f * s);
                     const float rh = std::max(1.0f, std::round(1.0f * s));
                     visuals.push_back(VisualItem::make(VisualItem::Kind::HeadingRule,
                         makeRectF(blockLeft, y, blockLeft + blockW, y + rh), rh * 0.5f, 0));
+                    blockBotY = y + rh;
                     y += isLastInInnerQuote ? std::round(4.0f * s) : std::round(13.0f * s);
                 } else {
                     y += isLastInInnerQuote ? std::round(2.0f * s) : std::round(9.0f * s);
                 }
+                pushAnchor(b.sourceStartLine, blockTopY);
+                pushAnchor(endAnchorLine, std::max(blockTopY, blockBotY));
                 break;
             }
 
@@ -5005,6 +5303,10 @@ struct MarkdownPreview::Impl {
                 emitListMarker(b, markerAnchorX, tb.y, tb.firstLineBaseline, bodyLineSpacing);
                 visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
                     makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex));
+                const float blockTopY = openedCalloutHeader ? calloutTopY : tb.y;
+                const float blockBotY = std::max(blockTopY, tb.y + tb.height);
+                pushAnchor(b.sourceStartLine, blockTopY);
+                pushAnchor(endAnchorLine, blockBotY);
                 const float afterGap = isLastInInnerQuote
                     ? 0.0f
                     : std::round((b.listDepth > 0 ? 6.0f : (!openQuotes.empty() ? 8.0f : 10.0f)) * s);
@@ -5031,7 +5333,6 @@ struct MarkdownPreview::Impl {
 
                 emitListMarker(b, markerAnchorX, y + std::round(4.0f * s), bodyLineBaseline, bodyLineSpacing);
 
-                // Uniform concentric inset `btnPad` from top, bottom, and right of code header: R_btn = R_card - btnPad
                 const float btnW = std::round(56.0f * s);
                 const float btnH = std::max(std::round(16.0f * s), hdrH - btnPad * 2.0f);
                 const float btnRight = blockLeft + blockW - btnPad;
@@ -5056,6 +5357,14 @@ struct MarkdownPreview::Impl {
                 visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
                     makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex));
 
+                const float cardTop = openedCalloutHeader ? calloutTopY : y;
+                const float cardBot = std::max(cardTop, y + cardH);
+                pushAnchor(b.sourceStartLine, cardTop);
+                if (b.codeBodyStartLine > b.sourceStartLine && b.codeBodyStartLine < endAnchorLine) {
+                    pushAnchor(b.codeBodyStartLine, std::max(cardTop, tb.y));
+                }
+                pushAnchor(endAnchorLine, cardBot);
+
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
             }
@@ -5067,7 +5376,6 @@ struct MarkdownPreview::Impl {
                 const float rawW = b.mathBox ? std::max(1.0f, b.mathBox->width) : 1.0f;
                 const float rawH = b.mathBox ? b.mathBox->height() : bodyLineSpacing;
                 const float rawA = b.mathBox ? b.mathBox->ascent : bodyLineBaseline;
-                // Smoothly scale down super-wide equations so they never clip outside the viewport
                 const float mathScale = (rawW > innerW) ? std::max(0.45f, innerW / rawW) : 1.0f;
                 const float scaledW = rawW * mathScale;
                 const float actualH = rawH * mathScale;
@@ -5097,6 +5405,11 @@ struct MarkdownPreview::Impl {
                 tb.hasHitRect = true;
                 tb.hitRect = card.rect;
 
+                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
+                const float blockBotY = std::max(blockTopY, y + cardH);
+                pushAnchor(b.sourceStartLine, blockTopY);
+                pushAnchor(endAnchorLine, blockBotY);
+
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(8.0f * s));
                 break;
             }
@@ -5123,7 +5436,6 @@ struct MarkdownPreview::Impl {
                 st.btnRadius = apple::concentricRadius(
                     cardRadius, btnPad, std::round(apple::kMinControlRadiusDp * s));
 
-                // Right-to-left responsive toolbar layout inside header strip
                 const float btnH = std::max(std::round(18.0f * s), hdrH - btnPad * 2.0f);
                 const float btnTop = y + btnPad;
                 const float btnGap = std::round(4.0f * s);
@@ -5165,6 +5477,11 @@ struct MarkdownPreview::Impl {
                 tb.width = blockW;
                 tb.height = cardH;
                 tb.hasHitRect = false;
+
+                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
+                const float blockBotY = std::max(blockTopY, y + cardH);
+                pushAnchor(b.sourceStartLine, blockTopY);
+                pushAnchor(endAnchorLine, blockBotY);
 
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
@@ -5231,24 +5548,37 @@ struct MarkdownPreview::Impl {
                 tb.height = cardH;
                 tb.hasHitRect = false;
 
+                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
+                const float blockBotY = std::max(blockTopY, y + cardH);
+                pushAnchor(b.sourceStartLine, blockTopY);
+                pushAnchor(endAnchorLine, blockBotY);
+
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
             }
 
             case BlockKind::Hr: {
                 emitListMarker(b, markerAnchorX, y, bodyLineBaseline, bodyLineSpacing);
+                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
                 y += std::round(8.0f * s);
                 const float hh = std::max(1.0f, std::round(1.5f * s));
                 visuals.push_back(VisualItem::make(VisualItem::Kind::HrLine,
                     makeRectF(blockLeft, y, blockLeft + blockW, y + hh), hh * 0.5f, 0));
+                const float blockBotY = std::max(blockTopY, y + hh);
+                pushAnchor(b.sourceStartLine, blockTopY);
+                pushAnchor(endAnchorLine, blockBotY);
                 y += isLastInInnerQuote ? std::round(4.0f * s) : std::round(16.0f * s);
                 break;
             }
 
             case BlockKind::BlankSpacer: {
+                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
                 if (b.blankLines > 0) {
                     y += static_cast<float>(b.blankLines) * bodyLineSpacing;
                 }
+                const float blockBotY = std::max(blockTopY, y);
+                pushAnchor(b.sourceStartLine, blockTopY);
+                pushAnchor(endAnchorLine, blockBotY);
                 break;
             }
 
@@ -5260,7 +5590,6 @@ struct MarkdownPreview::Impl {
 
                 emitListMarker(b, markerAnchorX, y + cellPadY, bodyLineBaseline, bodyLineSpacing);
 
-                // Balanced column width allocation: respects min content floors and dampens extreme single-column dominance
                 std::vector<float> colW(static_cast<size_t>(cols), blockW / cols);
                 float sumIdeal = 0.0f;
                 float sumMin = 0.0f;
@@ -5269,16 +5598,18 @@ struct MarkdownPreview::Impl {
                     sumMin += b.tableColMin[static_cast<size_t>(c)];
                 }
 
+                // Three-regime column width solver:
+                // 1) sumIdeal <= blockW: distribute extra slack proportionally to ideal width;
+                // 2) sumMin < blockW < sumIdeal: distribute slack above min by excess^0.72;
+                // 3) sumMin >= blockW: scale down proportionally with a 24*s floor and renormalize.
                 if (sumIdeal > 1.0f) {
                     if (sumIdeal <= blockW) {
-                        // Everything fits comfortably: distribute extra space mildly proportionally
                         const float extra = blockW - sumIdeal;
                         for (int c = 0; c < cols; ++c) {
                             const float share = b.tableColIdeal[static_cast<size_t>(c)] / sumIdeal;
                             colW[static_cast<size_t>(c)] = b.tableColIdeal[static_cast<size_t>(c)] + extra * share;
                         }
                     } else if (sumMin < blockW) {
-                        // Distribute remaining width above min floor proportionally to sqrt-dampened excess
                         const float availExtra = blockW - sumMin;
                         std::vector<float> weights(static_cast<size_t>(cols), 0.0f);
                         float totalWeight = 0.0f;
@@ -5292,7 +5623,6 @@ struct MarkdownPreview::Impl {
                             colW[static_cast<size_t>(c)] = b.tableColMin[static_cast<size_t>(c)] + add;
                         }
                     } else {
-                        // Very narrow viewport or many columns: proportional shrink with safe positive floor
                         const float scaleDown = blockW / sumMin;
                         for (int c = 0; c < cols; ++c) {
                             colW[static_cast<size_t>(c)] = std::max(24.0f * s, b.tableColMin[static_cast<size_t>(c)] * scaleDown);
@@ -5306,7 +5636,6 @@ struct MarkdownPreview::Impl {
                     }
                 }
 
-                // Pixel-snap column boundaries so dividers and cell fills align with zero subpixel gaps
                 std::vector<float> colXs;
                 colXs.reserve(static_cast<size_t>(cols) + 1);
                 const float tableLeft = std::round(blockLeft);
@@ -5328,7 +5657,10 @@ struct MarkdownPreview::Impl {
                 const size_t frameIdx = visuals.size();
                 visuals.push_back(VisualItem{});
 
-                for (const auto& row : b.tableRows) {
+                for (size_t rIdx = 0; rIdx < b.tableRows.size(); ++rIdx) {
+                    const auto& row = b.tableRows[rIdx];
+                    const float rowTopY = (rIdx == 0 && openedCalloutHeader) ? calloutTopY : ry;
+                    pushAnchor(row.sourceLine, rowTopY);
                     float rowH = bodyLineSpacing + cellPadY * 2.0f;
                     for (int c = 0; c < cols && c < static_cast<int>(row.cellBoxIndices.size()); ++c) {
                         const size_t tbIdx = row.cellBoxIndices[static_cast<size_t>(c)];
@@ -5378,6 +5710,7 @@ struct MarkdownPreview::Impl {
                 frame.colXs = std::move(colXs);
                 frame.rowYs = std::move(rowYs);
                 visuals[frameIdx] = std::move(frame);
+                pushAnchor(endAnchorLine, std::max(tableTop, ry));
 
                 y = ry + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
@@ -5385,10 +5718,15 @@ struct MarkdownPreview::Impl {
             }
         }
 
-        // Close any still-open blockquote cards cleanly
         closeQuotesDownTo(0);
 
         contentHeightPx = std::max(static_cast<float>(viewHeightPx), y + padBottom);
+        if (!printMode) {
+            const double contentScrollEndY = std::max(
+                0.0, static_cast<double>(contentHeightPx) - static_cast<double>(padTop));
+            scrollAnchors = normalizeScrollAnchors(
+                std::move(rawAnchors), std::max(1, totalSourceLines), contentScrollEndY);
+        }
         const float maxS = maxScrollPx();
         if (savedScrollRatio >= 0.0) {
             scrollYPx = std::clamp(static_cast<float>(savedScrollRatio * static_cast<double>(maxS)), 0.0f, maxS);
@@ -5404,6 +5742,10 @@ struct MarkdownPreview::Impl {
         shrinkVectorIfOversized(copyButtons);
     }
 
+    // ----------------------------------------------------------------------------
+    // [SECTION:SCROLL_AND_SMOOTH_ANIMATION] Scrollbar sync and QPC exponential-decay smooth scrolling
+    // ----------------------------------------------------------------------------
+
     void updateScrollBar(bool userActivity = false) {
         if (!hwnd) return;
         const int totalPx = static_cast<int>(std::ceil(contentHeightPx));
@@ -5414,13 +5756,13 @@ struct MarkdownPreview::Impl {
         lastSbMax = maxVal;
         lastSbPage = pagePx;
         lastSbPos = posPx;
-        // Native Win32 WS_VSCROLL is intentionally omitted; parent renders the per-pane frameless overlay scrollbar.
         if ((changed || userActivity) && scrollMetricsCallback) {
             scrollMetricsCallback(userActivity);
         }
     }
 
-    // 同步客户端尺寸、重排布局与垂直滚动条；若滚动条显隐导致客户区宽度变化则执行二次重排确保贴合
+    // Syncs layout to current client rect; re-checks rect once after scrollbar update in case
+    // showing/hiding host scrollbars changed the viewport dimensions.
     void syncLayoutAndScrollBar() {
         if (!hwnd || inLayoutSync || deferLayoutSync) return;
         inLayoutSync = true;
@@ -5478,7 +5820,6 @@ struct MarkdownPreview::Impl {
         smoothTargetY = smoothCurrentY;
     }
 
-    // 启动或更新垂直平滑滚动目标（窗口隐藏时直接跳转，避免无效定时器开销）
     void smoothScrollTo(double targetY, bool fastResponse, bool notify) {
         const double maxS = static_cast<double>(maxScrollPx());
         const double clamped = std::clamp(targetY, 0.0, maxS);
@@ -5519,7 +5860,7 @@ struct MarkdownPreview::Impl {
         smoothScrollTo(smoothTargetY + deltaY, touchpadLike, true);
     }
 
-    // 平滑滚动定时器步进：按 QPC 真实帧间隔执行指数阻尼插值，触控板与滚轮使用不同阻尼系数
+    // Advances smooth scroll with QPC frame-rate-independent exponential decay (faster lambda for touchpad).
     void stepSmoothScroll() {
         if (!smoothActive) {
             if (hwnd) KillTimer(hwnd, kSmoothTimerId);
@@ -5571,6 +5912,10 @@ struct MarkdownPreview::Impl {
         if (hwnd) UpdateWindow(hwnd);
     }
 
+    // ----------------------------------------------------------------------------
+    // [SECTION:HIT_TEST_AND_SELECTION] Copy-button/text hit-testing, selection overlays, clipboard export
+    // ----------------------------------------------------------------------------
+
     int hitTestCopyButton(float xPx, float yPx) const {
         for (const auto& btn : copyButtons) {
             if (ptInRectF(btn.rect, xPx, yPx)) {
@@ -5589,13 +5934,13 @@ struct MarkdownPreview::Impl {
         return {selFocus, selAnchor};
     }
 
-    // 文档坐标命中测试：优先匹配带显式热区的表格单元格/公式卡，再按最近文本盒反查字符偏移与链接地址
+    // Maps document-space (xPx, yPx) to a TextPos (and optional link href), preferring explicit hitRects
+    // and otherwise selecting the nearest box with heavy vertical distance weighting (dy * 1000 + dx).
     TextPos hitTestDoc(float xPx, float yPx, std::wstring* outHref = nullptr) {
         if (outHref) outHref->clear();
         if (textBoxes.empty()) return {};
 
         int bestIdx = -1;
-        // 1. Exact full-cell / math-card hit-test first (prevents short table cells jumping to taller neighbors!)
         for (size_t i = 0; i < textBoxes.size(); ++i) {
             const auto& tb = textBoxes[i];
             if (tb.hasHitRect && ptInRectF(tb.hitRect, xPx, yPx)) {
@@ -5604,7 +5949,6 @@ struct MarkdownPreview::Impl {
             }
         }
 
-        // 2. Nearest box fallback
         if (bestIdx < 0) {
             float bestDist = std::numeric_limits<float>::max();
             for (size_t i = 0; i < textBoxes.size(); ++i) {
@@ -5653,7 +5997,8 @@ struct MarkdownPreview::Impl {
         return {bestIdx, 0};
     }
 
-    // 将当前跨块选区提取并写入系统剪贴板（表格同行以 Tab 分隔，块间以空行分隔，内联对象还原为源码）
+    // Serializes the active selection to CF_UNICODETEXT, joining table cells with tabs, rows with CRLF,
+    // and separate blocks with blank lines while expanding U+FFFC inline replacements.
     void copySelectionToClipboard() const {
         if (!hasSelection() || !hwnd) return;
         const auto [start, end] = orderedSelection();
@@ -5677,15 +6022,15 @@ struct MarkdownPreview::Impl {
         copyTextToClipboard(hwnd, result);
     }
 
-    // 绘制单个文本盒内的选中背景高亮（通过 DirectWrite HitTestTextRange 获取精确逐行矩形）
     void drawSelectionForBox(size_t boxIdx, const LaidOutTextBox& tb, float s) {
         if (!hasSelection() || !tb.layout) return;
         const auto [start, end] = orderedSelection();
         const int idx = static_cast<int>(boxIdx);
         if (idx < start.box || idx > end.box) return;
 
-        const uint32_t from = (idx == start.box) ? start.pos : 0u;
-        const uint32_t to = (idx == end.box) ? end.pos : static_cast<uint32_t>(tb.displayText.size());
+        const uint32_t maxLen = static_cast<uint32_t>(tb.displayText.size());
+        const uint32_t from = std::min((idx == start.box) ? start.pos : 0u, maxLen);
+        const uint32_t to = std::min((idx == end.box) ? end.pos : maxLen, maxLen);
         if (to <= from) return;
 
         UINT32 count = 0;
@@ -5709,8 +6054,9 @@ struct MarkdownPreview::Impl {
         const int idx = static_cast<int>(boxIdx);
         if (idx < start.box || idx > end.box) return;
 
-        const uint32_t from = (idx == start.box) ? start.pos : 0u;
-        const uint32_t to = (idx == end.box) ? end.pos : static_cast<uint32_t>(tb.displayText.size());
+        const uint32_t maxLen = static_cast<uint32_t>(tb.displayText.size());
+        const uint32_t from = std::min((idx == start.box) ? start.pos : 0u, maxLen);
+        const uint32_t to = std::min((idx == end.box) ? end.pos : maxLen, maxLen);
         if (to <= from) return;
 
         brush->SetColor(toD2dColor(palette.primary, palette.dark ? 0.30f : 0.24f));
@@ -5729,6 +6075,10 @@ struct MarkdownPreview::Impl {
             }
         }
     }
+
+    // ----------------------------------------------------------------------------
+    // [SECTION:SPAN_AND_MINDMAP_PAINTING] Wrapped span backdrops, dot-grid brush, mindmap card painting
+    // ----------------------------------------------------------------------------
 
     void drawWrappedHighlightSpans(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const LaidOutTextBox& tb, float s) {
         if (tb.wrappedHighlightSpans.empty() || !tb.layout || !rt || !br) return;
@@ -5756,7 +6106,6 @@ struct MarkdownPreview::Impl {
         }
     }
 
-    // 为无法放入单个原子胶囊的超长/跨行内联代码片段逐行绘制圆角背景胶囊与描边
     void drawWrappedCodeSpans(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const LaidOutTextBox& tb, float s) {
         if (tb.wrappedCodeSpans.empty() || !tb.layout || !rt || !br) return;
         const D2D1_COLOR_F pillBg = toD2dColor(palette.codeSurface);
@@ -5789,8 +6138,8 @@ struct MarkdownPreview::Impl {
         }
     }
 
-    // 绘制思维导图/流程图背景点阵网格：屏幕渲染使用平铺位图画刷单次 FillRectangle，
-    // 消除每帧数百次软件 FillEllipse 开销；导出矢量 PDF 时保留原生矢量圆点绘制。
+    // Perf: caches a wrapped premultiplied BGRA tile ID2D1BitmapBrush on screen; falls back to
+    // vector FillEllipse calls when rendering forPrint.
     void drawDotGrid(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
                      const D2D1_RECT_F& canvasRect, float panX, float panY, float zoom, float s, bool forPrint) {
         float worldStep = 28.0f * s;
@@ -5879,7 +6228,6 @@ struct MarkdownPreview::Impl {
         }
     }
 
-    // 绘制思维导图卡片：含顶栏工具按钮、裁剪画布、点阵背景、相机变换下的贝塞尔连线/节点/折叠徽章与交互提示
     void drawMindmapCard(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
                          const VisualItem& item, float s, DrawContext& drawCtx, bool forPrint) {
         if (item.mindmapIndex >= mindmapStates.size() || item.blockIndex >= preparedBlocks.size() || !rt || !br) return;
@@ -5895,12 +6243,10 @@ struct MarkdownPreview::Impl {
         const COLORREF canvasBg = blendColor(palette.cardBg, palette.surfaceContainer, palette.dark ? 0.36f : 0.42f);
         const COLORREF headerBg = blendColor(palette.cardBg, palette.codeSurface, palette.dark ? 0.64f : 0.72f);
 
-        // 1. Card background fill
         br->SetColor(toD2dColor(canvasBg));
         fillContinuousRectCached(rt, br,
             item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
 
-        // 2. Top header bar
         if (item.headerBottomY > item.rect.top) {
             br->SetColor(toD2dColor(headerBg));
             fillContinuousRectCached(rt, br,
@@ -5912,7 +6258,6 @@ struct MarkdownPreview::Impl {
                 br, std::max(1.0f, std::round(1.0f * s)));
         }
 
-        // Title on left of header
         if (codeLangFmt) {
             float titleRight = item.rect.right - 12.0f * s;
             if (!forPrint) {
@@ -5935,7 +6280,6 @@ struct MarkdownPreview::Impl {
             }
         }
 
-        // Header toolbar buttons (screen only)
         if (!forPrint && copyBtnFmt) {
             auto drawHdrBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, int btnId, bool highlighted) {
                 if (r.right <= r.left) return;
@@ -5973,14 +6317,11 @@ struct MarkdownPreview::Impl {
             }
         }
 
-        // 3. Clipped interactive canvas
         if (st.canvasRect.right > st.canvasRect.left + 2.0f && st.canvasRect.bottom > st.canvasRect.top + 2.0f) {
             rt->PushAxisAlignedClip(&st.canvasRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-            // Subtle dot grid synced to pan & zoom
             drawDotGrid(rt, br, st.canvasRect, st.panX, st.panY, st.zoom, s, forPrint);
 
-            // Apply camera transform (pan + zoom) composed atop active page/scroll transform
             D2D1_MATRIX_3X2_F savedMat{};
             rt->GetTransform(&savedMat);
             D2D1_MATRIX_3X2_F cam{};
@@ -5989,9 +6330,9 @@ struct MarkdownPreview::Impl {
             cam._31 = (st.canvasRect.left + st.panX) * savedMat._11 + savedMat._31;
             cam._32 = (st.canvasRect.top + st.panY) * savedMat._22 + savedMat._32;
             rt->SetTransform(cam);
+            // Win32: use grayscale text antialiasing under zoomed camera transforms to avoid ClearType color fringing.
             rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-            // 3a. Smooth cubic Bezier edges (使用预缓存路径几何体)
             for (size_t ei = 0; ei < st.layout.edges.size(); ++ei) {
                 if (ei >= st.edgeGeoms.size() || !st.edgeGeoms[ei]) continue;
                 const auto& edge = st.layout.edges[ei];
@@ -6001,7 +6342,6 @@ struct MarkdownPreview::Impl {
                 rt->DrawGeometry(st.edgeGeoms[ei].get(), br, sw);
             }
 
-            // 3b. Nodes (shape geometry + label + hover/active halo)
             for (size_t ni = 0; ni < st.layout.nodes.size(); ++ni) {
                 const auto& n = st.layout.nodes[ni];
                 ID2D1PathGeometry* cachedGeom = (ni < st.nodeGeoms.size()) ? st.nodeGeoms[ni].get() : nullptr;
@@ -6041,7 +6381,6 @@ struct MarkdownPreview::Impl {
                 const float r = n.x + n.width;
                 const float b = n.y + n.height;
 
-                // Active clicked focus ring
                 if (isSelectedNode) {
                     const float ringOff = 3.0f * s;
                     const float ringR = (n.shape == MindmapNodeShape::Circle || n.shape == MindmapNodeShape::DoubleCircle)
@@ -6053,7 +6392,6 @@ struct MarkdownPreview::Impl {
                     rt->DrawRoundedRectangle(&ringRr, br, 1.8f * s);
                 }
 
-                // Draw shape fill & border
                 switch (n.shape) {
                 case MindmapNodeShape::Hexagon:
                 case MindmapNodeShape::Cloud: {
@@ -6111,7 +6449,6 @@ struct MarkdownPreview::Impl {
                             drawContinuousRectCached(rt, br, l, t, r, b, rad, borderW);
                         }
                     }
-                    // Subtle colored side accent strip on deeper leaf/sub-branch nodes
                     if (n.depth >= 2) {
                         const float barW = 3.0f * s;
                         const float barInset = 4.0f * s;
@@ -6125,7 +6462,6 @@ struct MarkdownPreview::Impl {
                 }
                 }
 
-                // Node text label (centered inside root / explicit geometric shapes; crisp padded leading for cards)
                 if (auto it = pb.mindmapNodeLayouts.find(n.id); it != pb.mindmapNodeLayouts.end() && it->second) {
                     const float padX = pb.mindmapNodePadX.count(n.id) ? pb.mindmapNodePadX.at(n.id) : 12.0f * s;
                     const float padY = pb.mindmapNodePadY.count(n.id) ? pb.mindmapNodePadY.at(n.id) : 6.0f * s;
@@ -6144,7 +6480,6 @@ struct MarkdownPreview::Impl {
                 }
             }
 
-            // 3c. Collapse / Expand badges + crisp connecting stem from node outer edge (screen only, or collapsed badge)
             for (const auto& n : st.layout.nodes) {
                 if (!n.hasToggle) continue;
                 if (forPrint && !n.collapsed) continue;
@@ -6197,7 +6532,6 @@ struct MarkdownPreview::Impl {
             rt->SetTextAntialiasMode(forPrint ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             rt->SetTransform(savedMat);
 
-            // Subtle discoverability hint when hovered or active
             if ((isCardHovered || isActive) && mindmapHintFmt &&
                 (st.canvasRect.right - st.canvasRect.left) > 220.0f * s) {
                 const wchar_t* hint = isActive
@@ -6225,7 +6559,6 @@ struct MarkdownPreview::Impl {
             rt->PopAxisAlignedClip();
         }
 
-        // 4. Outer continuous-corner border (brightens gently when active)
         const float strokeW = std::max(1.0f, std::round((isActive ? 1.35f : 1.0f) * s));
         const float half = strokeW * 0.5f;
         br->SetColor(isActive
@@ -6237,7 +6570,10 @@ struct MarkdownPreview::Impl {
             std::max(0.5f, item.radius - half), strokeW);
     }
 
-    // 绘制流程图卡片：含顶栏缩放控件、点阵背景、子图虚线框、带箭头与标签胶囊的连线及语义配色节点
+    // ----------------------------------------------------------------------------
+    // [SECTION:FLOWCHART_CARD_PAINTING] Flowchart card painting (subgraphs, edges, shapes)
+    // ----------------------------------------------------------------------------
+
     void drawFlowchartCard(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
                            const VisualItem& item, float s, DrawContext& drawCtx, bool forPrint) {
         if (item.flowchartIndex >= flowchartStates.size() || item.blockIndex >= preparedBlocks.size() || !rt || !br) return;
@@ -6253,12 +6589,10 @@ struct MarkdownPreview::Impl {
         const COLORREF canvasBg = blendColor(palette.cardBg, palette.surfaceContainer, palette.dark ? 0.36f : 0.42f);
         const COLORREF headerBg = blendColor(palette.cardBg, palette.codeSurface, palette.dark ? 0.64f : 0.72f);
 
-        // 1. Card background fill
         br->SetColor(toD2dColor(canvasBg));
         fillContinuousRectCached(rt, br,
             item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
 
-        // 2. Top header bar
         if (item.headerBottomY > item.rect.top) {
             br->SetColor(toD2dColor(headerBg));
             fillContinuousRectCached(rt, br,
@@ -6317,11 +6651,9 @@ struct MarkdownPreview::Impl {
             }
         }
 
-        // 3. Clipped interactive canvas
         if (st.canvasRect.right > st.canvasRect.left + 2.0f && st.canvasRect.bottom > st.canvasRect.top + 2.0f) {
             rt->PushAxisAlignedClip(&st.canvasRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-            // Subtle dot grid synced to pan & zoom
             drawDotGrid(rt, br, st.canvasRect, st.panX, st.panY, st.zoom, s, forPrint);
 
             D2D1_MATRIX_3X2_F savedMat{};
@@ -6334,7 +6666,6 @@ struct MarkdownPreview::Impl {
             rt->SetTransform(cam);
             rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-            // 3a. Subgraph containers (复用缓存几何体)
             for (size_t sgi = 0; sgi < st.layout.subgraphs.size(); ++sgi) {
                 const auto& sg = st.layout.subgraphs[sgi];
                 const COLORREF sgFill = blendColor(canvasBg, palette.primary, palette.dark ? 0.08f : 0.05f);
@@ -6353,7 +6684,6 @@ struct MarkdownPreview::Impl {
                 }
             }
 
-            // 3b. Edges + arrowheads + label pills (复用缓存几何体)
             const COLORREF edgeCol = blendColor(palette.onSurfaceVariant, palette.primary, 0.38f);
             for (size_t ei = 0; ei < st.layout.edges.size(); ++ei) {
                 const auto& e = st.layout.edges[ei];
@@ -6366,7 +6696,6 @@ struct MarkdownPreview::Impl {
                     rt->DrawGeometry(st.edgeGeoms[ei].get(), br, sw, ss);
                 }
 
-                // Arrowheads
                 br->SetColor(toD2dColor(edgeCol, palette.dark ? 0.94f : 0.90f));
                 if (e.arrowEnd && ei < st.arrowEndGeoms.size() && st.arrowEndGeoms[ei]) {
                     rt->FillGeometry(st.arrowEndGeoms[ei].get(), br);
@@ -6375,7 +6704,6 @@ struct MarkdownPreview::Impl {
                     rt->FillGeometry(st.arrowStartGeoms[ei].get(), br);
                 }
 
-                // Edge label pill
                 if (e.hasLabel && ei < pb.flowEdgeLabelLayouts.size() && pb.flowEdgeLabelLayouts[ei]) {
                     const float pw = e.labelSize.width;
                     const float ph = e.labelSize.height;
@@ -6396,7 +6724,6 @@ struct MarkdownPreview::Impl {
                 }
             }
 
-            // 3c. Nodes with semantic Material You shape accents (复用缓存几何体)
             const COLORREF decisionCol = palette.dark ? RGB(0xF5, 0xB8, 0x56) : RGB(0xC0, 0x76, 0x04);
             const COLORREF terminalCol = palette.dark ? RGB(0x56, 0xD3, 0x99) : RGB(0x14, 0x82, 0x55);
             const COLORREF processCol = palette.primary;
@@ -6462,7 +6789,6 @@ struct MarkdownPreview::Impl {
                     rt->FillEllipse(&botE, br);
                     br->SetColor(toD2dColor(accent, borderAlpha));
                     rt->DrawEllipse(&botE, br, borderW);
-                    // Fill body rectangle after bottom ellipse so the back arc is cleanly occluded
                     br->SetColor(toD2dColor(fillCol));
                     rt->FillRectangle(&bodyR, br);
                     rt->FillEllipse(&topE, br);
@@ -6495,7 +6821,6 @@ struct MarkdownPreview::Impl {
                 }
                 }
 
-                // Centered node label
                 if (n.index < pb.flowNodeLayouts.size() && pb.flowNodeLayouts[n.index]) {
                     const auto& ts = pb.flowNodeTextSizes[n.index];
                     const float cyShift = (n.shape == FlowNodeShape::Cylinder) ? (2.5f * s) : 0.0f;
@@ -6535,7 +6860,6 @@ struct MarkdownPreview::Impl {
             rt->PopAxisAlignedClip();
         }
 
-        // 4. Outer continuous-corner border
         const float strokeW = std::max(1.0f, std::round((isActive ? 1.35f : 1.0f) * s));
         const float half = strokeW * 0.5f;
         br->SetColor(isActive
@@ -6547,7 +6871,12 @@ struct MarkdownPreview::Impl {
             std::max(0.5f, item.radius - half), strokeW);
     }
 
-    // 将可见纵向范围 [visTop, visBot] 内的全部 VisualItem 绘制到指定 Direct2D 渲染目标（屏幕与 PDF 打印共用）
+    // ----------------------------------------------------------------------------
+    // [SECTION:VISUAL_RENDER_AND_BACKBUFFER_PAINT] Visible visual dispatch, device recovery, paintToDc
+    // ----------------------------------------------------------------------------
+
+    // Draws all VisualItems intersecting [visTop, visBot] into rt; omits interactive hover/selection/buttons
+    // when forPrint is true and materializes evicted TextLayouts on demand.
     void drawVisualsToTarget(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
                              float s, float visTop, float visBot, bool forPrint) {
         if (!rt || !br) return;
@@ -6663,7 +6992,6 @@ struct MarkdownPreview::Impl {
                 fillContinuousRectCached(rt, br,
                     item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
 
-                // VS Code-style code header strip (exact top-only Apple continuous corners, crisp flat bottom)
                 if (item.headerBottomY > item.rect.top) {
                     br->SetColor(toD2dColor(vsPal.headerBg));
                     fillContinuousRectCached(rt, br,
@@ -6675,7 +7003,6 @@ struct MarkdownPreview::Impl {
                         br, std::max(1.0f, std::round(1.0f * s)));
                 }
 
-                // Subtle outer continuous-corner border
                 const float strokeW = std::max(1.0f, std::round(1.0f * s));
                 const float half = strokeW * 0.5f;
                 br->SetColor(toD2dColor(vsPal.border));
@@ -6684,7 +7011,6 @@ struct MarkdownPreview::Impl {
                     item.rect.right - half, item.rect.bottom - half,
                     std::max(0.5f, item.radius - half), strokeW);
 
-                // Language label on left of header
                 if (!item.label.empty() && codeLangFmt) {
                     const float langRight = forPrint
                         ? (item.rect.right - 12.0f * s)
@@ -6696,7 +7022,6 @@ struct MarkdownPreview::Impl {
                         codeLangFmt.get(), &langR, br);
                 }
 
-                // Concentric Copy button on right of header (screen only)
                 if (!forPrint && copyBtnFmt && item.copyBtnRect.right > item.copyBtnRect.left) {
                     const bool isCopied = (copiedBlock == static_cast<int>(item.blockIndex));
                     const bool isHov = (hoveredCopyBlock == static_cast<int>(item.blockIndex));
@@ -6720,7 +7045,6 @@ struct MarkdownPreview::Impl {
                 break;
             }
             case VisualItem::Kind::MathBlockCard: {
-                // Transparent borderless display equation; highlight subtly only when selected on screen
                 if (!forPrint && hasSelection()) {
                     const auto [selS, selE] = orderedSelection();
                     const int bIdx = static_cast<int>(item.textBoxIndex);
@@ -6768,7 +7092,6 @@ struct MarkdownPreview::Impl {
             }
             case VisualItem::Kind::TableFrame: {
                 const bool hasBodyRows = item.rowYs.size() > 2;
-                // 1. Header fill (exact continuous top corners; also continuous bottom corners if header-only table)
                 if (item.headerBottomY > item.rect.top) {
                     const COLORREF hdrFill = blendColor(palette.cardBg, palette.codeSurface, palette.dark ? 0.78f : 0.75f);
                     br->SetColor(toD2dColor(hdrFill));
@@ -6777,7 +7100,6 @@ struct MarkdownPreview::Impl {
                         item.radius, true, true, !hasBodyRows, !hasBodyRows);
                 }
 
-                // 2. Subtle zebra striping on even body rows (exact continuous bottom corners on last row)
                 if (hasBodyRows) {
                     const COLORREF zebraFill = blendColor(palette.cardBg, palette.surfaceContainer, palette.dark ? 0.34f : 0.38f);
                     br->SetColor(toD2dColor(zebraFill));
@@ -6798,7 +7120,6 @@ struct MarkdownPreview::Impl {
                     }
                 }
 
-                // 3. Pixel-snapped horizontal & vertical inner grid lines + stronger header separator
                 const float lineW = std::max(1.0f, std::round(1.0f * s));
                 for (size_t r = 1; r + 1 < item.rowYs.size(); ++r) {
                     const bool isHdrSep = (std::abs(item.rowYs[r] - item.headerBottomY) < 1.5f);
@@ -6813,7 +7134,6 @@ struct MarkdownPreview::Impl {
                     rt->DrawLine(makePointF(cx, item.rect.top), makePointF(cx, item.rect.bottom), br, lineW);
                 }
 
-                // 4. Outer continuous-corner frame
                 const float half = lineW * 0.5f;
                 br->SetColor(toD2dColor(palette.outlineVariant, 0.68f));
                 drawContinuousRectCached(rt, br,
@@ -6868,7 +7188,6 @@ struct MarkdownPreview::Impl {
                hr == E_OUTOFMEMORY;
     }
 
-    // 零 GDI 对象分配直接填充目标 DC：在后备缓冲或设备目标分配失败时也能可靠输出主题色底板。
     static bool fillSolidDirectGdi(HDC targetDc, int destX, int destY, int curW, int curH, COLORREF color) {
         if (!targetDc || curW <= 0 || curH <= 0) return false;
         const COLORREF prevBg = SetBkColor(targetDc, color);
@@ -6886,6 +7205,7 @@ struct MarkdownPreview::Impl {
         }
     }
 
+    // Schedules exponential-backoff WM_PAINT retries (16/48/120 ms, up to kMaxPaintRetries) after a fallback fill.
     bool schedulePaintRetry() {
         if (!hwnd || !IsWindow(hwnd)) return false;
         if (paintRetryCount >= kMaxPaintRetries) return false;
@@ -6894,9 +7214,8 @@ struct MarkdownPreview::Impl {
         return SetTimer(hwnd, kPaintRetryTimerId, delayMs, nullptr) != 0;
     }
 
-    // 将预览画面通过 DibBackbuffer 绑定 Direct2D 离屏渲染后 BitBlt 到目标 DC；
-    // ensureOpaqueAlpha 为 true 时（如 WM_PRINTCLIENT 截图合成）补全满不透明 Alpha 通道；
-    // forWindowPaint 为 true 时（WM_PAINT）更新提交计数并在失败时执行有限退避重试。
+    // Double-buffered D2D -> DibBackbuffer -> BitBlt pipeline with 2-attempt device-lost recovery
+    // and solid theme-colored GDI fallback so the window never presents uninitialized memory.
     void paintToDc(HDC targetDc, int curW, int curH, bool ensureOpaqueAlpha = false, bool forWindowPaint = false,
                    int destX = 0, int destY = 0) {
         if (!targetDc || curW <= 0 || curH <= 0) return;
@@ -6936,12 +7255,10 @@ struct MarkdownPreview::Impl {
 
         HDC memDc = backbuffer.ensure(targetDc, curW, curH);
         if (!memDc) {
-            // 后备缓冲分配失败：直接向目标 DC 填充主题色并安排有限次重试，绝不悄悄返回留黑
             commitThemeFallback(nullptr);
             return;
         }
 
-        // 空白文档或启动加载占位期无需初始化 Direct2D DCRenderTarget，直接纯色填充后备缓冲并上屏
         if (loadingPlaceholder || visuals.empty()) {
             if (ensureOpaqueAlpha) {
                 backbuffer.fillSolidOpaque(curW, curH, palette.cardBg);
@@ -7006,8 +7323,6 @@ struct MarkdownPreview::Impl {
 
             const HRESULT endHr = dcTarget->EndDraw();
             if (FAILED(endHr)) {
-                // 非空文档 EndDraw 失败：不将缓冲标为有效、不发布可能残缺的失败帧；
-                // 按错误类型清理/重建设备资源，对设备丢失错误允许同帧原地重试一次，否则回退主题色并有限异步重试。
                 backbufferValid = false;
                 backbufferOpaque = false;
                 const bool lost = isDeviceLostHr(endHr);
@@ -7046,8 +7361,10 @@ struct MarkdownPreview::Impl {
         commitThemeFallback(memDc);
     }
 
-    // Win32 预览子窗口消息处理核心：统一分发重绘、滚动条/滚轮（含图表画布锚点缩放与触控板识别）、
-    // 代码复制按钮、思维导图/流程图平移与点击跳转源码、双击选词、划词选择、链接打开及快捷键
+    // ----------------------------------------------------------------------------
+    // [SECTION:WIN32_WNDPROC_AND_INPUT] Win32 message loop, input handling, content apply, wndProc
+    // ----------------------------------------------------------------------------
+
     LRESULT handleMessage(HWND wnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_ERASEBKGND:
@@ -7082,6 +7399,8 @@ struct MarkdownPreview::Impl {
             GetClientRect(wnd, &rc);
             const int curW = static_cast<int>(rc.right - rc.left);
             const int curH = static_cast<int>(rc.bottom - rc.top);
+            // Perf: fast-path partial BitBlt of ps.rcPaint from valid DIB backbuffer when scroll, size,
+            // and opaque-alpha state all match without re-running Direct2D.
             if (paintDc && curW > 0 && curH > 0 &&
                 backbufferValid && !blocksDirty && !reflowDirty &&
                 backbufferW == curW && backbufferH == curH &&
@@ -7147,11 +7466,12 @@ struct MarkdownPreview::Impl {
             }
             const int rawDelta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (rawDelta != 0) {
-                // Cursor-anchored Mind Map zoom when Ctrl is held, canvas is active, or page doesn't scroll
                 POINT clientPt = screenPt;
                 ScreenToClient(wnd, &clientPt);
                 const float docX = static_cast<float>(clientPt.x);
                 const float docY = static_cast<float>(clientPt.y) + scrollYPx;
+                // Route wheel to diagram zoom when cursor is inside an active diagram canvas, Ctrl is held,
+                // or the document itself has no vertical scroll range.
                 const int mmIdx = findMindmapAtDocPoint(docX, docY, true);
                 if (mmIdx >= 0) {
                     const auto& st = mindmapStates[static_cast<size_t>(mmIdx)];
@@ -7254,7 +7574,6 @@ struct MarkdownPreview::Impl {
             const float xPx = static_cast<float>(GET_X_LPARAM(lParam));
             const float yPx = static_cast<float>(GET_Y_LPARAM(lParam)) + scrollYPx;
 
-            // One-click Code Block Copy button
             for (const auto& btn : copyButtons) {
                 if (ptInRectF(btn.rect, xPx, yPx)) {
                     if (btn.blockIndex < preparedBlocks.size()) {
@@ -7271,7 +7590,6 @@ struct MarkdownPreview::Impl {
                 }
             }
 
-            // Interactive Mind Map toolbar & canvas handling
             const int mmIdx = findMindmapAtDocPoint(xPx, yPx, false);
             if (mmIdx >= 0) {
                 auto& st = mindmapStates[static_cast<size_t>(mmIdx)];
@@ -7332,7 +7650,6 @@ struct MarkdownPreview::Impl {
                 return 0;
             }
 
-            // Interactive Flowchart toolbar & canvas handling
             const int fcIdx = findFlowchartAtDocPoint(xPx, yPx, false);
             if (fcIdx >= 0) {
                 auto& st = flowchartStates[static_cast<size_t>(fcIdx)];
@@ -7505,7 +7822,6 @@ struct MarkdownPreview::Impl {
                 return 0;
             }
 
-            // Mind Map hover tracking
             bool mmHoverChanged = false;
             const int nextMmIdx = findMindmapAtDocPoint(xPx, yPx, false);
             if (nextMmIdx != hoveredMindmapIdx) {
@@ -7552,7 +7868,6 @@ struct MarkdownPreview::Impl {
                 return 0;
             }
 
-            // Flowchart hover tracking
             const int nextFcIdx = findFlowchartAtDocPoint(xPx, yPx, false);
             if (nextFcIdx != hoveredFlowchartIdx) {
                 if (hoveredFlowchartIdx >= 0 && hoveredFlowchartIdx < static_cast<int>(flowchartStates.size())) {
@@ -7593,6 +7908,11 @@ struct MarkdownPreview::Impl {
             std::wstring href;
             if (nextCopy < 0) hitTestDoc(xPx, yPx, &href);
 
+            if (!trackingMouseLeave) {
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, wnd, 0};
+                TrackMouseEvent(&tme);
+                trackingMouseLeave = true;
+            }
             if (mmHoverChanged || nextCopy != hoveredCopyBlock || href != hoveredHref) {
                 const bool copyChanged = (nextCopy != hoveredCopyBlock);
                 hoveredCopyBlock = nextCopy;
@@ -7654,6 +7974,7 @@ struct MarkdownPreview::Impl {
                 hitTestDoc(xPx, yPx, &href);
                 while (!href.empty() && (href.front() == L' ' || href.front() == L'\t')) href.erase(href.begin());
                 while (!href.empty() && (href.back() == L' ' || href.back() == L'\t')) href.pop_back();
+                // Security: allow only http/https/mailto schemes (plus www./email shorthand) before ShellExecuteW.
                 if (!href.empty()) {
                     const bool hasHttp = (_wcsnicmp(href.c_str(), L"http://", 7) == 0 ||
                                           _wcsnicmp(href.c_str(), L"https://", 8) == 0 ||
@@ -7692,16 +8013,21 @@ struct MarkdownPreview::Impl {
                     st.hoveredBtn = -1;
                     st.hoveredNodeId = 0;
                     st.hoveredToggleNodeId = 0;
-                    hoveredMindmapIdx = -1;
                     needRepaint = true;
                 }
+                hoveredMindmapIdx = -1;
                 if (hoveredFlowchartIdx >= 0 && hoveredFlowchartIdx < static_cast<int>(flowchartStates.size())) {
                     auto& st = flowchartStates[static_cast<size_t>(hoveredFlowchartIdx)];
                     st.hoveredBtn = -1;
                     st.hoveredNodeIdx = -1;
-                    hoveredFlowchartIdx = -1;
                     needRepaint = true;
                 }
+                hoveredFlowchartIdx = -1;
+                if (hoveredCopyBlock != -1) {
+                    hoveredCopyBlock = -1;
+                    needRepaint = true;
+                }
+                hoveredHref.clear();
                 if (needRepaint) {
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
@@ -7759,6 +8085,29 @@ struct MarkdownPreview::Impl {
         }
     }
 
+    void resetInteractionState() {
+        selAnchor = {};
+        selFocus = {};
+        selecting = false;
+        movedDuringPress = false;
+        panningMindmap = false;
+        panningIsFlowchart = false;
+        movedDuringPan = false;
+        pressedMindmapNodeId = 0;
+        pressedFlowNodeIdx = -1;
+        pressedMindmapSourceLine = -1;
+        hoveredCopyBlock = -1;
+        copiedBlock = -1;
+        hoveredHref.clear();
+        hoveredMindmapIdx = -1;
+        hoveredFlowchartIdx = -1;
+        if (hwnd && GetCapture() == hwnd) {
+            ReleaseCapture();
+        }
+    }
+
+    // Applies new UTF-8 Markdown (with optional off-thread ParsedDocument), short-circuiting on identical
+    // length + FNV-1a hash and releasing fallbackSourceUtf8 whenever sourceProvider holds matching live bytes.
     void applyMarkdownContent(std::string_view utf8, ParsedDocument* preParsed) {
         const bool hadPlaceholder = loadingPlaceholder;
         loadingPlaceholder = false;
@@ -7780,8 +8129,11 @@ struct MarkdownPreview::Impl {
         if (utf8.empty()) {
             std::string().swap(fallbackSourceUtf8);
             std::vector<BlockAst>().swap(parsed.blocks);
+            parsed.totalSourceLines = 1;
             parsed.quoteCallouts.clear();
             parsed.quoteOuterListDepth.clear();
+            totalSourceLines = 1;
+            scrollAnchors.clear();
             astBlocksLoaded = false;
             std::vector<LaidOutTextBox>().swap(textBoxes);
             std::vector<PreparedBlock>().swap(preparedBlocks);
@@ -7842,10 +8194,9 @@ struct MarkdownPreview::Impl {
     }
 };
 
-// MarkdownPreview 对外公开接口（生命周期、内容/主题/字体更新、滚动同步与 DPI 响应）
-// ---------------------------------------------------------------------------
-// Public MarkdownPreview API
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:PUBLIC_PREVIEW_API] ParsedMarkdownDoc and MarkdownPreview public facade methods
+// ----------------------------------------------------------------------------
 
 struct ParsedMarkdownDoc::Data {
     ParsedDocument doc;
@@ -8003,6 +8354,7 @@ void MarkdownPreview::setLoadingPlaceholder(bool loading) {
     if (!impl_ || impl_->loadingPlaceholder == loading) return;
     impl_->loadingPlaceholder = loading;
     if (loading) {
+        impl_->resetInteractionState();
         std::vector<LaidOutTextBox>().swap(impl_->textBoxes);
         std::vector<PreparedBlock>().swap(impl_->preparedBlocks);
         std::vector<VisualItem>().swap(impl_->visuals);
@@ -8048,6 +8400,7 @@ void MarkdownPreview::setRequireOpaqueAlpha(bool require) {
 void MarkdownPreview::setEnglishUi(bool english) {
     if (!impl_ || impl_->englishUi == english) return;
     impl_->englishUi = english;
+    impl_->resetInteractionState();
     const std::string_view src = impl_->resolveSourceUtf8();
     impl_->parsed = parseMarkdownDoc(src, impl_->englishUi);
     impl_->astBlocksLoaded = !src.empty();
@@ -8158,6 +8511,40 @@ void MarkdownPreview::setScrollRatio(double ratio, bool animate) {
     impl_->suppressScrollCb = false;
 }
 
+float MarkdownPreview::scrollYForSourceLine(double docLine, double edMaxTopDocLine) const {
+    if (!impl_) return 0.0f;
+    impl_->syncLayoutAndScrollBar();
+    const double pvMax = static_cast<double>(impl_->maxScrollPx());
+    const double y = previewYForSourceLine(impl_->scrollAnchors, docLine, edMaxTopDocLine, pvMax);
+    return static_cast<float>(std::clamp(y, 0.0, pvMax));
+}
+
+double MarkdownPreview::sourceLineForScrollY(float yPx, double edMaxTopDocLine) const {
+    if (!impl_) return 0.0;
+    impl_->syncLayoutAndScrollBar();
+    const double pvMax = static_cast<double>(impl_->maxScrollPx());
+    return sourceLineForPreviewY(impl_->scrollAnchors, static_cast<double>(yPx), edMaxTopDocLine, pvMax);
+}
+
+void MarkdownPreview::setScrollYPx(float yPx, bool animate) {
+    if (!impl_) return;
+    impl_->savedScrollRatio = -1.0;
+    impl_->syncLayoutAndScrollBar();
+    const float maxS = impl_->maxScrollPx();
+    const float target = std::clamp(yPx, 0.0f, maxS);
+    if (!animate && !impl_->smoothActive && std::abs(target - impl_->scrollYPx) <= 0.5f) {
+        return;
+    }
+    if (animate) {
+        impl_->smoothScrollTo(static_cast<double>(target), false, false);
+        return;
+    }
+    impl_->cancelSmoothScroll();
+    impl_->suppressScrollCb = true;
+    impl_->setScrollYPx(target, false);
+    impl_->suppressScrollCb = false;
+}
+
 void MarkdownPreview::resetScroll() {
     if (!impl_) return;
     impl_->savedScrollRatio = -1.0;
@@ -8182,6 +8569,7 @@ void MarkdownPreview::onDpiChanged() {
     InvalidateRect(impl_->hwnd, nullptr, FALSE);
 }
 
+// Saves scroll ratio before clearing layout/AST caches so the next reflow restores reading position.
 void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget, bool releaseDocCaches) {
     if (!impl_) return;
     impl_->backbuffer.reset();
@@ -8197,6 +8585,7 @@ void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget, bool rel
         impl_->discardDeviceResources();
     }
     if (releaseDocCaches) {
+        impl_->resetInteractionState();
         if (impl_->savedScrollRatio < 0.0 && !impl_->blocksDirty && !impl_->reflowDirty && impl_->maxScrollPx() > 0.5f) {
             impl_->savedScrollRatio = std::clamp(
                 static_cast<double>(impl_->scrollYPx / impl_->maxScrollPx()), 0.0, 1.0);
@@ -8305,12 +8694,13 @@ bool MarkdownPreview::hasCommittedFrameForSize(int width, int height) const {
            impl_->lastPaintedH == height;
 }
 
-// ---------------------------------------------------------------------------
-// PDF 导出管线辅助（打印状态监听、安全文件落盘、智能分页与双路径导出）
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:PDF_PRINT_INFRASTRUCTURE] Print package status sink, scoped DLL loader, atomic rename
+// ----------------------------------------------------------------------------
 
 namespace {
 
+// CLSID_PrintDocumentPackageTargetFactory for Windows Document Target printing.
 constexpr GUID kClsidPrintDocPkgFactory = {
     0x348ef17d, 0x6c81, 0x4982, {0x92, 0xb4, 0xee, 0x18, 0x8a, 0x43, 0x86, 0x7a}
 };
@@ -8320,7 +8710,7 @@ struct PdfPageSlice {
     float endY = 0.0f;
 };
 
-// 监听 IPrintDocumentPackageTarget 异步打印包状态事件，用于在打印管线完全写出 PDF 后安全唤醒等待线程
+// COM status callback signaling a Win32 event when the Windows print spooler finishes a PDF package.
 class PrintPackageStatusSink final : public IPrintDocumentPackageStatusEvent {
 public:
     PrintPackageStatusSink() : doneEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
@@ -8438,6 +8828,7 @@ bool writeAllToHandle(HANDLE file, const void* data, size_t size, DWORD& errOut)
     return true;
 }
 
+// Atomically replaces targetPath with tempPath, retrying transient sharing/lock errors up to 6 times.
 bool replaceFileAtomically(const std::wstring& tempPath, const std::wstring& targetPath, bool english, std::wstring& errorOut) {
     DWORD lastErr = ERROR_SUCCESS;
     for (int attempt = 0; attempt < 6; ++attempt) {
@@ -8455,12 +8846,15 @@ bool replaceFileAtomically(const std::wstring& tempPath, const std::wstring& tar
     return false;
 }
 
-} // namespace
+}
 
-// PDF 导出内部辅助集合（作为 MarkdownPreview::Impl 友元直接复用排版与绘制管线）
+// ----------------------------------------------------------------------------
+// [SECTION:PDF_PAGINATION_AND_VECTOR_EXPORT] Multi-pass PDF pagination and D2D PrintControl export
+// ----------------------------------------------------------------------------
+
 struct PdfExportHelper {
-// 智能分页算法：多轮迭代收敛每页截断位置，尽量避免腰斩图表/公式/代码块/表格行与单行文本，
-// 并将页尾无正文的孤立标题或 Callout 头部推至下一页顶部
+// Multi-pass (up to 4 iterations) A4 page-break solver: keeps atomic cards whole, splits tables at
+// row boundaries, splits paragraphs/code at DWrite line metrics, and avoids orphaned headings/callouts.
 static std::vector<PdfPageSlice> computePdfPages(MarkdownPreview::Impl& impl, float printableH, float scale) {
     std::vector<PdfPageSlice> pages;
     const float docH = std::max(1.0f, impl.contentHeightPx);
@@ -8567,7 +8961,6 @@ static std::vector<PdfPageSlice> computePdfPages(MarkdownPreview::Impl& impl, fl
                 }
             }
 
-            // Pull orphan headings / callout headers near the bottom onto the next page
             for (const auto& v : impl.visuals) {
                 const bool isHeaderItem = (v.kind == VisualItem::Kind::TextBoxRef && v.isHeading) ||
                                           (v.kind == VisualItem::Kind::CalloutHeader);
@@ -8673,8 +9066,8 @@ static void drawPdfPageFooter(
     rt->DrawText(label.c_str(), static_cast<UINT32>(label.size()), footerFmt, &rc, br);
 }
 
-// PDF 导出主路径：基于 WARP D3D11 + Direct2D 1.1 ID2D1CommandList + ID2D1PrintControl，
-// 借由 Microsoft Print to PDF 输出到内存 IStream 后以 64 KB 栈缓冲流式落盘，全部 COM 对象在 DLL 卸载前释放
+// Primary vector PDF path: renders A4 pages to ID2D1CommandList via WARP D3D11 + ID2D1PrintControl
+// targeting "Microsoft Print to PDF", then validates %PDF- header and %%EOF trailer before committing.
 static bool exportPdfViaD2DPrintControl(
     std::string_view utf8,
     const PdfExportOptions& options,
@@ -8683,7 +9076,6 @@ static bool exportPdfViaD2DPrintControl(
     std::wstring& errorOut) {
     if (!hasMicrosoftPrintToPdfPrinter()) return false;
 
-    // A4 Portrait in 96-DIP units (210mm x 297mm)
     constexpr float kPageW = 793.7008f;
     constexpr float kPageH = 1122.5197f;
     constexpr float kMarginX = 68.0f;
@@ -8692,7 +9084,6 @@ static bool exportPdfViaD2DPrintControl(
     constexpr float kPrintableW = kPageW - kMarginX * 2.0f;
     constexpr float kPrintableH = kPageH - kMarginTop - kMarginBottom;
 
-    // 先声明 ScopedModule，内层作用域结束时保证所有 D3D11/D2D1/WIC/IStream COM 接口全部 Release 后再 FreeLibrary
     ScopedModule d3d11Mod{LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
     ScopedModule shlwapiMod{LoadLibraryExW(L"shlwapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
     const auto createD3D11Device = loadSystemProc<PFN_D3D11_CREATE_DEVICE>(d3d11Mod.h, "D3D11CreateDevice");
@@ -8743,7 +9134,6 @@ static bool exportPdfViaD2DPrintControl(
             __uuidof(IWICImagingFactory), reinterpret_cast<void**>(wicFactory.put()));
         if (FAILED(hr) || !wicFactory) return false;
 
-        // Build headless preview layout sharing the exact same ID2D1Factory1 as the command list
         MarkdownPreview::Impl layoutImpl;
         layoutImpl.d2dFactory.reset(d2dFactory1.get());
         d2dFactory1->AddRef();
@@ -8766,7 +9156,6 @@ static bool exportPdfViaD2DPrintControl(
             DWRITE_TEXT_ALIGNMENT_CENTER, true, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        // Use an in-memory IStream so the out-of-process Print Filter Pipeline never holds an exclusive file lock
         ComPtr<IStream> outputStream;
         hr = CreateStreamOnHGlobal(nullptr, TRUE, outputStream.put());
         if (FAILED(hr) || !outputStream) return false;
@@ -8788,7 +9177,6 @@ static bool exportPdfViaD2DPrintControl(
             docTarget.put());
         if (FAILED(hr) || !docTarget) return false;
 
-        // Hook package completion event so we wait deterministically until the print filter finishes writing
         ComPtr<PrintPackageStatusSink> statusSink;
         statusSink.reset(new PrintPackageStatusSink());
         ComPtr<IConnectionPoint> connPoint;
@@ -8830,12 +9218,10 @@ static bool exportPdfViaD2DPrintControl(
             d2dCtx->BeginDraw();
             d2dCtx->SetTransform(identityMatrix());
 
-            // Solid pure white page background
             pdfBrush->SetColor(D2D1_COLOR_F{1.0f, 1.0f, 1.0f, 1.0f});
             const D2D1_RECT_F fullPage = makeRectF(0.0f, 0.0f, kPageW, kPageH);
             d2dCtx->FillRectangle(&fullPage, pdfBrush.get());
 
-            // Clipped printable slice
             const float sliceH = std::max(1.0f, std::min(kPrintableH, pg.endY - pg.startY));
             const D2D1_RECT_F clipRc = makeRectF(kMarginX, kMarginTop, kPageW - kMarginX, kMarginTop + sliceH);
             d2dCtx->PushAxisAlignedClip(&clipRc, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -8938,8 +9324,9 @@ static bool exportPdfViaD2DPrintControl(
                         }
                         totalRead += bytesRead;
                     }
-                    if (streamOk) {
-                        FlushFileBuffers(file);
+                    if (streamOk && !FlushFileBuffers(file)) {
+                        streamOk = false;
+                        errorOut = formatWin32ErrorMsg(GetLastError(), options.englishUi);
                     }
                     CloseHandle(file);
                     const bool validPdf = streamOk &&
@@ -8956,7 +9343,7 @@ static bool exportPdfViaD2DPrintControl(
                 }
             }
         }
-        // 显式按逆序释放 D2D/D3D/WIC COM 对象，确保在 d3d11Mod / shlwapiMod 析构 FreeLibrary 前引用归零
+        // Win32: release print/D2D/D3D11 COM interfaces in strict reverse dependency order before stack unwind.
         printControl.reset();
         docTarget.reset();
         connPoint.reset();
@@ -8977,6 +9364,11 @@ static bool exportPdfViaD2DPrintControl(
     return ok;
 }
 
+// ----------------------------------------------------------------------------
+// [SECTION:PDF_RASTER_FALLBACK_AND_ENTRY] WIC JPEG encoder, 192-DPI PDF 1.4 writer, export entry
+// ----------------------------------------------------------------------------
+
+// Converts top-down 32bpp BGRA DIB pixels to 4-byte-aligned 24bpp BGR and encodes quality-0.92 JPEG via WIC.
 static bool encodeBgraToJpeg(
     IWICImagingFactory* wic,
     const void* bgraBits,
@@ -9011,7 +9403,6 @@ static bool encodeBgraToJpeg(
     WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
     if (FAILED(frame->SetPixelFormat(&pf))) return false;
 
-    // Convert 32bpp BGRA -> 24bpp BGR row buffer cleanly
     const UINT bgrStride = static_cast<UINT>(((width * 3 + 3) / 4) * 4);
     std::vector<uint8_t> bgr(static_cast<size_t>(bgrStride) * static_cast<size_t>(height), 255u);
     const auto* srcBytes = static_cast<const uint8_t*>(bgraBits);
@@ -9047,15 +9438,14 @@ static bool encodeBgraToJpeg(
     return true;
 }
 
-// PDF 导出降级路径：不依赖系统虚拟打印机，逐页 192 DPI 离屏渲染并流式直写 PDF 1.4 文件，
-// 仅保留各 PDF 对象偏移表，内存峰值稳定在 O(单页)
+// Fallback: zero-dependency 192-DPI A4 (1587x2245 px -> 595.28x841.89 pt) PDF 1.4 writer embedding
+// one DCTDecode JPEG XObject per page; used when Microsoft Print to PDF is unavailable or fails.
 static bool exportPdfViaWicJpegFallback(
     std::string_view utf8,
     const PdfExportOptions& options,
     const MaterialPalette& printPalette,
     const std::wstring& tempPath,
     std::wstring& errorOut) {
-    // 192 DPI (2.0x scale) A4 Portrait: 1587 x 2245 px
     constexpr int kDpi = 192;
     constexpr float kScale = kDpi / 96.0f;
     constexpr int kPageW = 1587;
@@ -9246,14 +9636,17 @@ static bool exportPdfViaWicJpegFallback(
                std::to_string(xrefPos) + "\n%%EOF\n";
     if (!writeStr(trailer)) return failAndClose();
 
-    FlushFileBuffers(file);
+    if (!FlushFileBuffers(file)) {
+        errorOut = formatWin32ErrorMsg(GetLastError(), options.englishUi);
+        return failAndClose();
+    }
     CloseHandle(file);
     return true;
 }
-}; // struct PdfExportHelper
+};
 
-// 将 Markdown 文档导出为 A4 浅色白纸版 PDF：优先走原生 Direct2D 矢量打印路径，
-// 失败时自动回退至 192 DPI JPEG PDF 写入器，最终通过原子替换写入目标路径并回收瞬态内存
+// Exports UTF-8 Markdown to a light-mode white-background A4 PDF atomically via a .pdf.tmp sibling,
+// then trims the process working set after large PDF buffers are freed.
 bool exportMarkdownToPdf(std::string_view utf8, const PdfExportOptions& options, std::wstring& errorOut) {
     errorOut.clear();
     if (options.outputPath.empty()) {
@@ -9261,21 +9654,36 @@ bool exportMarkdownToPdf(std::string_view utf8, const PdfExportOptions& options,
         return false;
     }
 
-    // Always use a clean white-paper light palette for printing/sharing regardless of app dark mode
     MaterialPalette printPalette = buildMaterialPalette(options.accentSeed, false);
     printPalette.cardBg = RGB(255, 255, 255);
     printPalette.surfaceContainerLowest = RGB(255, 255, 255);
 
-    const std::wstring tempPath = options.outputPath + L".pdf.tmp";
+    static std::atomic<uint32_t> tempSeq{0};
+    const uint32_t seq = tempSeq.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t stamp = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
+                           static_cast<uint64_t>(GetTickCount64()) ^
+                           (static_cast<uint64_t>(seq) << 16);
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    std::wstring tempName = L".m-";
+    tempName.reserve(28);
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        tempName.push_back(kHex[(stamp >> shift) & 0xFu]);
+    }
+    tempName += L".pdf.tmp";
+    const size_t slash = options.outputPath.find_last_of(L"\\/");
+    const std::wstring tempPath = (slash != std::wstring::npos)
+        ? (options.outputPath.substr(0, slash + 1) + tempName)
+        : tempName;
     DeleteFileW(tempPath.c_str());
 
     bool exported = false;
-    // 1. Primary path: Native Direct2D 1.1 vector printing via Microsoft Print to PDF (selectable text & crisp vectors)
     std::wstring primaryErr;
     if (PdfExportHelper::exportPdfViaD2DPrintControl(utf8, options, printPalette, tempPath, primaryErr)) {
         exported = replaceFileAtomically(tempPath, options.outputPath, options.englishUi, errorOut);
+    } else if (!primaryErr.empty()) {
+        DeleteFileW(tempPath.c_str());
+        errorOut = std::move(primaryErr);
     } else {
-        // 2. Automatic fallback: Zero-dependency high-DPI (192 DPI) multi-page PDF 1.4 writer
         DeleteFileW(tempPath.c_str());
         if (PdfExportHelper::exportPdfViaWicJpegFallback(utf8, options, printPalette, tempPath, errorOut)) {
             exported = replaceFileAtomically(tempPath, options.outputPath, options.englishUi, errorOut);
@@ -9292,4 +9700,4 @@ bool exportMarkdownToPdf(std::string_view utf8, const PdfExportOptions& options,
     return exported;
 }
 
-} // namespace moying
+}

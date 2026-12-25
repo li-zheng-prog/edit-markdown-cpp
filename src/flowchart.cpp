@@ -1,15 +1,30 @@
-// ===========================================================================
-// Mermaid 流程图解析与分层有向图布局引擎
-//
-// 职责：
-// 1. 语法解析（isFlowchartFenceBlock / parseFlowchart）：
-//    支持 flowchart / graph 声明及 TB/TD/BT/LR/RL 方向，解析 13 种节点形状、
-//    实线/虚线/粗线及双向箭头、内嵌/管道边标签、& 多节点组链式连接与嵌套 subgraph。
-// 2. Sugiyama 风格分层布局（layoutFlowchart）：
-//    节点与边标签测量 -> DFS 去环识别自环与回边 -> DAG 最长路径分层 ->
-//    4 轮交替重心法减少边交叉 -> 主轴坐标与方向镜像 -> 嵌套子图自底向上包围盒 ->
-//    端口分散、跨层碰撞绕行、回边外侧拱形通道与自环贝塞尔路径路由。
-// ===========================================================================
+// ============================================================================
+// @file    src/flowchart.cpp
+// @module  layout.flowchart
+// @layer   Layout
+// @brief   Mermaid flowchart/graph parser and Sugiyama layered layout engine.
+// @deps    flowchart.h, document.h, syntax.h, STL (<algorithm>, <cmath>,
+//          <limits>, <numeric>, <queue>, <unordered_map>, <utility>)
+// @exports Implements flowchart.h (isFlowchartFenceBlock, parseFlowchart,
+//          layoutFlowchart) plus internal lexer, DAG layering, and edge router.
+// @index
+//   [SECTION:LEXER_AND_TOKEN_PARSERS] Header, label, 13-shape node, arrow, and Bezier helpers
+//   [SECTION:FLOWCHART_PARSER] Fence detection and Mermaid statement parser
+//   [SECTION:SUGIYAMA_LAYERING_AND_ORDERING] Measurement, cycle removal, layering, and ordering
+//   [SECTION:COORDINATE_PROJECTION_AND_SUBGRAPHS] Coordinate assignment, mirroring, and subgraphs
+//   [SECTION:EDGE_ROUTING_AND_BOUNDS] Port assignment, loop/detour/forward routing, and bounds
+// @invariants
+//   - Node IDs allow embedded hyphens/dots only when followed by an ID char
+//     so arrow prefixes ("-->", "-.->") are never consumed as part of an ID.
+//   - First explicit node shape/label definition wins; later bare references
+//     preserve the original shape, label, and sourceLine.
+//   - Cycle-breaking DFS runs from zero-in-degree sources first, then remaining
+//     unvisited nodes so every strongly connected component becomes a DAG.
+//   - BT and RL layouts are computed in canonical TB/LR coordinates and then
+//     mirrored by negating the primary axis.
+//   - Subgraphs are sized bottom-up (innermost first) and reversed before
+//     output so callers can paint them outermost-first.
+// ============================================================================
 
 #include "flowchart.h"
 #include "document.h"
@@ -26,9 +41,9 @@
 namespace moying {
 namespace {
 
-// ---------------------------------------------------------------------------
-// 头部指令、标签清洗与节点/箭头词法解析辅助
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:LEXER_AND_TOKEN_PARSERS] Header, label, 13-shape node, arrow, and Bezier helpers
+// ----------------------------------------------------------------------------
 
 bool isSpace(char c) { return c == ' ' || c == '\t'; }
 
@@ -66,7 +81,6 @@ bool parseFlowDirectionToken(std::string_view tok, FlowDirection& out) {
     return false;
 }
 
-// 解析 `flowchart LR` / `graph TD` 头部行并提取布局方向（缺省为 TB）
 bool parseFlowchartHeaderLine(std::string_view line, FlowDirection& outDir) {
     const auto t = trimSpaces(line);
     size_t kwLen = 0;
@@ -86,13 +100,25 @@ bool parseFlowchartHeaderLine(std::string_view line, FlowDirection& outDir) {
     return true;
 }
 
-// 清洗节点与边标签文本：剥离外层引号/反引号，并将 \n、转义字符及 <br> 转为真实文本
+// Strips outer quotes/backticks when the entire label is wrapped by a single
+// matching pair, and unescapes \n, \", \\, and <br>/<br/>.
 std::string cleanFlowLabel(std::string_view raw) {
     raw = trimSpaces(raw);
-    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+    auto isWrappedBySingleQuotePair = [](std::string_view s, char q) -> bool {
+        if (s.size() < 2 || s.front() != q || s.back() != q) return false;
+        for (size_t i = 1; i + 1 < s.size(); ++i) {
+            if (q == '"' && s[i] == '\\') {
+                if (i + 1 == s.size() - 1) return false;
+                ++i;
+                continue;
+            }
+            if (s[i] == q) return false;
+        }
+        return true;
+    };
+    if (isWrappedBySingleQuotePair(raw, '"')) {
         raw = raw.substr(1, raw.size() - 2);
-    }
-    if (raw.size() >= 2 && raw.front() == '`' && raw.back() == '`') {
+    } else if (isWrappedBySingleQuotePair(raw, '`')) {
         raw = raw.substr(1, raw.size() - 2);
     }
     raw = trimSpaces(raw);
@@ -145,8 +171,8 @@ struct ParsedNodeToken {
     bool hasShape = false;
 };
 
-// 解析单个节点词素（标识 + 可选 13 种形状包裹 + 可选 :::class），推进游标 pos
-// Parses one node token starting at `pos`, advancing `pos` past optional shape and `:::class`.
+// Consumes a node identifier, optional shape/label delimiter (13 Mermaid
+// shapes), and optional trailing ":::className" suffix starting at pos.
 bool consumeNodeToken(std::string_view stmt, size_t& pos, ParsedNodeToken& out) {
     const size_t n = stmt.size();
     while (pos < n && isSpace(stmt[pos])) ++pos;
@@ -155,6 +181,7 @@ bool consumeNodeToken(std::string_view stmt, size_t& pos, ParsedNodeToken& out) 
     const size_t idStart = pos;
     while (pos < n) {
         const char c = stmt[pos];
+        // Stop before ".-" or ".." so dotted arrows are not eaten into the ID.
         if (c == '.') {
             if (pos > idStart && pos + 1 < n && (stmt[pos + 1] == '-' || stmt[pos + 1] == '.')) {
                 break;
@@ -166,7 +193,7 @@ bool consumeNodeToken(std::string_view stmt, size_t& pos, ParsedNodeToken& out) 
             ++pos;
             continue;
         }
-        // Allow single '-' inside an identifier ONLY if not beginning an arrow (`--`, `-.`, `->`)
+        // Allow hyphenated IDs (e.g. "auth-svc") without swallowing "-->"/"-.".
         if (c == '-' && pos > idStart && pos + 1 < n &&
             stmt[pos + 1] != '.' && isFlowIdChar(stmt[pos + 1])) {
             ++pos;
@@ -180,12 +207,12 @@ bool consumeNodeToken(std::string_view stmt, size_t& pos, ParsedNodeToken& out) 
     out.id.assign(stmt.substr(idStart, pos - idStart));
     out.labelUtf8 = out.id;
 
-    // Optional shape wrapper immediately following node ID
     struct ShapeSpec {
         std::string_view open;
         std::string_view close;
         FlowNodeShape shape;
     };
+    // Invariant: multi-character delimiters precede single-character ones.
     static constexpr ShapeSpec kShapes[] = {
         {"(((", ")))", FlowNodeShape::DoubleCircle},
         {"((", "))", FlowNodeShape::Circle},
@@ -201,7 +228,11 @@ bool consumeNodeToken(std::string_view stmt, size_t& pos, ParsedNodeToken& out) 
     auto scanQuotedClose = [&](size_t scanStart, std::string_view openSeq, std::string_view closeSeq) -> size_t {
         bool inQuotes = false;
         const bool trackNest = (openSeq.size() == 1 && closeSeq.size() == 1 && openSeq[0] != closeSeq[0]);
+        const bool trackMultiBracket = (openSeq.size() >= 2 && openSeq.find('[') != std::string_view::npos);
+        const bool trackMultiParen = (openSeq == "((" || openSeq == "(((");
+        const bool trackMultiBrace = (openSeq == "{{");
         int depth = 1;
+        int multiDepth = 0;
         size_t scan = scanStart;
         while (scan + closeSeq.size() <= n) {
             if (inQuotes) {
@@ -220,22 +251,57 @@ bool consumeNodeToken(std::string_view stmt, size_t& pos, ParsedNodeToken& out) 
                 ++scan;
                 continue;
             }
-            if (stmt.compare(scan, closeSeq.size(), closeSeq) == 0) {
-                if (!trackNest || depth == 1) return scan;
-                --depth;
-                scan += closeSeq.size();
+            if (trackMultiBracket && stmt[scan] == '[') {
+                ++multiDepth;
+                ++scan;
                 continue;
+            }
+            if (trackMultiParen && stmt[scan] == '(') {
+                ++multiDepth;
+                ++scan;
+                continue;
+            }
+            if (trackMultiBrace && stmt[scan] == '{') {
+                ++multiDepth;
+                ++scan;
+                continue;
+            }
+            if (stmt.compare(scan, closeSeq.size(), closeSeq) == 0) {
+                if (trackNest) {
+                    if (depth == 1) return scan;
+                    --depth;
+                    scan += closeSeq.size();
+                    continue;
+                }
+                if ((trackMultiBracket || trackMultiParen || trackMultiBrace) && multiDepth > 0) {
+                    --multiDepth;
+                    ++scan;
+                    continue;
+                }
+                return scan;
+            }
+            if (trackMultiBracket && stmt[scan] == ']') {
+                if (multiDepth > 0) --multiDepth;
+                else return std::string_view::npos;
+            } else if (trackMultiParen && stmt[scan] == ')') {
+                if (multiDepth > 0) --multiDepth;
+                else return std::string_view::npos;
+            } else if (trackMultiBrace && stmt[scan] == '}') {
+                if (multiDepth > 0) --multiDepth;
+                else return std::string_view::npos;
             }
             ++scan;
         }
         return std::string_view::npos;
     };
 
-    // Disambiguate shared prefixes `[/` (Parallelogram `/]` vs Trapezoid `\]`) and `[\` (ParallelogramAlt `\]` vs TrapezoidAlt `/]`)
+    // Check slash/backslash polygon delimiters ([/label/], [\label\], [/label\],
+    // [\label/]) before generic '[' so they are not misparsed as Rect.
     if (pos + 2 <= n && (stmt.compare(pos, 2, "[/") == 0 || stmt.compare(pos, 2, "[\\") == 0)) {
         const bool slashOpen = (stmt[pos + 1] == '/');
-        const size_t slashClose = scanQuotedClose(pos + 2, {}, "/]");
-        const size_t backClose = scanQuotedClose(pos + 2, {}, "\\]");
+        const std::string_view polyOpen = stmt.substr(pos, 2);
+        const size_t slashClose = scanQuotedClose(pos + 2, polyOpen, "/]");
+        const size_t backClose = scanQuotedClose(pos + 2, polyOpen, "\\]");
         size_t foundClose = std::string_view::npos;
         FlowNodeShape chosenShape = FlowNodeShape::Rect;
         if (slashClose != std::string_view::npos &&
@@ -270,7 +336,6 @@ bool consumeNodeToken(std::string_view stmt, size_t& pos, ParsedNodeToken& out) 
         }
     }
 
-    // Optional `:::className`
     if (pos + 3 <= n && stmt.compare(pos, 3, ":::") == 0) {
         pos += 3;
         while (pos < n && (isFlowIdChar(stmt[pos]) || stmt[pos] == '-')) ++pos;
@@ -285,13 +350,9 @@ struct ParsedArrowToken {
     std::string labelUtf8;
 };
 
-// 解析连接箭头词素（实线/虚线/粗线、单/双向箭头、箭身内联标签及末尾 |label|），推进游标 pos
-// Consumes a Mermaid flowchart connector starting at `pos`:
-//   -->, ---, --->, <-->
-//   -.->, -.-, <-.->
-//   ==>, ===, <==>
-//   -- text -->, -. text .->, == text ==>
-//   with optional trailing `|label|`
+// Consumes solid (-->, ---), dashed (-.->, -.-), or thick (==>, ===) arrows,
+// optional bidirectional '<' prefix, inline labels ("-- text -->"), and
+// trailing pipe labels ("|text|").
 bool consumeArrowToken(std::string_view stmt, size_t& pos, ParsedArrowToken& out) {
     const size_t n = stmt.size();
     size_t p = pos;
@@ -308,35 +369,151 @@ bool consumeArrowToken(std::string_view stmt, size_t& pos, ParsedArrowToken& out
     const char c0 = stmt[p];
     if (c0 != '-' && c0 != '=') return false;
 
-    // Case A: Dashed link `-.` ... (either `-.->`, `-.-`, or `-. label .->` / `-. label .-`)
+    auto isArrowEndMarker = [&](size_t q) -> bool {
+        if (q >= n) return false;
+        if (stmt[q] == '>') return true;
+        if (stmt[q] == 'o' || stmt[q] == 'x') {
+            return q + 1 == n || isSpace(stmt[q + 1]) || stmt[q + 1] == '|';
+        }
+        return false;
+    };
+
+    auto findInlineClose = [&](size_t startPos, FlowEdgeStyle style, size_t& closeStart, size_t& closeEnd, bool& endArr) -> bool {
+        bool inQ = false;
+        for (size_t k = startPos; k < n; ++k) {
+            if (inQ) {
+                if (stmt[k] == '\\' && k + 1 < n) { ++k; continue; }
+                if (stmt[k] == '"') inQ = false;
+                continue;
+            }
+            if (stmt[k] == '"') {
+                inQ = true;
+                continue;
+            }
+            if (style == FlowEdgeStyle::Solid) {
+                if (k + 1 < n && stmt[k] == '-' && stmt[k + 1] == '-') {
+                    size_t endDash = k + 2;
+                    while (endDash < n && stmt[endDash] == '-') ++endDash;
+                    if (endDash < n && stmt[endDash] == '>') {
+                        closeStart = k;
+                        closeEnd = endDash + 1;
+                        endArr = true;
+                        return true;
+                    }
+                    if (endDash - k >= 3) {
+                        closeStart = k;
+                        closeEnd = endDash;
+                        endArr = false;
+                        return true;
+                    }
+                }
+            } else if (style == FlowEdgeStyle::Thick) {
+                if (k + 1 < n && stmt[k] == '=' && stmt[k + 1] == '=') {
+                    size_t endEq = k + 2;
+                    while (endEq < n && stmt[endEq] == '=') ++endEq;
+                    if (endEq < n && stmt[endEq] == '>') {
+                        closeStart = k;
+                        closeEnd = endEq + 1;
+                        endArr = true;
+                        return true;
+                    }
+                    if (endEq - k >= 3) {
+                        closeStart = k;
+                        closeEnd = endEq;
+                        endArr = false;
+                        return true;
+                    }
+                }
+            } else {
+                if (k + 1 < n && stmt[k] == '-' && stmt[k + 1] == '.') {
+                    size_t endD = k + 2;
+                    while (endD < n && (stmt[endD] == '-' || stmt[endD] == '.')) ++endD;
+                    if (endD < n && stmt[endD] == '>') {
+                        closeStart = k;
+                        closeEnd = endD + 1;
+                        endArr = true;
+                        return true;
+                    }
+                    if (endD > k + 2 && stmt[endD - 1] == '-') {
+                        closeStart = k;
+                        closeEnd = endD;
+                        endArr = false;
+                        return true;
+                    }
+                }
+                if (k + 1 < n && stmt[k] == '.' && stmt[k + 1] == '-') {
+                    size_t endD = k + 2;
+                    while (endD < n && (stmt[endD] == '-' || stmt[endD] == '.')) ++endD;
+                    if (endD < n && stmt[endD] == '>') {
+                        closeStart = k;
+                        closeEnd = endD + 1;
+                        endArr = true;
+                        return true;
+                    }
+                    if (endD - k >= 2 && stmt[endD - 1] == '-') {
+                        closeStart = k;
+                        closeEnd = endD;
+                        endArr = false;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    auto sliceIsValidNodeGroup = [&](std::string_view slice) -> bool {
+        slice = trimSpaces(slice);
+        if (slice.empty() || slice.front() == '"') return false;
+        size_t sp = 0;
+        ParsedNodeToken dummy{};
+        if (!consumeNodeToken(slice, sp, dummy)) return false;
+        while (sp < slice.size()) {
+            while (sp < slice.size() && isSpace(slice[sp])) ++sp;
+            if (sp == slice.size()) break;
+            if (slice[sp] == '&') {
+                ++sp;
+                ParsedNodeToken nextDummy{};
+                if (!consumeNodeToken(slice, sp, nextDummy)) return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+
     if (c0 == '-' && p + 1 < n && stmt[p + 1] == '.') {
         out.style = FlowEdgeStyle::Dashed;
         out.arrowStart = startArr;
         size_t q = p + 2;
         while (q < n && (stmt[q] == '.' || stmt[q] == '-')) ++q;
-        if (q < n && (stmt[q] == '>' || stmt[q] == 'o' || stmt[q] == 'x')) {
+        if (isArrowEndMarker(q)) {
             out.arrowEnd = (stmt[q] == '>');
             pos = q + 1;
         } else if (q > p + 2 && stmt[q - 1] == '-') {
-            out.arrowEnd = false;
-            pos = q;
-        } else {
-            const size_t dotEnd = stmt.find(".->", p + 2);
-            const size_t dotPlain = stmt.find(".-", p + 2);
-            if (dotEnd != std::string_view::npos && (dotPlain == std::string_view::npos || dotEnd <= dotPlain)) {
-                out.labelUtf8 = cleanFlowLabel(stmt.substr(p + 2, dotEnd - (p + 2)));
-                out.arrowEnd = true;
-                pos = dotEnd + 3;
-            } else if (dotPlain != std::string_view::npos) {
-                out.labelUtf8 = cleanFlowLabel(stmt.substr(p + 2, dotPlain - (p + 2)));
+            size_t cs = 0, ce = 0;
+            bool ea = false;
+            if (q < n && isSpace(stmt[q]) && findInlineClose(q, FlowEdgeStyle::Dashed, cs, ce, ea) &&
+                !sliceIsValidNodeGroup(stmt.substr(q, cs - q))) {
+                out.labelUtf8 = cleanFlowLabel(stmt.substr(q, cs - q));
+                out.arrowEnd = ea;
+                pos = ce;
+            } else {
                 out.arrowEnd = false;
-                pos = dotPlain + 2;
+                pos = q;
+            }
+        } else {
+            size_t cs = 0, ce = 0;
+            bool ea = false;
+            if (findInlineClose(p + 2, FlowEdgeStyle::Dashed, cs, ce, ea)) {
+                out.labelUtf8 = cleanFlowLabel(stmt.substr(p + 2, cs - (p + 2)));
+                out.arrowEnd = ea;
+                pos = ce;
             } else {
                 return false;
             }
         }
     }
-    // Case B: Thick link `==` ... (`==>`, `===`, `== label ==>`)
     else if (c0 == '=' && p + 1 < n && stmt[p + 1] == '=') {
         out.style = FlowEdgeStyle::Thick;
         out.arrowStart = startArr;
@@ -345,49 +522,57 @@ bool consumeArrowToken(std::string_view stmt, size_t& pos, ParsedArrowToken& out
         if (q < n && stmt[q] == '>') {
             out.arrowEnd = true;
             pos = q + 1;
-        } else if (q - p >= 3 && (q == n || isSpace(stmt[q]) || stmt[q] == '|')) {
-            out.arrowEnd = false;
-            pos = q;
-        } else {
-            const size_t closeArr = stmt.find("==>", q);
-            const size_t closeLine = stmt.find("===", q);
-            if (closeArr != std::string_view::npos && (closeLine == std::string_view::npos || closeArr <= closeLine)) {
-                out.labelUtf8 = cleanFlowLabel(stmt.substr(q, closeArr - q));
-                out.arrowEnd = true;
-                pos = closeArr + 3;
-            } else if (closeLine != std::string_view::npos) {
-                out.labelUtf8 = cleanFlowLabel(stmt.substr(q, closeLine - q));
+        } else if (q - p >= 3) {
+            size_t cs = 0, ce = 0;
+            bool ea = false;
+            if (q < n && isSpace(stmt[q]) && findInlineClose(q, FlowEdgeStyle::Thick, cs, ce, ea) &&
+                !sliceIsValidNodeGroup(stmt.substr(q, cs - q))) {
+                out.labelUtf8 = cleanFlowLabel(stmt.substr(q, cs - q));
+                out.arrowEnd = ea;
+                pos = ce;
+            } else {
                 out.arrowEnd = false;
-                pos = closeLine + 3;
+                pos = q;
+            }
+        } else {
+            size_t cs = 0, ce = 0;
+            bool ea = false;
+            if (findInlineClose(q, FlowEdgeStyle::Thick, cs, ce, ea)) {
+                out.labelUtf8 = cleanFlowLabel(stmt.substr(q, cs - q));
+                out.arrowEnd = ea;
+                pos = ce;
             } else {
                 return false;
             }
         }
     }
-    // Case C: Solid link `--` ... (`-->`, `--->`, `---`, `-- label -->`, `-- label ---`)
     else if (c0 == '-' && p + 1 < n && (stmt[p + 1] == '-' || stmt[p + 1] == '>')) {
         out.style = FlowEdgeStyle::Solid;
         out.arrowStart = startArr;
         size_t q = p;
         while (q < n && stmt[q] == '-') ++q;
-        if (q < n && (stmt[q] == '>' || stmt[q] == 'o' || stmt[q] == 'x')) {
+        if (isArrowEndMarker(q)) {
             out.arrowEnd = (stmt[q] == '>');
             pos = q + 1;
-        } else if (q - p >= 3 && (q == n || isSpace(stmt[q]) || stmt[q] == '|')) {
-            out.arrowEnd = false;
-            pos = q;
-        } else if (q - p >= 2) {
-            // Inline label `-- label -->` or `-- label ---`
-            const size_t closeArr = stmt.find("-->", q);
-            const size_t closeLine = stmt.find("---", q);
-            if (closeArr != std::string_view::npos && (closeLine == std::string_view::npos || closeArr <= closeLine)) {
-                out.labelUtf8 = cleanFlowLabel(stmt.substr(q, closeArr - q));
-                out.arrowEnd = true;
-                pos = closeArr + 3;
-            } else if (closeLine != std::string_view::npos) {
-                out.labelUtf8 = cleanFlowLabel(stmt.substr(q, closeLine - q));
+        } else if (q - p >= 3) {
+            size_t cs = 0, ce = 0;
+            bool ea = false;
+            if (q < n && isSpace(stmt[q]) && findInlineClose(q, FlowEdgeStyle::Solid, cs, ce, ea) &&
+                !sliceIsValidNodeGroup(stmt.substr(q, cs - q))) {
+                out.labelUtf8 = cleanFlowLabel(stmt.substr(q, cs - q));
+                out.arrowEnd = ea;
+                pos = ce;
+            } else {
                 out.arrowEnd = false;
-                pos = closeLine + 3;
+                pos = q;
+            }
+        } else if (q - p >= 2) {
+            size_t cs = 0, ce = 0;
+            bool ea = false;
+            if (findInlineClose(q, FlowEdgeStyle::Solid, cs, ce, ea)) {
+                out.labelUtf8 = cleanFlowLabel(stmt.substr(q, cs - q));
+                out.arrowEnd = ea;
+                pos = ce;
             } else {
                 return false;
             }
@@ -398,7 +583,6 @@ bool consumeArrowToken(std::string_view stmt, size_t& pos, ParsedArrowToken& out
         return false;
     }
 
-    // Optional pipe label `|label|` immediately after arrow
     size_t lp = pos;
     while (lp < n && isSpace(stmt[lp])) ++lp;
     if (lp < n && stmt[lp] == '|') {
@@ -418,11 +602,13 @@ bool consumeArrowToken(std::string_view stmt, size_t& pos, ParsedArrowToken& out
     return true;
 }
 
-// 按顶层分号 ';' 拆分单行中的多条语句（尊重引号与括号嵌套），并截断 '%%' 行尾注释
+// Splits a line on top-level semicolons outside quotes and brackets/braces/parens,
+// stripping any trailing Mermaid "%%" comment.
 std::vector<std::string_view> splitStatementsOnLine(std::string_view line) {
     std::vector<std::string_view> out;
     size_t start = 0;
     bool inQuotes = false;
+    bool inPipe = false;
     int braceDepth = 0;
     int bracketDepth = 0;
     int parenDepth = 0;
@@ -431,6 +617,22 @@ std::vector<std::string_view> splitStatementsOnLine(std::string_view line) {
         if (inQuotes && c == '\\' && i + 1 < line.size()) { ++i; continue; }
         if (c == '"') { inQuotes = !inQuotes; continue; }
         if (!inQuotes) {
+            if (c == '|' && bracketDepth == 0 && parenDepth == 0 && braceDepth == 0) {
+                if (inPipe) {
+                    inPipe = false;
+                } else {
+                    bool hasClose = false;
+                    bool q = false;
+                    for (size_t j = i + 1; j < line.size(); ++j) {
+                        if (line[j] == '\\' && j + 1 < line.size()) { ++j; continue; }
+                        if (line[j] == '"') { q = !q; continue; }
+                        if (!q && line[j] == '|') { hasClose = true; break; }
+                    }
+                    if (hasClose) inPipe = true;
+                }
+                continue;
+            }
+            if (inPipe) continue;
             if (c == '%' && i + 1 < line.size() && line[i + 1] == '%') {
                 const auto seg = trimSpaces(line.substr(start, i - start));
                 if (!seg.empty()) out.push_back(seg);
@@ -453,10 +655,6 @@ std::vector<std::string_view> splitStatementsOnLine(std::string_view line) {
     if (!tail.empty()) out.push_back(tail);
     return out;
 }
-
-// ---------------------------------------------------------------------------
-// 三次贝塞尔曲线几何求值（用于边采样包围盒、标签居中与箭头切向计算）
-// ---------------------------------------------------------------------------
 
 FlowPointF normalizeVec(float dx, float dy, FlowPointF fallback = {1.0f, 0.0f}) {
     const float len = std::hypot(dx, dy);
@@ -483,11 +681,11 @@ FlowPointF evalCubicTangent(FlowPointF p0, FlowPointF c1, FlowPointF c2, FlowPoi
     return normalizeVec(dx, dy, normalizeVec(p3.x - p0.x, p3.y - p0.y));
 }
 
-} // namespace
+}
 
-// ---------------------------------------------------------------------------
-// 对外解析接口：围栏识别与图结构构建
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------------------
+// [SECTION:FLOWCHART_PARSER] Fence detection and Mermaid statement parser
+// ----------------------------------------------------------------------------
 
 bool isFlowchartFenceBlock(std::string_view lang, std::string_view codeUtf8) {
     const std::string norm = normalizeCodeLang(lang);
@@ -509,14 +707,14 @@ bool isFlowchartFenceBlock(std::string_view lang, std::string_view codeUtf8) {
     return false;
 }
 
-// 解析 Mermaid 流程图源码为 FlowGraph（节点表、有向边表与嵌套子图栈）
 FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int baseSourceLine) {
     (void)lang;
+    static constexpr size_t kMaxFlowNodes = 2000;
+    static constexpr size_t kMaxFlowEdges = 8000;
     FlowGraph g{};
     std::unordered_map<std::string, uint32_t> idToIndex;
     std::vector<int> subgraphStack;
 
-    // 节点去重登记：若先被边隐式引用后又出现显式形状定义，则补齐形状、标签与源码行号
     auto upsertNode = [&](const ParsedNodeToken& tok, int lineIdx) -> uint32_t {
         const int curSub = subgraphStack.empty() ? -1 : subgraphStack.back();
         if (auto it = idToIndex.find(tok.id); it != idToIndex.end()) {
@@ -532,6 +730,7 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
             }
             return it->second;
         }
+        if (g.nodes.size() >= kMaxFlowNodes) return std::numeric_limits<uint32_t>::max();
         FlowNode fn{};
         fn.index = static_cast<uint32_t>(g.nodes.size());
         fn.id = tok.id;
@@ -543,6 +742,37 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
         idToIndex[fn.id] = fn.index;
         g.nodes.push_back(std::move(fn));
         return g.nodes.back().index;
+    };
+
+    auto isDirectiveStatement = [](std::string_view s) -> bool {
+        static constexpr std::string_view kSpaceDirectives[] = {
+            "style", "classDef", "class", "linkStyle", "click"
+        };
+        for (std::string_view kw : kSpaceDirectives) {
+            if (startsWithCI(s, kw) && s.size() > kw.size() && isSpace(s[kw.size()])) {
+                size_t after = kw.size();
+                ParsedArrowToken dummyArrow{};
+                if (consumeArrowToken(s, after, dummyArrow)) return false;
+                return true;
+            }
+        }
+        static constexpr std::string_view kColonDirectives[] = {
+            "accTitle", "accDescr"
+        };
+        for (std::string_view kw : kColonDirectives) {
+            if (startsWithCI(s, kw)) {
+                if (s.size() == kw.size()) return true;
+                const char nx = s[kw.size()];
+                if (nx == ':' || nx == '{') return true;
+                if (isSpace(nx)) {
+                    size_t after = kw.size();
+                    ParsedArrowToken dummyArrow{};
+                    if (consumeArrowToken(s, after, dummyArrow)) return false;
+                    return true;
+                }
+            }
+        }
+        return false;
     };
 
     bool passedHeader = false;
@@ -569,33 +799,26 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
                 passedHeader = true;
             }
 
-            // Skip styling / metadata directives
-            if (startsWithCI(stmt, "style ") || startsWithCI(stmt, "classDef ") ||
-                startsWithCI(stmt, "class ") || startsWithCI(stmt, "linkStyle ") ||
-                startsWithCI(stmt, "click ") || startsWithCI(stmt, "accTitle") ||
-                startsWithCI(stmt, "accDescr")) {
+            if (isDirectiveStatement(stmt)) {
                 continue;
             }
 
-            // Optional `direction LR` inside flowchart
-            if (startsWithCI(stmt, "direction ")) {
-                if (subgraphStack.empty()) {
-                    FlowDirection d{};
-                    if (parseFlowDirectionToken(trimSpaces(stmt.substr(10)), d)) {
+            if (startsWithCI(stmt, "direction") && stmt.size() > 9 && isSpace(stmt[9])) {
+                FlowDirection d{};
+                if (parseFlowDirectionToken(trimSpaces(stmt.substr(10)), d)) {
+                    if (subgraphStack.empty()) {
                         g.direction = d;
                     }
+                    continue;
                 }
-                continue;
             }
 
-            // `subgraph id [Title]` or `subgraph Title`
             if (startsWithCI(stmt, "subgraph") && (stmt.size() == 8 || isSpace(stmt[8]))) {
                 FlowSubgraph sg{};
                 sg.id = static_cast<int>(g.subgraphs.size());
                 sg.parentId = subgraphStack.empty() ? -1 : subgraphStack.back();
                 sg.sourceLine = docLine;
                 std::string_view rest = trimSpaces(stmt.substr(8));
-                // Check `id [Title]` pattern
                 const size_t lb = rest.find('[');
                 const size_t rb = rest.rfind(']');
                 if (lb != std::string_view::npos && rb != std::string_view::npos && rb > lb &&
@@ -618,13 +841,15 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
                 continue;
             }
 
-            // Parse chained node groups connected by arrows: `A & B -->|yes| C[Work] --> D`
+            // Parse chained node groups ("A & B --> C & D --> E") by forming
+            // the Cartesian product of edges between consecutive '&' groups.
             size_t cursor = 0;
             auto consumeNodeGroup = [&](std::vector<uint32_t>& groupOut) -> bool {
                 groupOut.clear();
                 ParsedNodeToken tok{};
                 if (!consumeNodeToken(stmt, cursor, tok)) return false;
-                groupOut.push_back(upsertNode(tok, docLine));
+                const uint32_t firstIdx = upsertNode(tok, docLine);
+                if (firstIdx != std::numeric_limits<uint32_t>::max()) groupOut.push_back(firstIdx);
                 while (cursor < stmt.size()) {
                     size_t look = cursor;
                     while (look < stmt.size() && isSpace(stmt[look])) ++look;
@@ -632,7 +857,8 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
                         cursor = look + 1;
                         ParsedNodeToken nextTok{};
                         if (!consumeNodeToken(stmt, cursor, nextTok)) break;
-                        groupOut.push_back(upsertNode(nextTok, docLine));
+                        const uint32_t nextIdx = upsertNode(nextTok, docLine);
+                        if (nextIdx != std::numeric_limits<uint32_t>::max()) groupOut.push_back(nextIdx);
                     } else {
                         break;
                     }
@@ -649,9 +875,9 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
                 std::vector<uint32_t> rightGroup;
                 if (!consumeNodeGroup(rightGroup)) break;
 
-                // 左节点组与右节点组做笛卡尔积展开连边（支持 A & B --> C & D 语法）
                 for (uint32_t u : leftGroup) {
                     for (uint32_t v : rightGroup) {
+                        if (g.edges.size() >= kMaxFlowEdges) break;
                         FlowEdge fe{};
                         fe.from = u;
                         fe.to = v;
@@ -662,6 +888,7 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
                         fe.sourceLine = docLine;
                         g.edges.push_back(std::move(fe));
                     }
+                    if (g.edges.size() >= kMaxFlowEdges) break;
                 }
                 leftGroup = std::move(rightGroup);
             }
@@ -675,16 +902,15 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
     return g;
 }
 
-// ---------------------------------------------------------------------------
-// 分层有向图布局引擎（Sugiyama 风格流水线）
-// ---------------------------------------------------------------------------
-
-// 将解析后的 FlowGraph 排布为完整的几何节点、嵌套子图框及贝塞尔路由边
 FlowLayout layoutFlowchart(
     const FlowGraph& graph,
     const std::function<FlowSizeF(const FlowNode&)>& measureNode,
     const std::function<FlowSizeF(std::wstring_view)>& measureEdgeLabel,
     const FlowLayoutMetrics& metrics) {
+    // ------------------------------------------------------------------------
+    // [SECTION:SUGIYAMA_LAYERING_AND_ORDERING] Measurement, cycle removal, layering, and ordering
+    // ------------------------------------------------------------------------
+
     FlowLayout out{};
     out.direction = graph.direction;
     if (!graph.valid || graph.nodes.empty()) return out;
@@ -694,7 +920,6 @@ FlowLayout layoutFlowchart(
     const bool horiz = (graph.direction == FlowDirection::LR || graph.direction == FlowDirection::RL);
     const bool reversed = (graph.direction == FlowDirection::RL || graph.direction == FlowDirection::BT);
 
-    // 1. Measure nodes & edge labels
     std::vector<FlowSizeF> nodeSizes(n);
     for (size_t i = 0; i < n; ++i) {
         FlowSizeF sz = measureNode ? measureNode(graph.nodes[i]) : FlowSizeF{110.0f, 40.0f};
@@ -712,8 +937,6 @@ FlowLayout layoutFlowchart(
         }
     }
 
-    // 2. DFS cycle breaking -> identify self-loops & back-edges
-    // 使用三色 DFS 破环：优先从入度为 0 的源点出发，将指向栈上灰节点的边标记为回边
     std::vector<std::vector<size_t>> adjEdges(n);
     std::vector<int> rawInDeg(n, 0);
     for (size_t ei = 0; ei < m; ++ei) {
@@ -724,35 +947,48 @@ FlowLayout layoutFlowchart(
         }
     }
 
+    // Iterative three-color DFS (0 = unvisited, 1 = active, 2 = done) marks
+    // self-loops and cycle-closing back-edges to obtain a DAG for layering.
     std::vector<bool> isSelfLoop(m, false);
     std::vector<bool> isBackEdge(m, false);
-    std::vector<uint8_t> color(n, 0); // 0=white, 1=gray(on stack), 2=black
+    std::vector<uint8_t> color(n, 0);
 
-    auto dfs = [&](auto&& self, uint32_t u) -> void {
-        color[u] = 1;
-        for (size_t ei : adjEdges[u]) {
-            const uint32_t v = graph.edges[ei].to;
-            if (v == u) {
-                isSelfLoop[ei] = true;
-            } else if (color[v] == 1) {
-                isBackEdge[ei] = true;
-            } else if (color[v] == 0) {
-                self(self, v);
+    struct DfsFrame {
+        uint32_t u = 0;
+        size_t nextEdge = 0;
+    };
+    std::vector<DfsFrame> dfsStack;
+    auto runDfs = [&](uint32_t start) {
+        color[start] = 1;
+        dfsStack.push_back({start, 0});
+        while (!dfsStack.empty()) {
+            auto& top = dfsStack.back();
+            const uint32_t u = top.u;
+            if (top.nextEdge < adjEdges[u].size()) {
+                const size_t ei = adjEdges[u][top.nextEdge++];
+                const uint32_t v = graph.edges[ei].to;
+                if (v == u) {
+                    isSelfLoop[ei] = true;
+                } else if (color[v] == 1) {
+                    isBackEdge[ei] = true;
+                } else if (color[v] == 0) {
+                    color[v] = 1;
+                    dfsStack.push_back({v, 0});
+                }
+            } else {
+                color[u] = 2;
+                dfsStack.pop_back();
             }
         }
-        color[u] = 2;
     };
 
-    // Start from natural source nodes first, then remaining nodes in appearance order
     for (size_t i = 0; i < n; ++i) {
-        if (rawInDeg[i] == 0 && color[i] == 0) dfs(dfs, static_cast<uint32_t>(i));
+        if (rawInDeg[i] == 0 && color[i] == 0) runDfs(static_cast<uint32_t>(i));
     }
     for (size_t i = 0; i < n; ++i) {
-        if (color[i] == 0) dfs(dfs, static_cast<uint32_t>(i));
+        if (color[i] == 0) runDfs(static_cast<uint32_t>(i));
     }
 
-    // 3. Longest-path layer assignment on the acyclic forward graph
-    // 在剔除自环与回边后的 DAG 上执行 Kahn 拓扑排序，按最长前驱路径分配节点层级
     std::vector<std::vector<uint32_t>> dagOut(n);
     std::vector<std::vector<uint32_t>> dagIn(n);
     std::vector<int> inDeg(n, 0);
@@ -760,11 +996,14 @@ FlowLayout layoutFlowchart(
         if (isSelfLoop[ei] || isBackEdge[ei]) continue;
         const uint32_t u = graph.edges[ei].from;
         const uint32_t v = graph.edges[ei].to;
+        if (u >= n || v >= n) continue;
         dagOut[u].push_back(v);
         dagIn[v].push_back(u);
         ++inDeg[v];
     }
 
+    // Longest-path topological layering (Kahn's algorithm) places every DAG edge
+    // strictly forward: layer[v] >= layer[u] + 1.
     std::queue<uint32_t> q;
     std::vector<int> layer(n, 0);
     for (size_t i = 0; i < n; ++i) {
@@ -786,8 +1025,6 @@ FlowLayout layoutFlowchart(
         layers[static_cast<size_t>(layer[i])].push_back(static_cast<uint32_t>(i));
     }
 
-    // 4. Crossing reduction (4 alternating barycenter passes with stable order tie-break)
-    // 4 轮正反交替重心法（Barycenter）层内排序，按前驱/后继平均序位重排以降低边交叉
     std::vector<float> orderPos(n, 0.0f);
     auto refreshOrderPos = [&]() {
         for (const auto& lv : layers) {
@@ -798,20 +1035,24 @@ FlowLayout layoutFlowchart(
     };
     refreshOrderPos();
 
+    // Four alternating top-down / bottom-up barycenter sweeps reduce crossings
+    // using quantized integer keys for a strict weak ordering.
+    std::vector<int64_t> baryKey(n, 0);
     for (int pass = 0; pass < 4; ++pass) {
         if (pass % 2 == 0) {
             for (size_t li = 1; li < layers.size(); ++li) {
                 auto& lv = layers[li];
+                for (uint32_t u : lv) {
+                    double b = static_cast<double>(orderPos[u]);
+                    if (!dagIn[u].empty()) {
+                        double sum = 0.0;
+                        for (uint32_t p : dagIn[u]) sum += static_cast<double>(orderPos[p]);
+                        b = sum / static_cast<double>(dagIn[u].size());
+                    }
+                    baryKey[u] = static_cast<int64_t>(std::llround(b * 1000.0));
+                }
                 std::stable_sort(lv.begin(), lv.end(), [&](uint32_t a, uint32_t b) {
-                    auto bary = [&](uint32_t u) -> float {
-                        if (dagIn[u].empty()) return orderPos[u];
-                        float sum = 0.0f;
-                        for (uint32_t p : dagIn[u]) sum += orderPos[p];
-                        return sum / static_cast<float>(dagIn[u].size());
-                    };
-                    const float ba = bary(a);
-                    const float bb = bary(b);
-                    if (std::abs(ba - bb) > 1e-3f) return ba < bb;
+                    if (baryKey[a] != baryKey[b]) return baryKey[a] < baryKey[b];
                     return a < b;
                 });
                 refreshOrderPos();
@@ -819,16 +1060,17 @@ FlowLayout layoutFlowchart(
         } else {
             for (int li = maxLayer - 1; li >= 0; --li) {
                 auto& lv = layers[static_cast<size_t>(li)];
+                for (uint32_t u : lv) {
+                    double b = static_cast<double>(orderPos[u]);
+                    if (!dagOut[u].empty()) {
+                        double sum = 0.0;
+                        for (uint32_t c : dagOut[u]) sum += static_cast<double>(orderPos[c]);
+                        b = sum / static_cast<double>(dagOut[u].size());
+                    }
+                    baryKey[u] = static_cast<int64_t>(std::llround(b * 1000.0));
+                }
                 std::stable_sort(lv.begin(), lv.end(), [&](uint32_t a, uint32_t b) {
-                    auto bary = [&](uint32_t u) -> float {
-                        if (dagOut[u].empty()) return orderPos[u];
-                        float sum = 0.0f;
-                        for (uint32_t c : dagOut[u]) sum += orderPos[c];
-                        return sum / static_cast<float>(dagOut[u].size());
-                    };
-                    const float ba = bary(a);
-                    const float bb = bary(b);
-                    if (std::abs(ba - bb) > 1e-3f) return ba < bb;
+                    if (baryKey[a] != baryKey[b]) return baryKey[a] < baryKey[b];
                     return a < b;
                 });
                 refreshOrderPos();
@@ -836,7 +1078,12 @@ FlowLayout layoutFlowchart(
         }
     }
 
-    // 5. Compute per-layer gaps (expanding slightly when edges carry wide/tall labels)
+    // ------------------------------------------------------------------------
+    // [SECTION:COORDINATE_PROJECTION_AND_SUBGRAPHS] Coordinate assignment, mirroring, and subgraphs
+    // ------------------------------------------------------------------------
+
+    // Compute each layer's thickness along the main flow axis and widen
+    // inter-layer gaps when adjacent-layer edge labels require extra room.
     std::vector<float> layerSpan(layers.size(), 0.0f);
     for (size_t li = 0; li < layers.size(); ++li) {
         for (uint32_t u : layers[li]) {
@@ -848,7 +1095,7 @@ FlowLayout layoutFlowchart(
     for (size_t ei = 0; ei < m; ++ei) {
         if (isSelfLoop[ei] || isBackEdge[ei]) continue;
         const auto& e = graph.edges[ei];
-        if (e.label.empty()) continue;
+        if (e.label.empty() || e.from >= n || e.to >= n) continue;
         const int lu = layer[e.from];
         const int lv = layer[e.to];
         if (lv == lu + 1 && lu >= 0 && static_cast<size_t>(lu) < gapAfterLayer.size()) {
@@ -857,7 +1104,6 @@ FlowLayout layoutFlowchart(
         }
     }
 
-    // Assign node coordinates in canonical (LR or TB) space
     std::vector<float> layerOrigin(layers.size(), 0.0f);
     float cursorMain = 0.0f;
     for (size_t li = 0; li < layers.size(); ++li) {
@@ -902,7 +1148,7 @@ FlowLayout layoutFlowchart(
         }
     }
 
-    // Mirror for RL / BT
+    // Mirror canonical TB/LR coordinates across the primary axis for BT/RL.
     if (reversed) {
         for (auto& ln : out.nodes) {
             if (horiz) ln.x = -(ln.x + ln.width);
@@ -910,20 +1156,25 @@ FlowLayout layoutFlowchart(
         }
     }
 
-    // 6. Compute Subgraph bounding boxes (bottom-up for nesting)
-    // 按嵌套深度从深到浅归并子图包围盒，再反序从外到内输出以便渲染层正确叠加背景
+    // Compute nested subgraph bounding boxes bottom-up (deepest first so parent
+    // boxes enclose padded child subgraphs), then reverse for outermost-first draw.
     if (!graph.subgraphs.empty()) {
-        std::vector<int> sgDepth(graph.subgraphs.size(), 0);
-        for (size_t i = 0; i < graph.subgraphs.size(); ++i) {
+        const size_t sgCount = graph.subgraphs.size();
+        std::vector<int> sgDepth(sgCount, 0);
+        std::vector<uint8_t> visited(sgCount, 0);
+        for (size_t i = 0; i < sgCount; ++i) {
+            std::fill(visited.begin(), visited.end(), uint8_t{0});
+            visited[i] = 1;
             int p = graph.subgraphs[i].parentId;
             int d = 0;
-            while (p >= 0 && p < static_cast<int>(graph.subgraphs.size()) && d < 16) {
+            while (p >= 0 && static_cast<size_t>(p) < sgCount && !visited[static_cast<size_t>(p)]) {
+                visited[static_cast<size_t>(p)] = 1;
                 ++d;
                 p = graph.subgraphs[static_cast<size_t>(p)].parentId;
             }
             sgDepth[i] = d;
         }
-        std::vector<size_t> order(graph.subgraphs.size());
+        std::vector<size_t> order(sgCount);
         std::iota(order.begin(), order.end(), 0);
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return sgDepth[a] > sgDepth[b]; });
 
@@ -960,7 +1211,6 @@ FlowLayout layoutFlowchart(
                 sgMaxY[pu] = std::max(sgMaxY[pu], sgMaxY[sid]);
             }
         }
-        // Emit outer subgraphs first so painters layer cleanly
         std::reverse(order.begin(), order.end());
         for (size_t sid : order) {
             if (!sgValid[sid]) continue;
@@ -977,8 +1227,10 @@ FlowLayout layoutFlowchart(
         }
     }
 
-    // 7. Route edges cleanly (forward S-curves, skipping detours, arched back-edges, self-loops)
-    // 分别处理四类边路径：自环弧、外侧多轨道拱形回边、跨中间层碰撞绕行边及常规前向 S 型贝塞尔曲线
+    // ------------------------------------------------------------------------
+    // [SECTION:EDGE_ROUTING_AND_BOUNDS] Port assignment, loop/detour/forward routing, and bounds
+    // ------------------------------------------------------------------------
+
     float globalMinY = std::numeric_limits<float>::max();
     float globalMaxY = std::numeric_limits<float>::lowest();
     float globalMinX = std::numeric_limits<float>::max();
@@ -990,7 +1242,6 @@ FlowLayout layoutFlowchart(
         globalMaxY = std::max(globalMaxY, ln.y + ln.height);
     }
 
-    // Count forward outgoing / incoming ports per node for gentle spread when fan-out/fan-in > 1
     std::vector<std::vector<size_t>> fwdOutEdges(n), fwdInEdges(n);
     for (size_t ei = 0; ei < m; ++ei) {
         if (isSelfLoop[ei] || isBackEdge[ei]) continue;
@@ -1000,60 +1251,66 @@ FlowLayout layoutFlowchart(
             fwdInEdges[e.to].push_back(ei);
         }
     }
-    auto sortPorts = [&](std::vector<std::vector<size_t>>& ports, bool byTarget) {
+    auto sortPorts = [&](std::vector<std::vector<size_t>>& ports, bool byTarget, std::vector<size_t>& portPos) {
         for (size_t u = 0; u < n; ++u) {
             std::sort(ports[u].begin(), ports[u].end(), [&](size_t a, size_t b) {
                 const auto& na = out.nodes[byTarget ? graph.edges[a].to : graph.edges[a].from];
                 const auto& nb = out.nodes[byTarget ? graph.edges[b].to : graph.edges[b].from];
                 const float ca = horiz ? (na.y + na.height * 0.5f) : (na.x + na.width * 0.5f);
                 const float cb = horiz ? (nb.y + nb.height * 0.5f) : (nb.x + nb.width * 0.5f);
-                return ca < cb;
+                if (ca != cb) return ca < cb;
+                return a < b;
             });
+            for (size_t idx = 0; idx < ports[u].size(); ++idx) {
+                portPos[ports[u][idx]] = idx;
+            }
         }
     };
-    sortPorts(fwdOutEdges, true);
-    sortPorts(fwdInEdges, false);
+    std::vector<size_t> outPortPos(m, 0);
+    std::vector<size_t> inPortPos(m, 0);
+    sortPorts(fwdOutEdges, true, outPortPos);
+    sortPorts(fwdInEdges, false, inPortPos);
 
-    auto portOffset = [&](const std::vector<size_t>& list, size_t ei, float maxSpan, FlowNodeShape shape) -> float {
-        if (list.size() <= 1) return 0.0f;
-        // Anchor directly at vertices/poles for pointed or round shapes so arrows touch cleanly with zero gap
+    // Spread multiple forward edges across flat node faces; pointed/curved
+    // shapes (Diamond, Hexagon, Circle, Stadium) keep a single center port.
+    auto portOffset = [](size_t portCount, size_t posIdx, float maxSpan, FlowNodeShape shape) -> float {
+        if (portCount <= 1) return 0.0f;
         if (shape == FlowNodeShape::Diamond || shape == FlowNodeShape::Hexagon ||
             shape == FlowNodeShape::Circle || shape == FlowNodeShape::DoubleCircle ||
             shape == FlowNodeShape::Stadium) {
             return 0.0f;
         }
         const float factor = 0.32f;
-        size_t pos = 0;
-        for (size_t i = 0; i < list.size(); ++i) {
-            if (list[i] == ei) { pos = i; break; }
-        }
-        const float frac = (static_cast<float>(pos) / static_cast<float>(list.size() - 1)) - 0.5f;
+        const float frac = (static_cast<float>(posIdx) / static_cast<float>(portCount - 1)) - 0.5f;
         return frac * maxSpan * factor;
     };
 
-    // Group parallel forward edges sharing the same (from, to) pair for symmetric curve separation
     std::vector<int> parallelIdx(m, 0);
     std::vector<int> parallelCount(m, 1);
-    for (size_t ei = 0; ei < m; ++ei) {
-        if (isSelfLoop[ei] || isBackEdge[ei]) continue;
-        const uint32_t u = graph.edges[ei].from;
-        const uint32_t v = graph.edges[ei].to;
-        std::vector<size_t> samePair;
-        for (size_t ej = 0; ej < m; ++ej) {
-            if (isSelfLoop[ej] || isBackEdge[ej]) continue;
-            if (graph.edges[ej].from == u && graph.edges[ej].to == v) samePair.push_back(ej);
+    {
+        std::unordered_map<uint64_t, std::vector<size_t>> pairEdges;
+        pairEdges.reserve(m);
+        for (size_t ei = 0; ei < m; ++ei) {
+            if (isSelfLoop[ei] || isBackEdge[ei]) continue;
+            const uint64_t u = graph.edges[ei].from;
+            const uint64_t v = graph.edges[ei].to;
+            if (u >= n || v >= n) continue;
+            pairEdges[(u << 32) | v].push_back(ei);
         }
-        if (samePair.size() > 1) {
-            for (size_t k = 0; k < samePair.size(); ++k) {
-                if (samePair[k] == ei) {
-                    parallelIdx[ei] = static_cast<int>(k);
-                    parallelCount[ei] = static_cast<int>(samePair.size());
-                    break;
+        for (const auto& kv : pairEdges) {
+            const auto& list = kv.second;
+            if (list.size() > 1) {
+                const int cnt = static_cast<int>(list.size());
+                for (size_t k = 0; k < list.size(); ++k) {
+                    parallelIdx[list[k]] = static_cast<int>(k);
+                    parallelCount[list[k]] = cnt;
                 }
             }
         }
     }
 
+    // Projects a self-loop endpoint onto the exact contour of each of the 13
+    // node shapes (top edge for LR/RL, right edge for TB/BT).
     auto selfLoopAnchor = [](const LaidOutFlowNode& node, bool horizLayout, float signedFrac, FlowPointF& pt) {
         const float w = node.width;
         const float h = node.height;
@@ -1124,6 +1381,7 @@ FlowLayout layoutFlowchart(
 
     int backTrackIdx = 0;
     int skipTrackIdx = 0;
+    std::vector<int> nodeSelfLoopCount(n, 0);
     out.edges.reserve(m);
 
     for (size_t ei = 0; ei < m; ++ei) {
@@ -1145,7 +1403,8 @@ FlowLayout layoutFlowchart(
         le.labelSize = edgeLabelSizes[ei];
 
         if (le.isSelfLoop) {
-            const float rOut = 28.0f;
+            const int selfIdx = nodeSelfLoopCount[e.from]++;
+            const float rOut = 28.0f + static_cast<float>(selfIdx) * 14.0f;
             FlowPointF pEnd{};
             if (horiz) {
                 selfLoopAnchor(nu, true, +0.18f, le.start);
@@ -1175,13 +1434,17 @@ FlowLayout layoutFlowchart(
         if (le.isBackEdge) {
             const int track = backTrackIdx++;
             if (horiz) {
-                // Arch gracefully over the top of the nodes spanned between `nu` and `nv`
                 const float spanMinX = std::min(nu.x, nv.x);
                 const float spanMaxX = std::max(nu.x + nu.width, nv.x + nv.width);
                 float ceilingY = std::min(nu.y, nv.y);
                 for (const auto& other : out.nodes) {
                     if (other.x + other.width > spanMinX && other.x < spanMaxX) {
                         ceilingY = std::min(ceilingY, other.y);
+                    }
+                }
+                for (const auto& sg : out.subgraphs) {
+                    if (sg.x + sg.width > spanMinX && sg.x < spanMaxX) {
+                        ceilingY = std::min(ceilingY, sg.y);
                     }
                 }
                 const float loopY = ceilingY - metrics.loopMargin - track * metrics.loopTrackStep;
@@ -1203,13 +1466,17 @@ FlowLayout layoutFlowchart(
                 le.startTangent = {0.0f, 1.0f};
                 le.labelCenter = mid;
             } else {
-                // Arch gracefully around the right side of spanned rows
                 const float spanMinY = std::min(nu.y, nv.y);
                 const float spanMaxY = std::max(nu.y + nu.height, nv.y + nv.height);
                 float rightWallX = std::max(nu.x + nu.width, nv.x + nv.width);
                 for (const auto& other : out.nodes) {
                     if (other.y + other.height > spanMinY && other.y < spanMaxY) {
                         rightWallX = std::max(rightWallX, other.x + other.width);
+                    }
+                }
+                for (const auto& sg : out.subgraphs) {
+                    if (sg.y + sg.height > spanMinY && sg.y < spanMaxY) {
+                        rightWallX = std::max(rightWallX, sg.x + sg.width);
                     }
                 }
                 const float loopX = rightWallX + metrics.loopMargin + track * metrics.loopTrackStep;
@@ -1235,9 +1502,8 @@ FlowLayout layoutFlowchart(
             continue;
         }
 
-        // Forward edge
-        const float outOff = portOffset(fwdOutEdges[e.from], ei, horiz ? nu.height : nu.width, nu.shape);
-        const float inOff = portOffset(fwdInEdges[e.to], ei, horiz ? nv.height : nv.width, nv.shape);
+        const float outOff = portOffset(fwdOutEdges[e.from].size(), outPortPos[ei], horiz ? nu.height : nu.width, nu.shape);
+        const float inOff = portOffset(fwdInEdges[e.to].size(), inPortPos[ei], horiz ? nv.height : nv.width, nv.shape);
         FlowPointF p0{}, p1{};
         if (horiz) {
             p0 = {reversed ? nu.x : (nu.x + nu.width), nu.y + nu.height * 0.5f + outOff};
@@ -1247,7 +1513,8 @@ FlowLayout layoutFlowchart(
             p1 = {nv.x + nv.width * 0.5f + inOff, reversed ? (nv.y + nv.height) : nv.y};
         }
 
-        // Check if a long-span edge passes through an intermediate-layer node -> detour cleanly
+        // Forward edges spanning >1 layer detour outside the graph bounds if
+        // any intermediate-layer node overlaps the straight bounding corridor.
         bool needsDetour = false;
         if (nv.layer > nu.layer + 1) {
             const float segMinX = std::min(p0.x, p1.x);
@@ -1316,7 +1583,8 @@ FlowLayout layoutFlowchart(
         out.edges.push_back(std::move(le));
     }
 
-    // 8. Compute total bounding box (nodes + subgraphs + routed edges + edge labels)
+    // Final tight bounds across nodes, subgraphs, 4-step sampled cubic curves,
+    // and centered edge label boxes.
     float minX = std::numeric_limits<float>::max();
     float minY = std::numeric_limits<float>::max();
     float maxX = std::numeric_limits<float>::lowest();
@@ -1357,4 +1625,4 @@ FlowLayout layoutFlowchart(
     return out;
 }
 
-} // namespace moying
+}

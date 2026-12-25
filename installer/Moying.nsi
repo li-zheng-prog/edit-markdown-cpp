@@ -6,7 +6,7 @@ Unicode True
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.4.0"
+  !define APP_VERSION "2.5.0"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "C:\edit-markdown-build\EditMarkdown.exe"
@@ -127,7 +127,7 @@ LangString MSG_UNINST_REMOVE_USER_DATA ${LANG_ENGLISH} "Do you also want to dele
 ; 为指定扩展名注册资源管理器右键菜单项
 !macro RegisterMarkdownContextMenu EXT
   WriteRegStr HKLM "Software\Classes\SystemFileAssociations\${EXT}\shell\${APP_SHELL_VERB}" "" "$(CTX_MENU_TEXT)"
-  WriteRegStr HKLM "Software\Classes\SystemFileAssociations\${EXT}\shell\${APP_SHELL_VERB}" "Icon" "$INSTDIR\${APP_EXE_NAME},0"
+  WriteRegStr HKLM "Software\Classes\SystemFileAssociations\${EXT}\shell\${APP_SHELL_VERB}" "Icon" '"$INSTDIR\${APP_EXE_NAME}",0'
   WriteRegStr HKLM "Software\Classes\SystemFileAssociations\${EXT}\shell\${APP_SHELL_VERB}" "MultiSelectModel" "Document"
   WriteRegStr HKLM "Software\Classes\SystemFileAssociations\${EXT}\shell\${APP_SHELL_VERB}\command" "" '"$INSTDIR\${APP_EXE_NAME}" "%1"'
 !macroend
@@ -323,16 +323,32 @@ Function ${un}EnsureAppClosed
     ${EndIf}
 
     ${If} ${Silent}
-      SendMessage $1 0x0010 0 0 ; WM_CLOSE
+      ; 向所有匹配的主窗口发送 WM_CLOSE，避免多实例时遗漏
+      StrCpy $1 0
+      ${Do}
+        System::Call 'user32::FindWindowExW(p 0, p r1, w "${APP_WINDOW_CLASS}", p 0) p .r1'
+        ${If} $1 == 0
+          ${ExitDo}
+        ${EndIf}
+        SendMessage $1 0x0010 0 0 ; WM_CLOSE
+      ${Loop}
+
       StrCpy $2 0
-      ${DoWhile} $2 < 10
+      ${DoWhile} $2 < 25
         Sleep 200
         FindWindow $1 "${APP_WINDOW_CLASS}" ""
         ${If} $1 == 0
           ${ExitDo}
         ${EndIf}
+        SendMessage $1 0x0010 0 0 ; WM_CLOSE
         IntOp $2 $2 + 1
       ${Loop}
+
+      FindWindow $1 "${APP_WINDOW_CLASS}" ""
+      ${If} $1 != 0
+        SetErrorLevel 1618
+        Abort
+      ${EndIf}
       ${ExitDo}
     ${Else}
       MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$0" IDRETRY continue_wait
@@ -400,14 +416,23 @@ Section "$(SEC_CORE_TITLE)" SecCore
   SetRegView 64
   SetShellVarContext all
 
-  ; 1. 若为覆盖安装或变更目录重装，先清理旧 HKLM Shell 集成与目录缓存，避免取消勾选组件后残留旧项
+  ; 1. 若为覆盖安装或变更目录重装，先清理旧 HKLM Shell 集成、目录缓存与旧目录已安装文件
   ReadRegStr $R0 HKLM "${APP_REG_KEY}" "InstallDir"
   ReadRegStr $R1 HKCU "${APP_REG_KEY}" "InstallDir"
   Call RemoveShellIntegration
+  Delete "$DESKTOP\Edit Markdown.lnk"
   ${If} $R0 != ""
     ${If} $R0 != $INSTDIR
       Push $R0
       Call RemoveDirCaches
+      Delete "$R0\${APP_EXE_NAME}"
+      Delete "$R0\README.md"
+      Delete "$R0\LICENSE.txt"
+      Delete "$R0\LICENSE-Scintilla.txt"
+      Delete "$R0\LICENSE-MD4C.md"
+      Delete "$R0\hotkeys.json.tmp"
+      Delete "$R0\uninstall.exe"
+      RMDir "$R0"
     ${EndIf}
   ${EndIf}
 
@@ -420,7 +445,14 @@ Section "$(SEC_CORE_TITLE)" SecCore
     ${If} ${FileExists} "$R1\hotkeys.json"
       ${IfNot} ${FileExists} "$APPDATA\Edit Markdown\hotkeys.json"
         CreateDirectory "$APPDATA\Edit Markdown"
+        ClearErrors
         CopyFiles /SILENT "$R1\hotkeys.json" "$APPDATA\Edit Markdown\hotkeys.json"
+        ${IfNot} ${Errors}
+        ${AndIf} ${FileExists} "$APPDATA\Edit Markdown\hotkeys.json"
+          Delete "$R1\hotkeys.json"
+        ${EndIf}
+      ${Else}
+        Delete "$R1\hotkeys.json"
       ${EndIf}
     ${EndIf}
     Delete "$SMPROGRAMS\Edit Markdown\Edit Markdown.lnk"
@@ -459,8 +491,9 @@ Section "$(SEC_CORE_TITLE)" SecCore
   CreateShortcut "$SMPROGRAMS\Edit Markdown\Edit Markdown.lnk" "$INSTDIR\${APP_EXE_NAME}" "" "$INSTDIR\${APP_EXE_NAME}" 0
   CreateShortcut "$SMPROGRAMS\Edit Markdown\卸载 Edit Markdown.lnk" "$INSTDIR\uninstall.exe"
 
-  ; 5. 写入全局安装路径、App Paths 与“系统设置 → 应用 → 安装的应用”卸载信息
+  ; 5. 写入全局安装路径、文件关联开关默认值、App Paths 与“系统设置 → 应用 → 安装的应用”卸载信息
   WriteRegStr HKLM "${APP_REG_KEY}" "InstallDir" "$INSTDIR"
+  WriteRegDWORD HKLM "${APP_REG_KEY}" "RegisterFileAssoc" 0
 
   WriteRegStr HKLM "${APP_PATHS_REG_KEY}" "" "$INSTDIR\${APP_EXE_NAME}"
   WriteRegStr HKLM "${APP_PATHS_REG_KEY}" "Path" "$INSTDIR"
@@ -469,7 +502,7 @@ Section "$(SEC_CORE_TITLE)" SecCore
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE_NAME},0"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayIcon" '"$INSTDIR\${APP_EXE_NAME}",0'
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
@@ -487,9 +520,11 @@ Section "$(SEC_FILE_ASSOC_TITLE)" SecFileAssoc
   SetRegView 64
   SetShellVarContext all
 
+  WriteRegDWORD HKLM "${APP_REG_KEY}" "RegisterFileAssoc" 1
+
   ; 1. 注册 Applications\EditMarkdown.exe 以支持“打开方式”菜单与专属 Markdown 文件图标（资源 ID 102）
   WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}" "FriendlyAppName" "${APP_DISPLAY_NAME}"
-  WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\DefaultIcon" "" "$INSTDIR\${APP_EXE_NAME},-102"
+  WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\DefaultIcon" "" '"$INSTDIR\${APP_EXE_NAME}",-102'
   WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\shell\open" "FriendlyAppName" "${APP_DISPLAY_NAME}"
   WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\shell\open" "MultiSelectModel" "Document"
   WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE_NAME}\shell\open\command" "" '"$INSTDIR\${APP_EXE_NAME}" "%1"'
@@ -497,10 +532,10 @@ Section "$(SEC_FILE_ASSOC_TITLE)" SecFileAssoc
   ; 2. 注册专属 ProgID（供 OpenWithProgids、系统“如何打开此文件”弹窗与“默认应用”使用；DefaultIcon 指向文档图标资源 ID 102）
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}" "" "$(PROGID_DESC)"
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}" "FriendlyTypeName" "$(PROGID_DESC)"
-  WriteRegStr HKLM "Software\Classes\${APP_PROGID}\DefaultIcon" "" "$INSTDIR\${APP_EXE_NAME},-102"
+  WriteRegStr HKLM "Software\Classes\${APP_PROGID}\DefaultIcon" "" '"$INSTDIR\${APP_EXE_NAME}",-102'
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}\Application" "ApplicationName" "${APP_DISPLAY_NAME}"
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}\Application" "ApplicationDescription" "$(APP_CAP_DESC)"
-  WriteRegStr HKLM "Software\Classes\${APP_PROGID}\Application" "ApplicationIcon" "$INSTDIR\${APP_EXE_NAME},0"
+  WriteRegStr HKLM "Software\Classes\${APP_PROGID}\Application" "ApplicationIcon" '"$INSTDIR\${APP_EXE_NAME}",0'
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}\Application" "ApplicationCompany" "${APP_PUBLISHER}"
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}\shell" "" "open"
   WriteRegStr HKLM "Software\Classes\${APP_PROGID}\shell\open" "FriendlyAppName" "${APP_DISPLAY_NAME}"
@@ -510,7 +545,7 @@ Section "$(SEC_FILE_ASSOC_TITLE)" SecFileAssoc
   ; 3. 注册 Windows 全局默认应用能力（使软件出现在“系统设置 → 应用 → 默认应用”中）
   WriteRegStr HKLM "${APP_CAPABILITIES_KEY}" "ApplicationName" "${APP_DISPLAY_NAME}"
   WriteRegStr HKLM "${APP_CAPABILITIES_KEY}" "ApplicationDescription" "$(APP_CAP_DESC)"
-  WriteRegStr HKLM "${APP_CAPABILITIES_KEY}" "ApplicationIcon" "$INSTDIR\${APP_EXE_NAME},0"
+  WriteRegStr HKLM "${APP_CAPABILITIES_KEY}" "ApplicationIcon" '"$INSTDIR\${APP_EXE_NAME}",0'
   WriteRegStr HKLM "Software\RegisteredApplications" "${APP_DISPLAY_NAME}" "${APP_CAPABILITIES_KEY}"
 
   ; 4. 为常见 Markdown 扩展名注册候选关联（不强抢默认打开方式，由系统弹窗供用户选择并保留）
@@ -550,6 +585,9 @@ SectionEnd
 Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
+
+  Push "$(MSG_APP_RUNNING_UNINST)"
+  Call un.EnsureAppClosed
 
   ; 判断是否同时清除用户个人配置与本地缓存：
   ; 交互式卸载弹窗询问；静默卸载默认保留个人配置，传入 /PURGE 时一并清除。

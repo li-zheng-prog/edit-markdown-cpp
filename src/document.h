@@ -1,23 +1,41 @@
+// ============================================================================
+// @file    src/document.h
+// @module  core.document
+// @layer   Core
+// @brief   Bounded UTF-8 Markdown document model and atomic Win32 disk I/O API.
+// @deps    STL only (<string>, <string_view>).
+// @exports maxDocumentBytes, Document, toWide, readDocument, writeDocument.
+// @invariants
+//   - Document::utf8 always stores strict, NUL-free UTF-8 bytes capped at maxDocumentBytes (4 MiB).
+//   - Any leading 3-byte UTF-8 BOM on disk is stripped into Document::bom on read and re-emitted on write.
+//   - All file paths and diagnostic error strings use UTF-16 (std::wstring).
+// ============================================================================
+
 #pragma once
-// 文档读写模块：提供 UTF-8/BOM 文件的校验、原子读写与 UTF-8 到 UTF-16 转换。
 #include <string>
 #include <string_view>
 
 namespace moying {
-// 单个文档允许的最大字节数（4 MB）
+// Hard upper bound on in-memory UTF-8 document payload bytes (4 MiB), excluding optional 3-byte BOM.
 inline constexpr unsigned maxDocumentBytes = 4 * 1024 * 1024;
 
-// 内存中的文档数据及是否保留 UTF-8 BOM 标记
+// Loaded Markdown payload in BOM-stripped UTF-8 plus original UTF-8 BOM presence flag.
 struct Document {
     std::string utf8;
     bool bom = false;
 };
 
-// 将合法 UTF-8 文本转换为 Windows UTF-16 宽字符串
+// Converts strict UTF-8 bytes to UTF-16; returns an empty string on empty input or invalid UTF-8.
 std::wstring toWide(std::string_view utf8);
-// 从磁盘读取并校验 UTF-8 文档（自动识别并剥离 BOM）
+
+// Reads a regular disk file up to maxDocumentBytes (+ optional 3-byte UTF-8 BOM) and validates strict
+// NUL-free UTF-8; leaves `out` unmodified and populates `error` with a Win32 message on failure.
 bool readDocument(const std::wstring& path, Document& out, std::wstring& error);
-// 通过同目录临时文件 + Flush + Replace 原子写入文档，避免写入中断导致原文件损坏
+
+// Atomically writes strict NUL-free UTF-8 (optionally prefixed with a UTF-8 BOM) via a sibling temp file,
+// buffer flush, and retrying rename; populates `error` and returns false on validation or I/O failure.
 bool writeDocument(const std::wstring& path, std::string_view utf8, bool bom, std::wstring& error);
+
+// Convenience overload forwarding Document::utf8 and Document::bom to writeDocument.
 bool writeDocument(const std::wstring& path, const Document& data, std::wstring& error);
 }
