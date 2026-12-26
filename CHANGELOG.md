@@ -3,6 +3,20 @@
 All notable changes to **Edit Markdown** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-26
+
+### Changed
+- **Atomic Split-Drag Compositing Policy & Deferred Activation**: Replaced `Application::canUseGpuSplitPresent()` with `needsSplitDragCompositing()` and `shouldUseSplitDragCompositing()` (`src/theme.h`, `src/app.h`, `src/app.cpp`) so live split-divider dragging with Readable Line Width disabled always uses atomic parent-frame compositing—even when both the Scintilla editor and Direct2D preview run on independent DXGI Flip-Model SwapChains—avoiding broken divider lines and black bands across sibling child windows. Deferred entering `splitDragCompositing_` and `interactiveResize` (`splitInteractiveResizeActive_`) from `WM_LBUTTONDOWN` to actual pointer motion in `WM_MOUSEMOVE` so stationary clicks on the splitter never hide child panes or churn tiles/SwapChains, and ordered `beginSplitDragCompositing()` ahead of `beginInteractivePaneResize()` so frame-0 capture reuses warm preview tiles.
+- **64 px Bucketed Readback & Staging Buffer Reuse**: Split `MarkdownPreview::Impl::ensureReadbackTargetBitmap` from `ensureReadbackBitmaps` (`src/preview_view.cpp`) and updated `ScintillaWin::EnsureCpuReadStagingBitmap` / `EnsureOpaqueDib` (`third_party/scintilla/win32/ScintillaWin.cxx`) to round D2D readback, CPU-read staging, and opaque DIB bitmaps up to 64 px capacity buckets and reuse oversized buffers during active `interactiveResize`, releasing transient readback/staging bitmaps when interactive resizing ends and avoiding unnecessary `swapChain` allocation during `renderToDc` readback (`needSwapChain = false`, and `PaintHardwareToDc` reusing `pRetainedBitmap` directly when clean).
+- **Regression Test Coverage**: Added unit tests in `tests/core.cpp` verifying `shouldUseSplitDragCompositing()` invariants across GPU SwapChain, view-mode, Readable Line Width, and DirectComposition-parent combinations.
+
+### Fixed
+- **Zero-Black-Flash DXGI Flip-Model Reveal & DWM Handshake**: Eliminated black flashes on first click and fast split-divider drags with Readable Line Width disabled across `src/app.cpp`, `src/preview_view.cpp`, and `third_party/scintilla/win32/ScintillaWin.cxx`:
+  - Added `Application::revealWorkspacePanesAtomically()` and `preparePaneForReveal()` (`MarkdownPreview::prepareForReveal()`, `SCI_WIN_PREPARE_REVEAL`) to resize, render, and present hidden DXGI Flip-Model SwapChains offscreen—and latch them via `DwmFlush()`—before atomically showing child panes with `BeginDeferWindowPos(SWP_SHOWWINDOW | SWP_NOREDRAW)` (while `interactiveResize` is still active during drag release so tiles backfill asynchronously afterward), followed by a sub-ms visible-state re-present and Acrylic NC scrollbar refresh.
+  - Added `DwmFlush()` synchronization before hiding child panes in `beginSplitDragCompositing()` and `showPage()`, and refactored `presentMainFrameUnclipped()` to render offscreen while `WS_CLIPCHILDREN` remains active so clipping is stripped only during the final `BitBlt`.
+  - Deferred `ScintillaWin::CreateSwapChain()` until `PaintHardwareToSwapChain()` completes offscreen retained rendering (with up to 4 `PaintState::abandoned` retries), removed non-presenting `pDXGISwapChain->ResizeBuffers()` calls from `ScintillaWin::SizeWindow()`, and updated `MarkdownPreview::Impl::renderHardwareAndPresent()` to pre-rasterize viewport tiles or render interactive frames offscreen before `CreateSwapChainForHwnd`/`ResizeBuffers`.
+  - Synced `IDXGISwapChain1::SetBackgroundColor()` to the active theme background color in both `ScintillaWin` and `MarkdownPreview`, forced opaque alpha (`makeClippedOpaque`) for composited preview panes under Acrylic, preserved `SaveDC`/`RestoreDC` around Scintilla `WM_PRINT`, and validated the parent client rect (`ValidateRect`) after presenting the composited frame.
+
 ## [2.6.0] - 2026-12-26
 
 ### Added

@@ -619,6 +619,7 @@ private:
     bool splitHovered_ = false;
     bool draggingSplit_ = false;
     bool splitDragCompositing_ = false;  // True while child panes are hidden and composited directly on the frame.
+    bool splitInteractiveResizeActive_ = false;
     bool splitDragRestoreFocus_ = false;
     bool splitDragPending_ = false;
     bool windowResizePending_ = false;
@@ -1022,12 +1023,13 @@ private:
     void layoutWorkspacePanes(bool invalidateOnlyWorkspace = false);
     void flushPendingSplitDrag();
     void flushPendingWindowResize();
-    bool canUseGpuSplitPresent() const;
+    bool needsSplitDragCompositing() const;
     void beginInteractivePaneResize();
     void endInteractivePaneResize();
     // Hides child panes and composites them directly into the parent frame during live split-drag.
     void beginSplitDragCompositing();
     void endSplitDragCompositing(bool restoreVisibility = true);
+    void revealWorkspacePanesAtomically(bool wantPreview, bool wantEditor, bool restoreEditorFocus);
     void paintCompositedWorkspacePanes(HDC dc, const RECT& dirty);
     void paintMain(HDC dc, const RECT& client, const RECT& dirty);
     void paintTopTabStrip(HDC dc, int dpi);
@@ -1160,6 +1162,7 @@ private:
     void fixEditorNcHScrollAlpha(HWND hwnd);
     void releaseEditorNcDib();
     bool fillPaneThemeFallback(HWND pane) const;
+    bool preparePaneForReveal(HWND pane, bool isPreview);
     bool paintAndVerifyPane(HWND pane, bool isPreview);
     void preparePaneReveal(bool hideUnusedPanes);
     void completePaneReveal(bool isRetry, bool repaintMainFrame = true);

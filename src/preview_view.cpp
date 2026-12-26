@@ -2993,6 +2993,7 @@ struct MarkdownPreview::Impl {
     ComPtr<ID2D1Bitmap1> cpuReadStagingBitmap;
     int swapW = 0;
     int swapH = 0;
+    COLORREF swapChainBgColor = CLR_INVALID;
     int readbackW = 0;
     int readbackH = 0;
 
@@ -3328,6 +3329,7 @@ struct MarkdownPreview::Impl {
         d3dDevice.reset();
         swapW = 0;
         swapH = 0;
+        swapChainBgColor = CLR_INVALID;
         swapChainFlipModel = false;
         isWarpDevice = false;
     }
@@ -3534,7 +3536,7 @@ struct MarkdownPreview::Impl {
     }
 
     // Hardware D3D11 + Direct2D 1.1 + DXGI Flip-Model SwapChain (DXGI_ALPHA_MODE_IGNORE for Acrylic).
-    bool ensureHardwareResources(int curW, int curH) {
+    bool ensureHardwareResources(int curW, int curH, bool needSwapChain = true) {
         if (printMode || !hwnd || curW <= 0 || curH <= 0 || hardwareBackendDisabled) return false;
         if (!initFactories() || !d2dFactory1) return false;
 
@@ -3563,6 +3565,10 @@ struct MarkdownPreview::Impl {
                 discardHardwareResources();
                 return false;
             }
+        }
+
+        if (!needSwapChain) {
+            return true;
         }
 
         if (!swapChain) {
@@ -3619,6 +3625,8 @@ struct MarkdownPreview::Impl {
                 discardHardwareResources();
                 return false;
             }
+            swapChainBgColor = CLR_INVALID;
+            syncSwapChainBackgroundColor();
         } else if (swapW != curW || swapH != curH || !swapBackBitmap) {
             // Release all D2D references to the swap chain buffer before ResizeBuffers.
             d2dCtx->SetTarget(nullptr);
@@ -3629,18 +3637,40 @@ struct MarkdownPreview::Impl {
                 discardHardwareResources();
                 return false;
             }
+            syncSwapChainBackgroundColor();
+        } else {
+            syncSwapChainBackgroundColor();
         }
         return true;
     }
 
-    bool ensureReadbackBitmaps(int curW, int curH) {
+    void syncSwapChainBackgroundColor() {
+        if (!swapChain) return;
+        if (swapChainBgColor == palette.cardBg) return;
+        const DXGI_RGBA dxgiBg{
+            static_cast<float>(GetRValue(palette.cardBg)) / 255.0f,
+            static_cast<float>(GetGValue(palette.cardBg)) / 255.0f,
+            static_cast<float>(GetBValue(palette.cardBg)) / 255.0f,
+            1.0f
+        };
+        if (SUCCEEDED(swapChain->SetBackgroundColor(&dxgiBg))) {
+            swapChainBgColor = palette.cardBg;
+        }
+    }
+
+    bool ensureReadbackTargetBitmap(int curW, int curH) {
         if (!d2dCtx || curW <= 0 || curH <= 0) return false;
-        if (readbackTargetBitmap && cpuReadStagingBitmap && readbackW == curW && readbackH == curH) {
+        const bool oversized = !interactiveResize &&
+            ((readbackW > 512 && curW * 3 < readbackW * 2) ||
+             (readbackH > 512 && curH * 3 < readbackH * 2));
+        if (readbackTargetBitmap && curW <= readbackW && curH <= readbackH && !oversized) {
             return true;
         }
         releaseReadbackBitmaps();
 
-        const D2D1_SIZE_U sz{static_cast<UINT32>(curW), static_cast<UINT32>(curH)};
+        const int capW = std::max(64, (curW + 63) & ~63);
+        const int capH = std::max(64, (curH + 63) & ~63);
+        const D2D1_SIZE_U sz{static_cast<UINT32>(capW), static_cast<UINT32>(capH)};
         D2D1_BITMAP_PROPERTIES1 targetProps{};
         targetProps.pixelFormat = D2D1_PIXEL_FORMAT{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
         targetProps.dpiX = 96.0f;
@@ -3651,7 +3681,22 @@ struct MarkdownPreview::Impl {
             releaseReadbackBitmaps();
             return false;
         }
+        readbackW = capW;
+        readbackH = capH;
+        return true;
+    }
 
+    bool ensureReadbackBitmaps(int curW, int curH) {
+        if (!ensureReadbackTargetBitmap(curW, curH)) return false;
+        if (cpuReadStagingBitmap) {
+            const D2D1_SIZE_U curSz = cpuReadStagingBitmap->GetPixelSize();
+            if (static_cast<int>(curSz.width) == readbackW &&
+                static_cast<int>(curSz.height) == readbackH) {
+                return true;
+            }
+            cpuReadStagingBitmap.reset();
+        }
+        const D2D1_SIZE_U sz{static_cast<UINT32>(readbackW), static_cast<UINT32>(readbackH)};
         D2D1_BITMAP_PROPERTIES1 cpuProps{};
         cpuProps.pixelFormat = D2D1_PIXEL_FORMAT{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
         cpuProps.dpiX = 96.0f;
@@ -3662,8 +3707,6 @@ struct MarkdownPreview::Impl {
             releaseReadbackBitmaps();
             return false;
         }
-        readbackW = curW;
-        readbackH = curH;
         return true;
     }
 
@@ -8828,6 +8871,46 @@ struct MarkdownPreview::Impl {
         return true;
     }
 
+    bool prepareHardwareTilesForViewport(int curW, int curH, HRESULT& outErrHr) {
+        outErrHr = S_OK;
+        if (!d2dCtx || !gpuBrush || curW <= 0 || curH <= 0) return false;
+        if (interactiveResize || loadingPlaceholder || visuals.empty()) return true;
+
+        ensureViewportVisualsReady();
+        flushStaleDiagramTilesIfSettled();
+
+        const float s = currentDpi() / 96.0f;
+        const int scrollInt = static_cast<int>(std::lround(scrollYPx));
+        const int maxTileIdx = std::max(0, static_cast<int>(visualBins.size()) - 1);
+        const int firstTile = std::clamp(scrollInt / kTileH, 0, maxTileIdx);
+        const int lastTile = std::clamp((scrollInt + curH - 1) / kTileH, firstTile, maxTileIdx);
+
+        int rasterizedCount = 0;
+        for (int ti = firstTile; ti <= lastTile; ++ti) {
+            bool didRast = false;
+            if (!acquireOrRenderTile(ti, curW, s, didRast, outErrHr)) {
+                return false;
+            }
+            if (didRast) ++rasterizedCount;
+        }
+
+        if (rasterizedCount == 0 && scrollDir != 0) {
+            if (scrollDir > 0 && lastTile < maxTileIdx &&
+                (scrollInt + curH) > (lastTile + 1) * kTileH - 160 &&
+                (lastTile + 1) * kTileH < static_cast<int>(std::ceil(contentHeightPx))) {
+                bool dummy = false;
+                HRESULT preErr = S_OK;
+                acquireOrRenderTile(lastTile + 1, curW, s, dummy, preErr);
+            } else if (scrollDir < 0 && firstTile > 0 &&
+                       scrollInt < firstTile * kTileH + 160) {
+                bool dummy = false;
+                HRESULT preErr = S_OK;
+                acquireOrRenderTile(firstTile - 1, curW, s, dummy, preErr);
+            }
+        }
+        return true;
+    }
+
     bool renderHardwareAndPresent(int curW, int curH, bool forWindowPaint) {
         if (printMode || !hwnd || curW <= 0 || curH <= 0 || hardwareBackendDisabled) return false;
         if (blocksDirty || reflowDirty || curW != layoutWidthPx || curH != viewHeightPx) {
@@ -8836,8 +8919,12 @@ struct MarkdownPreview::Impl {
             ensureViewportVisualsReady();
         }
 
+        const bool isVisibleHwnd = (IsWindowVisible(hwnd) != FALSE);
         for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!ensureHardwareResources(curW, curH)) {
+            // Prepare D2D device context and pre-rasterize tiles (or offscreen interactive frame)
+            // BEFORE creating or resizing the DXGI SwapChain so DWM never observes an empty/black
+            // buffer between CreateSwapChainForHwnd/ResizeBuffers and Present1.
+            if (!ensureHardwareResources(curW, curH, false)) {
                 if (hardwareBackendDisabled) return false;
                 if (attempt == 0) {
                     discardHardwareResources();
@@ -8848,7 +8935,58 @@ struct MarkdownPreview::Impl {
             }
 
             HRESULT errHr = S_OK;
-            if (!renderHardwareSceneToTarget(swapBackBitmap.get(), curW, curH, errHr)) {
+            const bool needSwapAllocOrResize = (!swapChain || !swapBackBitmap || swapW != curW || swapH != curH);
+            bool renderedToOffscreen = false;
+            if (interactiveResize && isVisibleHwnd && needSwapAllocOrResize &&
+                ensureReadbackTargetBitmap(curW, curH)) {
+                if (!renderHardwareSceneToTarget(readbackTargetBitmap.get(), curW, curH, errHr)) {
+                    const bool canRetry = (attempt == 0) && (isDeviceLostHr(errHr) || shouldDiscardDeviceResourcesForHr(errHr));
+                    if (shouldDiscardDeviceResourcesForHr(errHr)) {
+                        discardHardwareResources();
+                    }
+                    if (canRetry) continue;
+                    if (++hwConsecutiveFailures >= 3) hardwareBackendDisabled = true;
+                    return false;
+                }
+                renderedToOffscreen = true;
+            } else if (!interactiveResize && !loadingPlaceholder && !visuals.empty()) {
+                if (!prepareHardwareTilesForViewport(curW, curH, errHr)) {
+                    const bool canRetry = (attempt == 0) && (isDeviceLostHr(errHr) || shouldDiscardDeviceResourcesForHr(errHr));
+                    if (shouldDiscardDeviceResourcesForHr(errHr)) {
+                        discardHardwareResources();
+                    }
+                    if (canRetry) continue;
+                    if (++hwConsecutiveFailures >= 3) hardwareBackendDisabled = true;
+                    return false;
+                }
+            }
+
+            if (!ensureHardwareResources(curW, curH, true)) {
+                if (hardwareBackendDisabled) return false;
+                if (attempt == 0) {
+                    discardHardwareResources();
+                    continue;
+                }
+                if (++hwConsecutiveFailures >= 3) hardwareBackendDisabled = true;
+                return false;
+            }
+
+            bool backBufferReady = false;
+            if (renderedToOffscreen && readbackTargetBitmap && swapBackBitmap) {
+                const D2D1_POINT_2U dstPt{0, 0};
+                const D2D1_RECT_U srcU{0, 0, static_cast<UINT32>(curW), static_cast<UINT32>(curH)};
+                const HRESULT copyHr = swapBackBitmap->CopyFromBitmap(&dstPt, readbackTargetBitmap.get(), &srcU);
+                if (SUCCEEDED(copyHr)) {
+                    backBufferReady = true;
+                } else if (isDeviceLostHr(copyHr)) {
+                    discardHardwareResources();
+                    if (attempt == 0) continue;
+                    if (++hwConsecutiveFailures >= 3) hardwareBackendDisabled = true;
+                    return false;
+                }
+            }
+
+            if (!backBufferReady && !renderHardwareSceneToTarget(swapBackBitmap.get(), curW, curH, errHr)) {
                 const bool canRetry = (attempt == 0) && (isDeviceLostHr(errHr) || shouldDiscardDeviceResourcesForHr(errHr));
                 if (shouldDiscardDeviceResourcesForHr(errHr)) {
                     discardHardwareResources();
@@ -8859,7 +8997,7 @@ struct MarkdownPreview::Impl {
             }
 
             DXGI_PRESENT_PARAMETERS presentParams{};
-            const UINT syncInterval = frameWakeCallback ? 0u : 1u;
+            const UINT syncInterval = (frameWakeCallback || !isVisibleHwnd) ? 0u : 1u;
             const HRESULT presentHr = swapChain->Present1(syncInterval, 0, &presentParams);
             if (FAILED(presentHr)) {
                 const bool lost = isDeviceLostHr(presentHr);
@@ -8892,7 +9030,7 @@ struct MarkdownPreview::Impl {
         } else {
             ensureViewportVisualsReady();
         }
-        if (!ensureHardwareResources(curW, curH) || !ensureReadbackBitmaps(curW, curH)) {
+        if (!ensureHardwareResources(curW, curH, false) || !ensureReadbackBitmaps(curW, curH)) {
             return false;
         }
         HRESULT errHr = S_OK;
@@ -10237,6 +10375,7 @@ void MarkdownPreview::setLoadingPlaceholder(bool loading) {
 void MarkdownPreview::setTheme(const MaterialPalette& palette) {
     if (!impl_) return;
     impl_->palette = palette;
+    impl_->syncSwapChainBackgroundColor();
     impl_->clearSharedEffects();
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
@@ -10601,6 +10740,7 @@ void MarkdownPreview::setInteractiveResize(bool active) {
 
     if (!impl_->interactiveResize) return;
     impl_->interactiveResize = false;
+    impl_->releaseReadbackBitmaps();
     if (impl_->printMode || impl_->loadingPlaceholder || impl_->preparedBlocks.empty()) {
         impl_->partialVisualsActive = false;
         impl_->backfillPending = false;
@@ -10691,6 +10831,22 @@ void MarkdownPreview::presentIfDirty() {
     if (GetUpdateRect(impl_->hwnd, nullptr, FALSE) != FALSE) {
         UpdateWindow(impl_->hwnd);
     }
+}
+
+bool MarkdownPreview::prepareForReveal() {
+    if (!impl_ || !impl_->hwnd || !IsWindow(impl_->hwnd) || impl_->printMode || impl_->hardwareBackendDisabled) {
+        return false;
+    }
+    RECT rc{};
+    if (!GetClientRect(impl_->hwnd, &rc)) return false;
+    const int curW = static_cast<int>(rc.right - rc.left);
+    const int curH = static_cast<int>(rc.bottom - rc.top);
+    if (curW <= 0 || curH <= 0) return false;
+    if (!impl_->renderHardwareAndPresent(curW, curH, true)) {
+        return false;
+    }
+    ValidateRect(impl_->hwnd, nullptr);
+    return true;
 }
 
 double MarkdownPreview::consumeReflowMs() {

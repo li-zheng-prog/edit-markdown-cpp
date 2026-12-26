@@ -138,6 +138,9 @@ public:
     bool stepFrame(LONGLONG nowQpc);
     // Flushes any pending dirty region to the screen immediately (called during VSync present phase).
     void presentIfDirty();
+    // Pre-resizes and presents the hardware DXGI SwapChain at the current client size while hidden
+    // so revealing the child HWND never exposes a stale or black SwapChain buffer.
+    bool prepareForReveal();
     // Consumes and returns the accumulated reflow duration (ms) since the last query (for --profile-frames).
     double consumeReflowMs();
 

@@ -1623,6 +1623,19 @@ int main() try {
         REQUIRE(seamDraggableGutter.trackLeft == 484);
         REQUIRE(seamDraggableGutter.trackRight - seamDraggableGutter.trackLeft == 11);
         REQUIRE(seamDraggableGutter.contentRightPad == 16);
+
+        // Regression: live split drag with limitLineWidth=false must ALWAYS use atomic parent-frame
+        // compositing regardless of whether preview/editor use GPU DXGI Flip-Model SwapChains;
+        // skipping compositing when both panes are GPU-backed causes broken divider lines and black bands.
+        for (bool pvGpu : {false, true}) {
+            for (bool edGpu : {false, true}) {
+                REQUIRE(shouldUseSplitDragCompositing(ViewMode::Split, false, pvGpu, edGpu));
+                REQUIRE(!shouldUseSplitDragCompositing(ViewMode::Split, true, pvGpu, edGpu));
+                REQUIRE(!shouldUseSplitDragCompositing(ViewMode::Editor, false, pvGpu, edGpu));
+                REQUIRE(!shouldUseSplitDragCompositing(ViewMode::Preview, false, pvGpu, edGpu));
+                REQUIRE(!shouldUseSplitDragCompositing(ViewMode::Split, false, pvGpu, edGpu, true));
+            }
+        }
     }
 
     // ----------------------------------------------------------------------------

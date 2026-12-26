@@ -174,6 +174,7 @@ constexpr UINT SCI_WIN_SET_EXTERNAL_SCROLL_PUMP = WM_APP + 0x204; // Custom Scin
 constexpr UINT SCI_WIN_STEP_SMOOTH_SCROLL = WM_APP + 0x205;       // Custom Scintilla Win32 msg: advance 1 VSync scroll step without UpdateWindow.
 constexpr UINT SCI_WIN_PRESENT_NOW = WM_APP + 0x206;              // Custom Scintilla Win32 msg: flush dirty client area on VSync present.
 constexpr UINT SCI_WIN_SET_INTERACTIVE_RESIZE = WM_APP + 0x207;   // Custom Scintilla Win32 msg: cap wsVisible wrap time during live resize.
+constexpr UINT SCI_WIN_PREPARE_REVEAL = WM_APP + 0x208;           // Custom Scintilla Win32 msg: pre-resize and present hidden DXGI SwapChain before reveal.
 constexpr UINT_PTR TIMER_TOAST = 101;
 constexpr UINT_PTR TIMER_WS_SCROLL_HOLD = 113;
 constexpr UINT_PTR TIMER_TOOLTIP = 114;
@@ -1240,6 +1241,26 @@ void Application::preparePaneReveal(bool hideUnusedPanes) {
     preparePane(preview_, wantPreview, previewRevealDone_);
 }
 
+bool Application::preparePaneForReveal(HWND pane, bool isPreview) {
+    if (!pane || !IsWindow(pane)) return false;
+    RECT rc{};
+    if (!GetClientRect(pane, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) {
+        return false;
+    }
+    const int curW = static_cast<int>(rc.right - rc.left);
+    const int curH = static_cast<int>(rc.bottom - rc.top);
+    if (isPreview) {
+        return previewView_.prepareForReveal();
+    }
+    if (sciSend(SCI_WIN_PREPARE_REVEAL, 0, 0) != 0) {
+        ++editorPaintSeq_;
+        editorLastPaintW_ = curW;
+        editorLastPaintH_ = curH;
+        return true;
+    }
+    return false;
+}
+
 bool Application::paintAndVerifyPane(HWND pane, bool isPreview) {
     if (!pane || !IsWindow(pane)) return true;
     RECT rc{};
@@ -2136,10 +2157,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_ENTERSIZEMOVE:
         inSizeMove_ = true;
         windowResizePending_ = false;
-        if (draggingSplit_ || splitDragCompositing_) {
+        if (draggingSplit_ || splitDragCompositing_ || splitInteractiveResizeActive_) {
             flushPendingSplitDrag();
             draggingSplit_ = false;
             splitDragPending_ = false;
+            splitInteractiveResizeActive_ = false;
             vsyncClock_.clearActive(kVsyncSplitDrag);
             if (GetCapture() == hwnd) ReleaseCapture();
             endSplitDragCompositing(true);
@@ -2177,12 +2199,17 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_SIZE:
-        if (draggingSplit_ || splitDragCompositing_) {
+        if (draggingSplit_ || splitDragCompositing_ || splitInteractiveResizeActive_) {
+            const bool wasSplitInteractive = splitInteractiveResizeActive_;
             draggingSplit_ = false;
             splitDragPending_ = false;
+            splitInteractiveResizeActive_ = false;
             vsyncClock_.clearActive(kVsyncSplitDrag);
             if (GetCapture() == hwnd) ReleaseCapture();
             endSplitDragCompositing(false);
+            if (wasSplitInteractive && !inSizeMove_) {
+                endInteractivePaneResize();
+            }
         }
         if (pageAnimActive_) {
             stopPageAnimation(true, wParam != SIZE_MINIMIZED);
@@ -2318,9 +2345,10 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         vsyncClock_.refreshMonitorHz();
         windowResizePending_ = false;
         vsyncClock_.clearActive(kVsyncWindowResize);
-        if (draggingSplit_ || splitDragCompositing_) {
+        if (draggingSplit_ || splitDragCompositing_ || splitInteractiveResizeActive_) {
             draggingSplit_ = false;
             splitDragPending_ = false;
+            splitInteractiveResizeActive_ = false;
             vsyncClock_.clearActive(kVsyncSplitDrag);
             if (GetCapture() == hwnd) ReleaseCapture();
             endSplitDragCompositing(false);
@@ -2486,8 +2514,14 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (splitDragPending_ && std::abs(nextRatio - pendingSplitRatio_) < 1e-4 && nextPct == pendingSplitPct_) {
                 return 0;
             }
-            if (!canUseGpuSplitPresent() && !splitDragCompositing_) {
+            if (needsSplitDragCompositing() && !splitDragCompositing_) {
+                // Capture and cover frame 0 while existing preview GPU tiles are still warm,
+                // before entering interactiveResize mode.
                 beginSplitDragCompositing();
+            }
+            if (!splitInteractiveResizeActive_) {
+                splitInteractiveResizeActive_ = true;
+                beginInteractivePaneResize();
             }
             pendingSplitRatio_ = nextRatio;
             pendingSplitPct_ = nextPct;
@@ -2673,12 +2707,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (canDragSplit() && ptIn(splitHandleRect_, x, y)) {
             draggingSplit_ = true;
             splitDragPending_ = false;
+            splitInteractiveResizeActive_ = false;
             lastSplitDragQpc_ = 0;
             SetCapture(hwnd);
-            beginInteractivePaneResize();
-            if (!canUseGpuSplitPresent() && !splitDragCompositing_) {
-                beginSplitDragCompositing();
-            }
+            // Defer hiding child HWNDs / entering interactiveResize until actual drag motion
+            // begins in WM_MOUSEMOVE so a stationary click on the splitter never churns SwapChains or tiles.
             invalidateSplitHandle();
             return 0;
         }
@@ -2709,8 +2742,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (splitDragCompositing_) {
                 endSplitDragCompositing(true);
             }
-            if (!inSizeMove_) {
-                endInteractivePaneResize();
+            if (splitInteractiveResizeActive_) {
+                splitInteractiveResizeActive_ = false;
+                if (!inSizeMove_) {
+                    endInteractivePaneResize();
+                }
             }
             splitRatio_ = 0.5;
             settings_.splitPercent = 50;
@@ -2759,12 +2795,14 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (wasDraggingSplit) {
+            const bool didMoveSplit = splitDragPending_ || splitDragCompositing_ || splitInteractiveResizeActive_;
             flushPendingSplitDrag();
-            saveSettings(settings_);
-            if (!inSizeMove_) {
-                endInteractivePaneResize();
+            if (didMoveSplit) {
+                saveSettings(settings_);
             }
             if (splitDragCompositing_) {
+                // Reveal child SwapChains while interactiveResize is still active (fast direct
+                // viewport render, no blocking 512px tile rebuild), then settle tiles afterwards.
                 endSplitDragCompositing(true);
             } else {
                 invalidateSplitHandle();
@@ -2772,6 +2810,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     if (preview_ && IsWindowVisible(preview_)) previewView_.presentIfDirty();
                     if (editor_ && IsWindowVisible(editor_)) sciSend(SCI_WIN_PRESENT_NOW, 0, 0);
                     if (GetUpdateRect(window_, nullptr, FALSE) != FALSE) UpdateWindow(window_);
+                }
+            }
+            if (splitInteractiveResizeActive_) {
+                splitInteractiveResizeActive_ = false;
+                if (!inSizeMove_) {
+                    endInteractivePaneResize();
                 }
             }
             return 0;
@@ -2883,12 +2927,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 wakePaneScrollbar(pane, true);
             }
         }
-        if (draggingSplit_) {
+        if (draggingSplit_ || splitDragCompositing_ || splitInteractiveResizeActive_) {
+            const bool didMoveSplit = splitDragPending_ || splitDragCompositing_ || splitInteractiveResizeActive_;
             draggingSplit_ = false;
             flushPendingSplitDrag();
-            saveSettings(settings_);
-            if (!inSizeMove_) {
-                endInteractivePaneResize();
+            if (didMoveSplit) {
+                saveSettings(settings_);
             }
             if (splitDragCompositing_) {
                 endSplitDragCompositing(true);
@@ -2898,6 +2942,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     if (preview_ && IsWindowVisible(preview_)) previewView_.presentIfDirty();
                     if (editor_ && IsWindowVisible(editor_)) sciSend(SCI_WIN_PRESENT_NOW, 0, 0);
                     if (GetUpdateRect(window_, nullptr, FALSE) != FALSE) UpdateWindow(window_);
+                }
+            }
+            if (splitInteractiveResizeActive_) {
+                splitInteractiveResizeActive_ = false;
+                if (!inSizeMove_) {
+                    endInteractivePaneResize();
                 }
             }
         }
@@ -3496,6 +3546,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         draggingSplit_ = false;
         splitDragPending_ = false;
         splitDragCompositing_ = false;
+        splitInteractiveResizeActive_ = false;
         splitDragRestoreFocus_ = false;
         if (editor_ && editorSubclassInstalled_ && IsWindow(editor_)) {
             RemoveWindowSubclass(editor_, editorSubclassProc, kEditorPaintSubclassId);
@@ -5562,12 +5613,12 @@ void Application::flushPendingWindowResize() {
     layout();
 }
 
-bool Application::canUseGpuSplitPresent() const {
-    if (settings_.viewMode != ViewMode::Split) return false;
-    const bool previewOk = preview_ && IsWindow(preview_) && previewView_.isHardwareActive();
-    const bool editorOk = editor_ && IsWindow(editor_) &&
+bool Application::needsSplitDragCompositing() const {
+    const bool previewGpu = preview_ && IsWindow(preview_) && previewView_.isHardwareActive();
+    const bool editorGpu = editor_ && IsWindow(editor_) &&
         (sciSend(SCI_GETTECHNOLOGY, 0, 0) == SC_TECHNOLOGY_DIRECT_WRITE_1);
-    return previewOk && editorOk;
+    return shouldUseSplitDragCompositing(
+        settings_.viewMode, settings_.limitLineWidth, previewGpu, editorGpu, false);
 }
 
 void Application::beginInteractivePaneResize() {
@@ -5605,6 +5656,10 @@ void Application::beginSplitDragCompositing() {
     splitDragCompositing_ = true;
 
     presentMainFrameUnclipped(client);
+    ValidateRect(window_, nullptr);
+    // Win32/DWM: Wait for DWM to latch the newly painted parent GDI redirection bitmap before
+    // removing the child DXGI Flip-Model visuals, preventing a 1-frame black hole on first drag.
+    DwmFlush();
 
     HWND toHide[2]{};
     int count = 0;
@@ -5636,49 +5691,120 @@ void Application::beginSplitDragCompositing() {
     }
 }
 
-void Application::endSplitDragCompositing(bool restoreVisibility) {
-    if (!splitDragCompositing_) return;
-    splitDragCompositing_ = false;
-    const bool restoreFocus = splitDragRestoreFocus_;
-    splitDragRestoreFocus_ = false;
-    pageChildScratchBuf_.reset();
-
+void Application::revealWorkspacePanesAtomically(bool wantPreview, bool wantEditor, bool restoreEditorFocus) {
     if (!window_ || !IsWindow(window_)) return;
-    if (!restoreVisibility || settingsPageVisible_ || pageAnimActive_) return;
-
     const bool windowDrawable = IsWindowVisible(window_) && !IsIconic(window_);
-    const bool wantEditor = (settings_.viewMode != ViewMode::Preview) && editor_ && IsWindow(editor_);
-    const bool wantPreview = (settings_.viewMode != ViewMode::Editor) && preview_ && IsWindow(preview_);
 
-    auto revealPane = [this, windowDrawable](HWND pane, bool isPreview, bool wanted) {
-        if (!pane || !IsWindow(pane)) return;
-        if (!wanted) {
-            if ((GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE) != 0) {
-                SetWindowPos(pane, nullptr, 0, 0, 0, 0,
-                    SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-            }
-            return;
-        }
-        const bool alreadyVis = (GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE) != 0;
-        if (!alreadyVis) {
+    auto hideUnwanted = [](HWND pane, bool wanted) {
+        if (pane && IsWindow(pane) && !wanted && (GetWindowLongPtrW(pane, GWL_STYLE) & WS_VISIBLE) != 0) {
             SetWindowPos(pane, nullptr, 0, 0, 0, 0,
-                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-        }
-        if (windowDrawable) {
-            if (!paintAndVerifyPane(pane, isPreview)) {
-                InvalidateRect(pane, nullptr, FALSE);
-            }
-        } else {
-            InvalidateRect(pane, nullptr, FALSE);
+                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
         }
     };
+    hideUnwanted(preview_, wantPreview);
+    hideUnwanted(editor_, wantEditor);
 
-    revealPane(preview_, true, wantPreview);
-    revealPane(editor_, false, wantEditor);
+    const bool previewHidden = wantPreview && preview_ && IsWindow(preview_) &&
+        (GetWindowLongPtrW(preview_, GWL_STYLE) & WS_VISIBLE) == 0;
+    const bool editorHidden = wantEditor && editor_ && IsWindow(editor_) &&
+        (GetWindowLongPtrW(editor_, GWL_STYLE) & WS_VISIBLE) == 0;
 
-    if (restoreFocus && wantEditor && GetActiveWindow() == window_ && GetFocus() != editor_) {
+    // 1. Pre-resize and pre-present hidden DXGI Flip-Model SwapChains BEFORE SWP_SHOWWINDOW,
+    //    then DwmFlush() so DWM latches the exact-sized front buffers prior to reveal.
+    bool previewPrepared = false;
+    bool editorPrepared = false;
+    if (windowDrawable) {
+        if (previewHidden) {
+            previewPrepared = preparePaneForReveal(preview_, true);
+        }
+        if (editorHidden) {
+            editorPrepared = preparePaneForReveal(editor_, false);
+        }
+        if (previewPrepared || editorPrepared) {
+            DwmFlush();
+        }
+    }
+
+    // 2. Atomically reveal all hidden wanted panes in a single DeferWindowPos commit.
+    HWND toShow[2]{};
+    int showCount = 0;
+    if (previewHidden) toShow[showCount++] = preview_;
+    if (editorHidden) toShow[showCount++] = editor_;
+    if (showCount > 0) {
+        constexpr UINT kShowFlags = SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+        HDWP dwp = BeginDeferWindowPos(showCount);
+        if (dwp) {
+            for (int i = 0; i < showCount; ++i) {
+                dwp = DeferWindowPos(dwp, toShow[i], nullptr, 0, 0, 0, 0, kShowFlags);
+                if (!dwp) break;
+            }
+            if (!dwp || !EndDeferWindowPos(dwp)) {
+                for (int i = 0; i < showCount; ++i) {
+                    SetWindowPos(toShow[i], nullptr, 0, 0, 0, 0, kShowFlags);
+                }
+            }
+        } else {
+            for (int i = 0; i < showCount; ++i) {
+                SetWindowPos(toShow[i], nullptr, 0, 0, 0, 0, kShowFlags);
+            }
+        }
+    }
+
+    // 3. Re-present visible hardware SwapChains once (sub-ms, no ResizeBuffers) so DWM latches
+    //    the frame even on drivers that ignore Present1 while an HWND is hidden; fall back to
+    //    full paint for software panes and refresh NC HScroll under Acrylic.
+    if (windowDrawable) {
+        if (wantPreview && preview_ && IsWindow(preview_)) {
+            if (previewPrepared) {
+                previewView_.prepareForReveal();
+            } else if (!paintAndVerifyPane(preview_, true)) {
+                InvalidateRect(preview_, nullptr, FALSE);
+            }
+        }
+        if (wantEditor && editor_ && IsWindow(editor_)) {
+            if (editorPrepared) {
+                sciSend(SCI_WIN_PREPARE_REVEAL, 0, 0);
+                if ((GetWindowLongPtrW(editor_, GWL_STYLE) & WS_HSCROLL) != 0) {
+                    RedrawWindow(editor_, nullptr, nullptr, RDW_FRAME | RDW_UPDATENOW);
+                }
+            } else if (!paintAndVerifyPane(editor_, false)) {
+                InvalidateRect(editor_, nullptr, FALSE);
+            }
+        }
+    } else {
+        if (wantPreview && preview_ && IsWindow(preview_)) InvalidateRect(preview_, nullptr, FALSE);
+        if (wantEditor && editor_ && IsWindow(editor_)) InvalidateRect(editor_, nullptr, FALSE);
+    }
+
+    if (restoreEditorFocus && wantEditor && editor_ && IsWindow(editor_) &&
+        GetActiveWindow() == window_ && GetFocus() != editor_) {
         SetFocus(editor_);
     }
+}
+
+void Application::endSplitDragCompositing(bool restoreVisibility) {
+    if (!splitDragCompositing_) return;
+    const bool restoreFocus = splitDragRestoreFocus_;
+    splitDragRestoreFocus_ = false;
+
+    if (!window_ || !IsWindow(window_) || !restoreVisibility || settingsPageVisible_ || pageAnimActive_) {
+        splitDragCompositing_ = false;
+        pageChildScratchBuf_.reset();
+        return;
+    }
+
+    const bool windowDrawable = IsWindowVisible(window_) && !IsIconic(window_);
+    if (windowDrawable && !inMainPaint_ && GetUpdateRect(window_, nullptr, FALSE) != FALSE) {
+        UpdateWindow(window_);
+    }
+
+    const bool wantEditor = (settings_.viewMode != ViewMode::Preview) && editor_ && IsWindow(editor_);
+    const bool wantPreview = (settings_.viewMode != ViewMode::Editor) && preview_ && IsWindow(preview_);
+    revealWorkspacePanesAtomically(wantPreview, wantEditor, restoreFocus);
+
+    splitDragCompositing_ = false;
+    pageChildScratchBuf_.reset();
 
     if (workspaceCardRect_.right > workspaceCardRect_.left &&
         workspaceCardRect_.bottom > workspaceCardRect_.top) {
@@ -5722,6 +5848,7 @@ void Application::paintCompositedWorkspacePanes(HDC dc, const RECT& dirty) {
             const int pw = static_cast<int>(pr.right - pr.left);
             const int ph = static_cast<int>(pr.bottom - pr.top);
             previewView_.renderToDc(dc, pr.left, pr.top, pw, ph, acrylicBackdrop_);
+            makeClippedOpaque(pr);
             blittedAny = true;
         }
     }
@@ -13587,7 +13714,9 @@ void Application::captureChildIntoDc(HWND child, HDC refDc, HDC targetDc, const 
     SetBkColor(scratchDc, prevBk);
 
     if (child == editor_) {
+        const int savedDc = SaveDC(scratchDc);
         SendMessageW(child, WM_PRINT, reinterpret_cast<WPARAM>(scratchDc), PRF_NONCLIENT);
+        if (savedDc != 0) RestoreDC(scratchDc, savedDc);
     }
     SendMessageW(child, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(scratchDc), PRF_CLIENT);
 
@@ -13851,10 +13980,22 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
     return true;
 }
 
-// Win32: Temporarily strip WS_CLIPCHILDREN to paint frame 0 across the entire client area
-// before hiding child windows atomically, eliminating the 1-frame blank hole on transition start.
+// Win32: Render frame 0 offscreen while WS_CLIPCHILDREN remains intact, then temporarily
+// strip WS_CLIPCHILDREN only for the sub-millisecond BitBlt so child SendMessageW/readback
+// never runs unclipped and the parent GDI surface is fully covered prior to hiding children.
 void Application::presentMainFrameUnclipped(const RECT& client) {
     if (!window_ || client.right <= 0 || client.bottom <= 0) return;
+    HDC refDc = GetDC(window_);
+    if (!refDc) return;
+    HDC dc = mainBuffer_.beginOffscreen(refDc, client.right, client.bottom, client, acrylicBackdrop_, nullptr);
+    ReleaseDC(window_, refDc);
+    if (!dc) return;
+
+    inMainPaint_ = true;
+    paintMain(dc, client, client);
+    inMainPaint_ = false;
+    mainBuffer_.finish();
+
     const LONG_PTR prevStyle = GetWindowLongPtrW(window_, GWL_STYLE);
     const bool hadClipChildren = (prevStyle & WS_CLIPCHILDREN) != 0;
     if (hadClipChildren) {
@@ -13862,10 +14003,6 @@ void Application::presentMainFrameUnclipped(const RECT& client) {
     }
     HDC rawDc = GetDCEx(window_, nullptr, DCX_CACHE);
     if (rawDc) {
-        HDC dc = mainBuffer_.begin(rawDc, client.right, client.bottom, client, acrylicBackdrop_, nullptr);
-        inMainPaint_ = true;
-        paintMain(dc, client, client);
-        inMainPaint_ = false;
         mainBuffer_.present(rawDc, client, !acrylicBackdrop_);
         GdiFlush();
         ReleaseDC(window_, rawDc);
@@ -13998,13 +14135,7 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
             hideNoRedraw(settingsPage_);
             const bool showEditor = settings_.viewMode != ViewMode::Preview;
             const bool showPreview = settings_.viewMode != ViewMode::Editor;
-            if (showEditor) showChildSynced(editor_, true);
-            else hideNoRedraw(editor_);
-            if (showPreview) showChildSynced(preview_, false);
-            else hideNoRedraw(preview_);
-            if (showEditor && editor_ && GetActiveWindow() == window_) {
-                SetFocus(editor_);
-            }
+            revealWorkspacePanesAtomically(showPreview, showEditor, showEditor);
         }
         InvalidateRect(window_, nullptr, FALSE);
         if (!inMainPaint_ && !inVsyncStep_) {
@@ -14122,15 +14253,18 @@ void Application::showPage(bool settings, bool animate) {
     hideFontPopover();
     hideTabDropdown(false);
     hideTooltip();
-    if (draggingSplit_ || splitDragCompositing_) {
+    if (draggingSplit_ || splitDragCompositing_ || splitInteractiveResizeActive_) {
         draggingSplit_ = false;
         flushPendingSplitDrag();
         splitDragPending_ = false;
         vsyncClock_.clearActive(kVsyncSplitDrag);
         if (GetCapture() == window_) ReleaseCapture();
         endSplitDragCompositing(true);
-        if (!inSizeMove_) {
-            endInteractivePaneResize();
+        if (splitInteractiveResizeActive_) {
+            splitInteractiveResizeActive_ = false;
+            if (!inSizeMove_) {
+                endInteractivePaneResize();
+            }
         }
     }
     if (draggingTab_ || tabDragPending_ || pressedTabHit_.part != TabHitPart::None || middlePressTabIndex_ != -1) {
@@ -14245,8 +14379,9 @@ void Application::showPage(bool settings, bool animate) {
         startPageAnimation(settings ? 1.0 : 0.0);
         if (pageAnimActive_) {
             presentMainFrameUnclipped(client);
-            hideTransitionChildrenAtomically();
             ValidateRect(window_, nullptr);
+            DwmFlush();
+            hideTransitionChildrenAtomically();
             pageAnimLastQpc_ = qpcNow();
             if (navAnimActive_) navAnimLastQpc_ = pageAnimLastQpc_;
         } else {
@@ -14403,14 +14538,17 @@ void Application::setViewMode(ViewMode mode) {
     const bool modeChanged = (settings_.viewMode != mode);
     if (!wasSettings && !modeChanged) return;
     if (modeChanged) {
-        if (draggingSplit_ || splitDragPending_ || splitDragCompositing_) {
+        if (draggingSplit_ || splitDragPending_ || splitDragCompositing_ || splitInteractiveResizeActive_) {
             draggingSplit_ = false;
             splitDragPending_ = false;
             vsyncClock_.clearActive(kVsyncSplitDrag);
             if (GetCapture() == window_) ReleaseCapture();
             endSplitDragCompositing(false);
-            if (!inSizeMove_) {
-                endInteractivePaneResize();
+            if (splitInteractiveResizeActive_) {
+                splitInteractiveResizeActive_ = false;
+                if (!inSizeMove_) {
+                    endInteractivePaneResize();
+                }
             }
         }
         if (isDraggingAnyScrollbar()) {
@@ -15371,8 +15509,11 @@ void Application::handleCommand(UINT id) {
             if (splitDragCompositing_) {
                 endSplitDragCompositing(false);
             }
-            if (!inSizeMove_) {
-                endInteractivePaneResize();
+            if (splitInteractiveResizeActive_) {
+                splitInteractiveResizeActive_ = false;
+                if (!inSizeMove_) {
+                    endInteractivePaneResize();
+                }
             }
         }
         if (preview_) {

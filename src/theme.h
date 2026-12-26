@@ -124,6 +124,20 @@ inline constexpr PaneScrollGutterLayout computePaneScrollGutter(
     return PaneScrollGutterLayout{trackLeft, trackRight, paneRight - trackLeft};
 }
 
+// Invariant: Win32 cannot atomically present resized sibling child HWNDs (Scintilla +
+// Direct2D preview, whether software GDI or independent DXGI HWND SwapChains) alongside a
+// GDI-painted parent frame unless a single DirectComposition visual tree owns both the
+// parent chrome and child panes. Skipping parent-frame compositing during live split drag
+// causes torn/broken splitter lines and black strips on both sides of the divider.
+inline constexpr bool shouldUseSplitDragCompositing(
+    ViewMode viewMode, bool limitLineWidth, bool previewGpuSwapChain, bool editorGpuSwapChain,
+    bool parentOwnsDirectCompositionTree = false) {
+    (void)previewGpuSwapChain;
+    (void)editorGpuSwapChain;
+    if (viewMode != ViewMode::Split || limitLineWidth) return false;
+    return !parentOwnsDirectCompositionTree;
+}
+
 // ----------------------------------------------------------------------------
 // [SECTION:SETTINGS_AND_PALETTE] Accent Presets, AppSettings & MaterialPalette Models
 // ----------------------------------------------------------------------------
