@@ -38,6 +38,7 @@ struct LaunchRequest {
     std::vector<std::wstring> files;
     bool forceNewWindow = false;
     bool profileStartup = false;
+    bool profileFrames = false;
 };
 
 // Normalizes a raw UTF-16 path to an absolute path via GetFullPathNameW and optionally expands 8.3
@@ -45,7 +46,7 @@ struct LaunchRequest {
 std::wstring resolveLaunchFilePath(std::wstring_view rawPath, bool expandLongPath = true);
 
 // Parses CLI arguments (excluding argv[0]) into LaunchRequest; recognizes case-insensitive ASCII flags
-// `--new-window` and `--profile-startup`, and treats all arguments after `--` as file paths.
+// `--new-window`, `--profile-startup`, and `--profile-frames`, and treats all arguments after `--` as file paths.
 LaunchRequest parseLaunchArguments(
     const std::vector<std::wstring>& args,
     bool resolveFullPaths = true,

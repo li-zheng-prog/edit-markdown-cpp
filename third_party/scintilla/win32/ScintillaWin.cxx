@@ -59,6 +59,7 @@ using Microsoft::WRL::ComPtr;
 #if defined(USE_D2D)
 #include <d2d1_1.h>
 #include <d3d11_1.h>
+#include <dxgi1_2.h>
 #include <dwrite_1.h>
 #endif
 
@@ -127,6 +128,11 @@ constexpr UINT SC_WORK_IDLE = 5002;
 constexpr unsigned int SCI_WIN_SET_OPAQUE_ALPHA = WM_APP + 0x201;
 constexpr unsigned int SCI_WIN_INIT_DRAGDROP = WM_APP + 0x202;
 constexpr unsigned int SCI_WIN_TRIM_GRAPHICS = WM_APP + 0x203;
+constexpr unsigned int SCI_WIN_SET_EXTERNAL_SCROLL_PUMP = WM_APP + 0x204;
+constexpr unsigned int SCI_WIN_STEP_SMOOTH_SCROLL = WM_APP + 0x205;
+constexpr unsigned int SCI_WIN_PRESENT_NOW = WM_APP + 0x206;
+constexpr unsigned int SCI_WIN_SET_INTERACTIVE_RESIZE = WM_APP + 0x207;
+constexpr unsigned int WM_APP_EDITOR_SCROLL_WAKE = WM_APP + 21;
 
 constexpr int IndicatorInput = static_cast<int>(Scintilla::IndicatorNumbers::Ime);
 constexpr int IndicatorTarget = IndicatorInput + 1;
@@ -387,6 +393,27 @@ struct RenderTargets {
 	HwndRenderTarget pHwndRT;
 	DCRenderTarget pDCRT;
 	ComPtr<ID2D1DeviceContext> pDeviceContext;
+	ComPtr<ID2D1Bitmap1> pDirect2DBackBuffer;
+	ComPtr<ID2D1Bitmap1> pRetainedBitmap;
+	ComPtr<ID2D1Bitmap1> pScrollScratchBitmap;
+	ComPtr<ID2D1Bitmap1> pCpuReadStagingBitmap;
+	int swapChainW = 0;
+	int swapChainH = 0;
+	int retainedCapW = 0;
+	int retainedCapH = 0;
+	int retainedContentW = 0;
+	int retainedContentH = 0;
+	Sci::Position retainedScrollYPx = 0;
+	int retainedXOffset = 0;
+	int retainedWrapWidth = 0;
+	int retainedLineHeight = 0;
+	int retainedFixedColumnWidth = 0;
+	Sci::Line retainedLinesDisplayed = 0;
+	uint64_t retainedModSequence = 0;
+	int retainedStyleClock = 0;
+	Sci::Position pendingScrollShiftPx = 0;
+	bool retainedValid = false;
+	bool swapChainFlipModel = false;
 	bool valid = true;
 	[[nodiscard]] ID2D1RenderTarget *RenderTarget() const noexcept {
 		if (pHwndRT)
@@ -400,9 +427,44 @@ struct RenderTargets {
 	void Release() noexcept {
 		pHwndRT = nullptr;
 		pDCRT = nullptr;
+		if (pDeviceContext) {
+			pDeviceContext->SetTarget(nullptr);
+		}
+		pDirect2DBackBuffer = nullptr;
+		pRetainedBitmap = nullptr;
+		pScrollScratchBitmap = nullptr;
+		pCpuReadStagingBitmap = nullptr;
 		pDeviceContext = nullptr;
+		swapChainW = 0;
+		swapChainH = 0;
+		retainedCapW = 0;
+		retainedCapH = 0;
+		retainedContentW = 0;
+		retainedContentH = 0;
+		retainedScrollYPx = 0;
+		retainedXOffset = 0;
+		retainedWrapWidth = 0;
+		retainedLineHeight = 0;
+		retainedFixedColumnWidth = 0;
+		retainedLinesDisplayed = 0;
+		retainedModSequence = 0;
+		retainedStyleClock = 0;
+		pendingScrollShiftPx = 0;
+		retainedValid = false;
+		swapChainFlipModel = false;
 	}
 };
+
+constexpr int AlignUp64Sci(int v) noexcept {
+	return ((v + 63) / 64) * 64;
+}
+
+bool IsDeviceLostHrSci(HRESULT hr) noexcept {
+	return hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET) ||
+		hr == static_cast<HRESULT>(DXGI_ERROR_DEVICE_REMOVED) ||
+		hr == static_cast<HRESULT>(DXGI_ERROR_DEVICE_RESET) ||
+		hr == static_cast<HRESULT>(DXGI_ERROR_DEVICE_HUNG);
+}
 
 // These resources are device-dependent but not window-dependent
 struct DirectDevice {
@@ -468,11 +530,15 @@ class ScintillaWin :
 
 	bool smoothScrollActive = false;
 	bool smoothScrollFast = false;
+	bool externalScrollPump = false;
+	HWND externalScrollNotifyHwnd = nullptr;
 	double smoothScrollCurrentY = 0.0;
 	double smoothScrollTargetY = 0.0;
 	LARGE_INTEGER smoothScrollLastTick{};
 	LARGE_INTEGER qpcFreq{};
 	LONGLONG lastWheelQpc = 0;
+	LONGLONG smoothScrollLastStepQpc = 0;
+	double cachedMonitorHz = 0.0;
 
 	UINT dpi = USER_DEFAULT_SCREEN_DPI;
 	ReverseArrowCursor reverseArrowCursor;
@@ -512,6 +578,8 @@ class ScintillaWin :
 	// rendering parameters for current monitor
 	HMONITOR hCurrentMonitor;
 	std::shared_ptr<RenderingParams> renderingParams;
+	bool hardwareBackendDisabled = false;
+	int hwConsecutiveFailures = 0;
 #endif
 
 	HDC opaqueMemDc = {};
@@ -542,8 +610,17 @@ class ScintillaWin :
 	HRESULT SetBackBuffer(HWND hwnd, IDXGISwapChain1 *pSwapChain);
 	HRESULT CreateSwapChain(HWND hwnd);
 	void EnsureRenderTarget(HDC hdc);
+	void DropDeviceAndTarget() noexcept;
+	bool EnsureRetainedBitmap(int clientW, int clientH) noexcept;
+	bool EnsureScrollScratchBitmap() noexcept;
+	bool EnsureCpuReadStagingBitmap(int clientW, int clientH) noexcept;
+	bool PaintHardwareRetained(int clientW, int clientH, bool forceFull, bool& outDeviceLost) noexcept;
+	bool PaintHardwareToDc(HDC hdc) noexcept;
 #endif
 	void DropRenderTarget() noexcept;
+	void ScrollVerticalPixels(Sci::Position oldPx, Sci::Position newPx) override;
+	void OnFullRedraw() noexcept override;
+	void OnInvalidateStyleData() noexcept override;
 	HWND MainHWND() const noexcept;
 
 	static sptr_t DirectFunction(
@@ -606,6 +683,9 @@ class ScintillaWin :
 	void CancelSmoothVerticalScroll() noexcept override;
 	void SmoothScrollToPixel(Sci::Position targetYPx, bool fastResponse=false) override;
 	void SmoothScrollByDelta(double deltaYPx, bool touchpadLike);
+	double MonitorRefreshHz() noexcept;
+	void NotifyExternalScrollPump(bool active) noexcept;
+	bool StepSmoothVerticalScrollAt(LONGLONG nowQpcVal, bool allowUpdateWindow);
 	void StepSmoothVerticalScroll();
 	void SetMouseCapture(bool on) override;
 	bool HaveMouseCapture() override;
@@ -785,6 +865,8 @@ ScintillaWin::~ScintillaWin() {
 }
 
 void ScintillaWin::Finalise() {
+	externalScrollPump = false;
+	externalScrollNotifyHwnd = nullptr;
 	ScintillaBase::Finalise();
 	for (TickReason tr = TickReason::caret; tr <= TickReason::platform;
 		tr = static_cast<TickReason>(static_cast<int>(tr) + 1)) {
@@ -795,6 +877,12 @@ void ScintillaWin::Finalise() {
 		::KillTimer(MainHWND(), paintRetryTimerID);
 	}
 	DropRenderTarget();
+#if defined(USE_D2D)
+	device.Release();
+	if (renderingParams && renderingParams->layoutCache) {
+		ClearTextLayoutCache(renderingParams->layoutCache.get());
+	}
+#endif
 	ReleaseOpaqueDib();
 	if (dragDropRegistered && MainHWND()) {
 		::RevokeDragDrop(MainHWND());
@@ -838,10 +926,21 @@ bool ScintillaWin::UpdateRenderingParams(bool force) noexcept {
 			return false;
 		}
 	}
+	if (!renderingParams->layoutCache) {
+		try {
+			renderingParams->layoutCache = CreateTextLayoutCache();
+		} catch (const std::bad_alloc &) {
+			// Continue without cache
+		}
+	}
 	const HWND hRootWnd = ::GetAncestor(MainHWND(), GA_ROOT);
 	const HMONITOR monitor = Internal::MonitorFromWindowHandleScaling(hRootWnd);
 	if (!force && monitor == hCurrentMonitor && renderingParams->defaultRenderingParams) {
 		return false;
+	}
+
+	if (renderingParams->layoutCache) {
+		ClearTextLayoutCache(renderingParams->layoutCache.get());
 	}
 
 	ComPtr<IDWriteRenderingParams> upMrp;
@@ -916,6 +1015,9 @@ void ScintillaWin::CreateRenderTarget() {
 		}
 
 	} else if (technology == Technology::DirectWrite1) {
+		if (hardwareBackendDisabled || (rc.right <= rc.left) || (rc.bottom <= rc.top)) {
+			return;
+		}
 		HRESULT hr = Create3D();	// Need pDirect2DDevice
 		if (SUCCEEDED(hr)) {
 			hr = device.pDirect2DDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
@@ -923,10 +1025,13 @@ void ScintillaWin::CreateRenderTarget() {
 			if (FAILED(hr)) {
 				Platform::DebugPrintf("Failed CreateDeviceContext 0x%lx\n", hr);
 			} else {
+				targets.pDeviceContext->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+				targets.pDeviceContext->SetDpi(96.0f, 96.0f);
+				targets.pDeviceContext->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 				hr = CreateSwapChain(hw);
 				if (FAILED(hr)) {
 					Platform::DebugPrintf("Failed CreateSwapChain 0x%lx\n", hr);
-					targets.Release();
+					DropRenderTarget();
 				}
 			}
 		}
@@ -955,26 +1060,27 @@ void ScintillaWin::CreateRenderTarget() {
 
 HRESULT ScintillaWin::SetBackBuffer(HWND hwnd, IDXGISwapChain1 *pSwapChain) {
 	assert(targets.pDeviceContext);
+	const RECT rc = GetClientRect(hwnd);
+	const int clientW = static_cast<int>(rc.right - rc.left);
+	const int clientH = static_cast<int>(rc.bottom - rc.top);
 	// Back buffer as an IDXGISurface
 	ComPtr<IDXGISurface> dxgiBackBuffer;
 	HRESULT hr = pSwapChain->GetBuffer(0, IID_PPV_ARGS(dxgiBackBuffer.GetAddressOf()));
 	if (FAILED(hr))
 		return hr;
 
-	const FLOAT dpiX = static_cast<FLOAT>(DpiForWindow(hwnd));
-	const FLOAT dpiY = dpiX;
-
-	// Direct2D bitmap linked to Direct3D texture through DXGI back buffer
+	// Use 96 DPI + D2D1_UNIT_MODE_PIXELS so Direct2D matches Scintilla physical pixels 1:1 at any DPI.
 	const D2D1_BITMAP_PROPERTIES1 bitmapProperties =
 		D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-			D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpiX, dpiY);
-	ComPtr<ID2D1Bitmap1> pDirect2DBackBuffer;
-	hr = targets.pDeviceContext->CreateBitmapFromDxgiSurface(dxgiBackBuffer.Get(), &bitmapProperties, pDirect2DBackBuffer.GetAddressOf());
+			D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+	hr = targets.pDeviceContext->CreateBitmapFromDxgiSurface(
+		dxgiBackBuffer.Get(), &bitmapProperties, targets.pDirect2DBackBuffer.ReleaseAndGetAddressOf());
 	if (FAILED(hr))
 		return hr;
 
-	// Bitmap is render target
-	targets.pDeviceContext->SetTarget(pDirect2DBackBuffer.Get());
+	targets.pDeviceContext->SetTarget(nullptr);
+	targets.swapChainW = clientW;
+	targets.swapChainH = clientH;
 
 	return S_OK;
 }
@@ -985,7 +1091,12 @@ HRESULT ScintillaWin::CreateSwapChain(HWND hwnd) {
 	pDXGISwapChain = nullptr;
 	assert(device.pDXGIDevice);
 
-	// At each stage, place object in a unique_ptr to ensure release occurs
+	const RECT rc = GetClientRect(hwnd);
+	const int clientW = static_cast<int>(rc.right - rc.left);
+	const int clientH = static_cast<int>(rc.bottom - rc.top);
+	if (clientW <= 0 || clientH <= 0) {
+		return E_FAIL;
+	}
 
 	ComPtr<IDXGIAdapter> dxgiAdapter;
 	HRESULT hr = device.pDXGIDevice->GetAdapter(dxgiAdapter.GetAddressOf());
@@ -997,32 +1108,51 @@ HRESULT ScintillaWin::CreateSwapChain(HWND hwnd) {
 	if (FAILED(hr))
 		return hr;
 
-	DXGI_SWAP_CHAIN_DESC1 swapChainDesc{};
-	swapChainDesc.Width = 0;
-	swapChainDesc.Height = 0;
-	swapChainDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-	swapChainDesc.Stereo = false;
-	swapChainDesc.SampleDesc.Count = 1;
-	swapChainDesc.SampleDesc.Quality = 0;
-	swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-	swapChainDesc.BufferCount = 2;
-	swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
-	swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-	swapChainDesc.Flags = 0;
+	struct SwapCfg {
+		DXGI_SWAP_EFFECT effect;
+		DXGI_SCALING scaling;
+		bool flip;
+	};
+	static constexpr SwapCfg kCfgs[] = {
+		{ DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SCALING_NONE, true },
+		{ DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SCALING_STRETCH, true },
+		{ DXGI_SWAP_EFFECT_DISCARD, DXGI_SCALING_STRETCH, false },
+	};
 
-	// DXGI swap chain for window
 	ComPtr<IDXGISwapChain1> pSwapChain;
-	hr = dxgiFactory->CreateSwapChainForHwnd(device.pDirect3DDevice.Get(), hwnd, &swapChainDesc,
-		nullptr, nullptr, pSwapChain.GetAddressOf());
-	if (FAILED(hr))
-		return hr;
+	bool isFlipModel = false;
+	for (const SwapCfg &cfg : kCfgs) {
+		DXGI_SWAP_CHAIN_DESC1 swapChainDesc{};
+		swapChainDesc.Width = static_cast<UINT>(clientW);
+		swapChainDesc.Height = static_cast<UINT>(clientH);
+		swapChainDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+		swapChainDesc.Stereo = FALSE;
+		swapChainDesc.SampleDesc.Count = 1;
+		swapChainDesc.SampleDesc.Quality = 0;
+		swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		swapChainDesc.BufferCount = 2;
+		swapChainDesc.Scaling = cfg.scaling;
+		swapChainDesc.SwapEffect = cfg.effect;
+		swapChainDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+		swapChainDesc.Flags = 0;
+
+		hr = dxgiFactory->CreateSwapChainForHwnd(device.pDirect3DDevice.Get(), hwnd, &swapChainDesc,
+			nullptr, nullptr, pSwapChain.ReleaseAndGetAddressOf());
+		if (SUCCEEDED(hr) && pSwapChain) {
+			isFlipModel = cfg.flip;
+			break;
+		}
+	}
+	if (FAILED(hr) || !pSwapChain)
+		return FAILED(hr) ? hr : E_FAIL;
 
 	hr = SetBackBuffer(hwnd, pSwapChain.Get());
 	if (FAILED(hr))
 		return hr;
 
-	// All successful so export swap chain for later presentation 
+	// All successful so export swap chain for later presentation
 	pDXGISwapChain = std::move(pSwapChain);
+	targets.swapChainFlipModel = isFlipModel;
 	return S_OK;
 }
 
@@ -1062,6 +1192,421 @@ void ScintillaWin::EnsureRenderTarget(HDC hdc) {
 void ScintillaWin::DropRenderTarget() noexcept {
 #if defined(USE_D2D)
 	targets.Release();
+	pDXGISwapChain = nullptr;
+	if (renderingParams && renderingParams->layoutCache) {
+		ClearTextLayoutCache(renderingParams->layoutCache.get());
+	}
+#endif
+}
+
+#if defined(USE_D2D)
+void ScintillaWin::DropDeviceAndTarget() noexcept {
+	DropRenderTarget();
+	device.Release();
+}
+
+bool ScintillaWin::EnsureRetainedBitmap(int clientW, int clientH) noexcept {
+	if (!targets.pDeviceContext || clientW <= 0 || clientH <= 0) {
+		return false;
+	}
+	const bool oversized = !interactiveResize &&
+		((targets.retainedCapW > 512 && clientW * 3 < targets.retainedCapW * 2) ||
+		 (targets.retainedCapH > 512 && clientH * 3 < targets.retainedCapH * 2));
+	if (targets.pRetainedBitmap &&
+		clientW <= targets.retainedCapW && clientH <= targets.retainedCapH && !oversized) {
+		return true;
+	}
+
+	targets.pDeviceContext->SetTarget(nullptr);
+	targets.pRetainedBitmap = nullptr;
+	targets.pScrollScratchBitmap = nullptr;
+	targets.retainedValid = false;
+	targets.pendingScrollShiftPx = 0;
+
+	const int capW = std::max(64, AlignUp64Sci(clientW));
+	const int capH = std::max(64, AlignUp64Sci(clientH));
+	const D2D1_SIZE_U sz = D2D1::SizeU(static_cast<UINT32>(capW), static_cast<UINT32>(capH));
+	const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+		D2D1_BITMAP_OPTIONS_TARGET,
+		D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+		96.0f, 96.0f);
+	const HRESULT hr = targets.pDeviceContext->CreateBitmap(
+		sz, nullptr, 0, &props, targets.pRetainedBitmap.ReleaseAndGetAddressOf());
+	if (FAILED(hr) || !targets.pRetainedBitmap) {
+		targets.pRetainedBitmap = nullptr;
+		targets.retainedCapW = 0;
+		targets.retainedCapH = 0;
+		return false;
+	}
+	targets.retainedCapW = capW;
+	targets.retainedCapH = capH;
+	return true;
+}
+
+bool ScintillaWin::EnsureScrollScratchBitmap() noexcept {
+	if (!targets.pDeviceContext || targets.retainedCapW <= 0 || targets.retainedCapH <= 0) {
+		return false;
+	}
+	if (targets.pScrollScratchBitmap) {
+		const D2D1_SIZE_U curSz = targets.pScrollScratchBitmap->GetPixelSize();
+		if (static_cast<int>(curSz.width) == targets.retainedCapW &&
+			static_cast<int>(curSz.height) == targets.retainedCapH) {
+			return true;
+		}
+		targets.pScrollScratchBitmap = nullptr;
+	}
+	const D2D1_SIZE_U sz = D2D1::SizeU(
+		static_cast<UINT32>(targets.retainedCapW), static_cast<UINT32>(targets.retainedCapH));
+	const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+		D2D1_BITMAP_OPTIONS_TARGET,
+		D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+		96.0f, 96.0f);
+	const HRESULT hr = targets.pDeviceContext->CreateBitmap(
+		sz, nullptr, 0, &props, targets.pScrollScratchBitmap.ReleaseAndGetAddressOf());
+	if (FAILED(hr) || !targets.pScrollScratchBitmap) {
+		targets.pScrollScratchBitmap = nullptr;
+		return false;
+	}
+	return true;
+}
+
+bool ScintillaWin::EnsureCpuReadStagingBitmap(int clientW, int clientH) noexcept {
+	if (!targets.pDeviceContext || clientW <= 0 || clientH <= 0) {
+		return false;
+	}
+	if (targets.pCpuReadStagingBitmap) {
+		const D2D1_SIZE_U curSz = targets.pCpuReadStagingBitmap->GetPixelSize();
+		if (static_cast<int>(curSz.width) == clientW && static_cast<int>(curSz.height) == clientH) {
+			return true;
+		}
+		targets.pCpuReadStagingBitmap = nullptr;
+	}
+	const D2D1_SIZE_U sz = D2D1::SizeU(static_cast<UINT32>(clientW), static_cast<UINT32>(clientH));
+	const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+		D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+		D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+		96.0f, 96.0f);
+	const HRESULT hr = targets.pDeviceContext->CreateBitmap(
+		sz, nullptr, 0, &props, targets.pCpuReadStagingBitmap.ReleaseAndGetAddressOf());
+	if (FAILED(hr) || !targets.pCpuReadStagingBitmap) {
+		targets.pCpuReadStagingBitmap = nullptr;
+		return false;
+	}
+	return true;
+}
+
+bool ScintillaWin::PaintHardwareRetained(int clientW, int clientH, bool forceFull, bool& outDeviceLost) noexcept {
+	outDeviceLost = false;
+	if (!targets.pDeviceContext || clientW <= 0 || clientH <= 0) {
+		return false;
+	}
+	if (!EnsureRetainedBitmap(clientW, clientH)) {
+		return false;
+	}
+
+	const Sci::Position curScrollYPx = CurrentScrollPixelPos();
+	const int curStyleClock = pdoc->GetStyleClock();
+	const Sci::Line curLinesDisplayed = pcs->LinesDisplayed();
+
+	bool needFullPaint = forceFull || !targets.retainedValid ||
+		targets.retainedContentW != clientW ||
+		targets.retainedContentH != clientH ||
+		targets.retainedXOffset != xOffset ||
+		targets.retainedWrapWidth != wrapWidth ||
+		targets.retainedLineHeight != vs.lineHeight ||
+		targets.retainedFixedColumnWidth != vs.fixedColumnWidth ||
+		targets.retainedLinesDisplayed != curLinesDisplayed ||
+		targets.retainedModSequence != modSequence ||
+		targets.retainedStyleClock != curStyleClock;
+
+	PRectangle effectiveRcPaint = rcPaint;
+	effectiveRcPaint.left = std::clamp(effectiveRcPaint.left, 0.0, static_cast<XYPOSITION>(clientW));
+	effectiveRcPaint.top = std::clamp(effectiveRcPaint.top, 0.0, static_cast<XYPOSITION>(clientH));
+	effectiveRcPaint.right = std::clamp(effectiveRcPaint.right, 0.0, static_cast<XYPOSITION>(clientW));
+	effectiveRcPaint.bottom = std::clamp(effectiveRcPaint.bottom, 0.0, static_cast<XYPOSITION>(clientH));
+
+	if (!needFullPaint && targets.pendingScrollShiftPx != 0) {
+		const Sci::Position shift = targets.pendingScrollShiftPx;
+		targets.pendingScrollShiftPx = 0;
+		if (std::abs(shift) > 0 && std::abs(shift) < clientH &&
+			(targets.retainedScrollYPx - shift) == curScrollYPx &&
+			EnsureScrollScratchBitmap()) {
+			D2D1_RECT_U srcRect{};
+			D2D1_POINT_2U dstPt{};
+			const int pad = std::max(8, vs.lineOverlap + 4);
+			PRectangle stripRc;
+			if (shift < 0) {
+				const int up = static_cast<int>(-shift);
+				srcRect = D2D1::RectU(0, static_cast<UINT32>(up),
+					static_cast<UINT32>(clientW), static_cast<UINT32>(clientH));
+				dstPt = D2D1::Point2U(0, 0);
+				stripRc = PRectangle::FromInts(0, std::max(0, clientH - up - pad), clientW, clientH);
+			} else {
+				const int down = static_cast<int>(shift);
+				srcRect = D2D1::RectU(0, 0,
+					static_cast<UINT32>(clientW), static_cast<UINT32>(clientH - down));
+				dstPt = D2D1::Point2U(0, static_cast<UINT32>(down));
+				stripRc = PRectangle::FromInts(0, 0, clientW, std::min(clientH, down + pad));
+			}
+			targets.pDeviceContext->SetTarget(nullptr);
+			const HRESULT copyHr = targets.pScrollScratchBitmap->CopyFromBitmap(
+				&dstPt, targets.pRetainedBitmap.Get(), &srcRect);
+			if (FAILED(copyHr)) {
+				if (IsDeviceLostHrSci(copyHr)) {
+					outDeviceLost = true;
+					targets.retainedValid = false;
+					return false;
+				}
+				needFullPaint = true;
+			} else {
+				std::swap(targets.pRetainedBitmap, targets.pScrollScratchBitmap);
+				if (effectiveRcPaint.Empty()) {
+					effectiveRcPaint = stripRc;
+				} else {
+					effectiveRcPaint.left = std::min(effectiveRcPaint.left, stripRc.left);
+					effectiveRcPaint.top = std::min(effectiveRcPaint.top, stripRc.top);
+					effectiveRcPaint.right = std::max(effectiveRcPaint.right, stripRc.right);
+					effectiveRcPaint.bottom = std::max(effectiveRcPaint.bottom, stripRc.bottom);
+				}
+			}
+		} else {
+			needFullPaint = true;
+		}
+	} else {
+		targets.pendingScrollShiftPx = 0;
+		if (!needFullPaint && targets.retainedScrollYPx != curScrollYPx) {
+			needFullPaint = true;
+		}
+	}
+
+	if (needFullPaint) {
+		effectiveRcPaint = PRectangle::FromInts(0, 0, clientW, clientH);
+	}
+
+	if (!effectiveRcPaint.Empty()) {
+		targets.pDeviceContext->SetTarget(targets.pRetainedBitmap.Get());
+		AutoSurface surfaceWindow(targets.pDeviceContext.Get(), this);
+		if (!surfaceWindow) {
+			targets.pDeviceContext->SetTarget(nullptr);
+			return false;
+		}
+		SetRenderingParams(surfaceWindow);
+		const PRectangle savedRcPaint = rcPaint;
+		const bool savedPaintingAll = paintingAllText;
+		rcPaint = effectiveRcPaint;
+		if (effectiveRcPaint.left <= 0 && effectiveRcPaint.top <= 0 &&
+			effectiveRcPaint.right >= clientW && effectiveRcPaint.bottom >= clientH) {
+			paintingAllText = true;
+		}
+		targets.pDeviceContext->BeginDraw();
+		Paint(surfaceWindow, effectiveRcPaint);
+		surfaceWindow->Release();
+		const HRESULT endHr = targets.pDeviceContext->EndDraw();
+		targets.pDeviceContext->SetTarget(nullptr);
+		rcPaint = savedRcPaint;
+		paintingAllText = savedPaintingAll;
+
+		if (FAILED(endHr)) {
+			outDeviceLost = IsDeviceLostHrSci(endHr);
+			targets.retainedValid = false;
+			return false;
+		}
+		if (paintState == PaintState::abandoned) {
+			targets.retainedValid = false;
+			return false;
+		}
+	}
+
+	targets.retainedValid = true;
+	targets.retainedContentW = clientW;
+	targets.retainedContentH = clientH;
+	targets.retainedScrollYPx = CurrentScrollPixelPos();
+	targets.retainedXOffset = xOffset;
+	targets.retainedWrapWidth = wrapWidth;
+	targets.retainedLineHeight = vs.lineHeight;
+	targets.retainedFixedColumnWidth = vs.fixedColumnWidth;
+	targets.retainedLinesDisplayed = pcs->LinesDisplayed();
+	targets.retainedModSequence = modSequence;
+	targets.retainedStyleClock = pdoc->GetStyleClock();
+	return true;
+}
+
+bool ScintillaWin::PaintHardwareToDc(HDC hdc) noexcept {
+	if (!hdc) {
+		return false;
+	}
+	RefreshStyleData();
+	const RECT rcWindow = GetClientRect(MainHWND());
+	const int clientW = static_cast<int>(rcWindow.right - rcWindow.left);
+	const int clientH = static_cast<int>(rcWindow.bottom - rcWindow.top);
+	if (clientW <= 0 || clientH <= 0) {
+		return true;
+	}
+
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		EnsureRenderTarget(nullptr);
+		if (!targets.pDeviceContext || !pDXGISwapChain) {
+			break;
+		}
+		bool deviceLost = false;
+		const bool needFull = !targets.retainedValid ||
+			targets.retainedContentW != clientW || targets.retainedContentH != clientH;
+		if (!PaintHardwareRetained(clientW, clientH, needFull, deviceLost)) {
+			if (deviceLost && attempt == 0) {
+				DropDeviceAndTarget();
+				continue;
+			}
+			break;
+		}
+		if (!EnsureCpuReadStagingBitmap(clientW, clientH)) {
+			break;
+		}
+		const D2D1_POINT_2U dstPt{ 0, 0 };
+		const D2D1_RECT_U srcRect{ 0, 0, static_cast<UINT32>(clientW), static_cast<UINT32>(clientH) };
+		const HRESULT copyHr = targets.pCpuReadStagingBitmap->CopyFromBitmap(
+			&dstPt, targets.pRetainedBitmap.Get(), &srcRect);
+		if (FAILED(copyHr)) {
+			targets.pCpuReadStagingBitmap = nullptr;
+			if (IsDeviceLostHrSci(copyHr) && attempt == 0) {
+				DropDeviceAndTarget();
+				continue;
+			}
+			break;
+		}
+		D2D1_MAPPED_RECT mapped{};
+		const HRESULT mapHr = targets.pCpuReadStagingBitmap->Map(D2D1_MAP_OPTIONS_READ, &mapped);
+		if (FAILED(mapHr) || !mapped.bits) {
+			targets.pCpuReadStagingBitmap = nullptr;
+			break;
+		}
+		if (!EnsureOpaqueDib(hdc, clientW, clientH)) {
+			targets.pCpuReadStagingBitmap->Unmap();
+			break;
+		}
+		::GdiFlush();
+		const uint8_t *srcBytes = static_cast<const uint8_t *>(mapped.bits);
+		for (int y = 0; y < clientH; ++y) {
+			uint32_t *dstRow = opaqueBits + static_cast<size_t>(y) * static_cast<size_t>(opaqueW);
+			std::memcpy(dstRow, srcBytes + static_cast<size_t>(y) * static_cast<size_t>(mapped.pitch),
+				static_cast<size_t>(clientW) * 4u);
+		}
+		targets.pCpuReadStagingBitmap->Unmap();
+		if (requireOpaqueAlpha) {
+			MakeOpaqueRect(0, 0, clientW, clientH);
+		}
+		::BitBlt(hdc, 0, 0, clientW, clientH, opaqueMemDc, 0, 0, SRCCOPY);
+		return true;
+	}
+
+	// Software DCRenderTarget fallback when hardware readback is unavailable.
+	D2D1_RENDER_TARGET_PROPERTIES drtp{};
+	drtp.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+	drtp.usage = D2D1_RENDER_TARGET_USAGE_NONE;
+	drtp.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
+	drtp.dpiX = 96.f;
+	drtp.dpiY = 96.f;
+	drtp.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
+	DCRenderTarget tempDcRt;
+	if (FAILED(CreateDCRenderTarget(&drtp, tempDcRt)) || !tempDcRt) {
+		return false;
+	}
+	const bool useOpaque = requireOpaqueAlpha && EnsureOpaqueDib(hdc, clientW, clientH);
+	HDC drawDc = useOpaque ? opaqueMemDc : hdc;
+	const RECT rcBind{ 0, 0, clientW, clientH };
+	if (FAILED(tempDcRt->BindDC(drawDc, &rcBind))) {
+		return false;
+	}
+	DropGraphics();
+	AutoSurface surfaceWindow(tempDcRt.Get(), this);
+	if (!surfaceWindow) {
+		DropGraphics();
+		return false;
+	}
+	SetRenderingParams(surfaceWindow);
+	tempDcRt->BeginDraw();
+	Paint(surfaceWindow, PRectangle::FromInts(0, 0, clientW, clientH));
+	surfaceWindow->Release();
+	const HRESULT hr = tempDcRt->EndDraw();
+	DropGraphics();
+	if (FAILED(hr) || paintState == PaintState::abandoned) {
+		return false;
+	}
+	if (useOpaque) {
+		MakeOpaqueRect(0, 0, clientW, clientH);
+		::BitBlt(hdc, 0, 0, clientW, clientH, opaqueMemDc, 0, 0, SRCCOPY);
+	}
+	return true;
+}
+#endif
+
+void ScintillaWin::ScrollVerticalPixels(Sci::Position oldPx, Sci::Position newPx) {
+#if defined(USE_D2D)
+	const RECT clientRc = GetClientRect(MainHWND());
+	const int clientW = static_cast<int>(clientRc.right - clientRc.left);
+	const int clientH = static_cast<int>(clientRc.bottom - clientRc.top);
+	const Sci::Position stepDelta = oldPx - newPx;
+	const Sci::Position nextShift = targets.pendingScrollShiftPx + stepDelta;
+	const bool hasPriorNonScrollDirty =
+		(targets.pendingScrollShiftPx == 0) &&
+		(::GetUpdateRect(MainHWND(), nullptr, FALSE) != FALSE);
+
+	if ((technology == Technology::DirectWrite1) &&
+		targets.retainedValid &&
+		targets.pRetainedBitmap &&
+		targets.pDeviceContext &&
+		!hasPriorNonScrollDirty &&
+		clientW > 0 && clientH > 0 &&
+		clientW == targets.retainedContentW &&
+		clientH == targets.retainedContentH &&
+		xOffset == targets.retainedXOffset &&
+		wrapWidth == targets.retainedWrapWidth &&
+		vs.lineHeight == targets.retainedLineHeight &&
+		vs.fixedColumnWidth == targets.retainedFixedColumnWidth &&
+		pcs->LinesDisplayed() == targets.retainedLinesDisplayed &&
+		modSequence == targets.retainedModSequence &&
+		pdoc->GetStyleClock() == targets.retainedStyleClock &&
+		paintState == PaintState::notPainting &&
+		!redrawPendingText && !redrawPendingMargin &&
+		!HasMarginWindow() &&
+		vs.caretLine.frame == 0 &&
+		std::abs(nextShift) > 0 &&
+		std::abs(nextShift) < clientH &&
+		(targets.retainedScrollYPx - nextShift) == newPx) {
+
+		targets.pendingScrollShiftPx = nextShift;
+		const int pad = std::max(8, vs.lineOverlap + 4);
+		if (nextShift < 0) {
+			const int up = static_cast<int>(-nextShift);
+			const int y0 = std::max(0, clientH - up - pad);
+			wMain.InvalidateRectangle(PRectangle::FromInts(0, y0, clientW, clientH));
+		} else {
+			const int down = static_cast<int>(nextShift);
+			const int y1 = std::min(clientH, down + pad);
+			wMain.InvalidateRectangle(PRectangle::FromInts(0, 0, clientW, y1));
+		}
+		return;
+	}
+
+	targets.pendingScrollShiftPx = 0;
+	targets.retainedValid = false;
+#endif
+	Redraw();
+}
+
+void ScintillaWin::OnFullRedraw() noexcept {
+#if defined(USE_D2D)
+	targets.pendingScrollShiftPx = 0;
+	targets.retainedValid = false;
+#endif
+}
+
+void ScintillaWin::OnInvalidateStyleData() noexcept {
+#if defined(USE_D2D)
+	targets.pendingScrollShiftPx = 0;
+	targets.retainedValid = false;
+	if (renderingParams && renderingParams->layoutCache) {
+		ClearTextLayoutCache(renderingParams->layoutCache.get());
+	}
 #endif
 }
 
@@ -1311,6 +1856,109 @@ bool ScintillaWin::PaintDC(HDC hdc) {
 		// with committed resources by refreshing the style data first.
 		RefreshStyleData();
 
+		if (technology == Technology::DirectWrite1) {
+			const RECT rcWindow = GetClientRect(MainHWND());
+			const int clientW = static_cast<int>(rcWindow.right - rcWindow.left);
+			const int clientH = static_cast<int>(rcWindow.bottom - rcWindow.top);
+			if (clientW <= 0 || clientH <= 0) {
+				return true;
+			}
+			for (int attempt = 0; attempt < 2; ++attempt) {
+				EnsureRenderTarget(nullptr);
+				if (!targets.pDeviceContext || !pDXGISwapChain || !targets.pDirect2DBackBuffer) {
+					DropDeviceAndTarget();
+					if (attempt == 0 && !hardwareBackendDisabled) {
+						continue;
+					}
+					break;
+				}
+				if (targets.swapChainW != clientW || targets.swapChainH != clientH) {
+					targets.pDeviceContext->SetTarget(nullptr);
+					targets.pDirect2DBackBuffer = nullptr;
+					const HRESULT rhr = pDXGISwapChain->ResizeBuffers(
+						0, static_cast<UINT>(clientW), static_cast<UINT>(clientH), DXGI_FORMAT_UNKNOWN, 0);
+					if (FAILED(rhr) || FAILED(SetBackBuffer(MainHWND(), pDXGISwapChain.Get()))) {
+						DropDeviceAndTarget();
+						if (attempt == 0) {
+							continue;
+						}
+						break;
+					}
+				}
+				bool deviceLost = false;
+				if (!PaintHardwareRetained(clientW, clientH, false, deviceLost)) {
+					if (paintState == PaintState::abandoned) {
+						return false;
+					}
+					DropDeviceAndTarget();
+					if (deviceLost && attempt == 0) {
+						continue;
+					}
+					break;
+				}
+
+				const D2D1_POINT_2U dstPt{ 0, 0 };
+				const D2D1_RECT_U srcRect{ 0, 0, static_cast<UINT32>(clientW), static_cast<UINT32>(clientH) };
+				HRESULT copyHr = targets.pDirect2DBackBuffer->CopyFromBitmap(
+					&dstPt, targets.pRetainedBitmap.Get(), &srcRect);
+				if (FAILED(copyHr)) {
+					if (IsDeviceLostHrSci(copyHr)) {
+						DropDeviceAndTarget();
+						if (attempt == 0) {
+							continue;
+						}
+						break;
+					}
+					targets.pDeviceContext->SetTarget(targets.pDirect2DBackBuffer.Get());
+					targets.pDeviceContext->BeginDraw();
+					const D2D1_RECT_F fullF = D2D1::RectF(
+						0.0f, 0.0f, static_cast<FLOAT>(clientW), static_cast<FLOAT>(clientH));
+					targets.pDeviceContext->DrawBitmap(targets.pRetainedBitmap.Get(), &fullF, 1.0f,
+						D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &fullF);
+					copyHr = targets.pDeviceContext->EndDraw();
+					targets.pDeviceContext->SetTarget(nullptr);
+					if (FAILED(copyHr)) {
+						DropDeviceAndTarget();
+						if (IsDeviceLostHrSci(copyHr) && attempt == 0) {
+							continue;
+						}
+						break;
+					}
+				}
+
+				const DXGI_PRESENT_PARAMETERS parameters{};
+				const UINT syncInterval = externalScrollPump ? 0u : 1u;
+				const HRESULT hrPresent = pDXGISwapChain->Present1(syncInterval, 0, &parameters);
+				if (FAILED(hrPresent)) {
+					const bool lost = IsDeviceLostHrSci(hrPresent);
+					DropDeviceAndTarget();
+					if (lost && attempt == 0) {
+						continue;
+					}
+					break;
+				}
+
+				hwConsecutiveFailures = 0;
+				return true;
+			}
+
+			++hwConsecutiveFailures;
+			if (hwConsecutiveFailures >= 3) {
+				hardwareBackendDisabled = true;
+				DropDeviceAndTarget();
+				if (LoadD2D()) {
+					technology = Technology::DirectWriteDC;
+					view.bufferedDraw = false;
+				} else {
+					technology = Technology::Default;
+					view.bufferedDraw = true;
+				}
+				DropGraphics();
+				InvalidateStyleRedraw();
+			}
+			return false;
+		}
+
 		if (technology == Technology::DirectWriteDC) {
 			const RECT rcWindow = GetClientRect(MainHWND());
 			if ((rcWindow.right <= rcWindow.left) || (rcWindow.bottom <= rcWindow.top)) {
@@ -1335,14 +1983,6 @@ bool ScintillaWin::PaintDC(HDC hdc) {
 		if (FAILED(hr)) {
 			DropRenderTarget();
 			return false;
-		}
-		if ((technology == Technology::DirectWrite1) && pDXGISwapChain) {
-			const DXGI_PRESENT_PARAMETERS parameters{};
-			const HRESULT hrPresent = pDXGISwapChain->Present1(1, 0, &parameters);
-			if (FAILED(hrPresent)) {
-				DropRenderTarget();
-				return false;
-			}
 		}
 #endif
 	}
@@ -1454,7 +2094,9 @@ sptr_t ScintillaWin::WndPaint() {
 	const int clientW = static_cast<int>(clientRc.right - clientRc.left);
 	const int clientH = static_cast<int>(clientRc.bottom - clientRc.top);
 	const bool paintHasArea = (ps.rcPaint.right > ps.rcPaint.left) && (ps.rcPaint.bottom > ps.rcPaint.top);
-	if (requireOpaqueAlpha && paintHasArea && clientW > 0 && clientH > 0 &&
+	const bool needGdiOpaqueFix = requireOpaqueAlpha &&
+		(technology == Technology::Default || technology == Technology::DirectWriteDC);
+	if (needGdiOpaqueFix && paintHasArea && clientW > 0 && clientH > 0 &&
 		EnsureOpaqueDib(ps.hdc, clientW, clientH)) {
 		if (!PaintDC(opaqueMemDc)) {
 			paintState = PaintState::abandoned;
@@ -2020,7 +2662,14 @@ PRectangle ScintillaWin::GetClientRectangle() const {
 void ScintillaWin::SizeWindow() {
 	rectangleClient = wMain.GetClientPosition();
 #if defined(USE_D2D)
-	HRESULT hrResize = E_FAIL;
+	const int clientW = static_cast<int>(rectangleClient.Width());
+	const int clientH = static_cast<int>(rectangleClient.Height());
+	if ((technology == Technology::DirectWrite1) &&
+		(clientW != targets.retainedContentW || clientH != targets.retainedContentH)) {
+		targets.pendingScrollShiftPx = 0;
+		targets.retainedValid = false;
+	}
+	HRESULT hrResize = S_OK;
 	if (((technology == Technology::DirectWrite) || (technology == Technology::DirectWriteRetain)) && targets.pHwndRT) {
 		// May be able to just resize the HWND render target
 		const int scaleFactor = GetFirstIntegralMultipleDeviceScaleFactor();
@@ -2032,12 +2681,17 @@ void ScintillaWin::SizeWindow() {
 	}
 	if ((technology == Technology::DirectWrite1) && pDXGISwapChain && targets.pDeviceContext &&
 		(paintState == PaintState::notPainting)) {
-		targets.pDeviceContext->SetTarget(NULL);	// ResizeBuffers fails if bitmap still owned by swap chain
-		hrResize = pDXGISwapChain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
-		if (SUCCEEDED(hrResize)) {
-			hrResize = SetBackBuffer(MainHWND(), pDXGISwapChain.Get());
-		} else {
-			Platform::DebugPrintf("Failed ResizeBuffers 0x%lx\n", hrResize);
+		if (clientW > 0 && clientH > 0 &&
+			(clientW != targets.swapChainW || clientH != targets.swapChainH)) {
+			targets.pDeviceContext->SetTarget(NULL);	// ResizeBuffers fails if bitmap still owned by swap chain
+			targets.pDirect2DBackBuffer = nullptr;
+			hrResize = pDXGISwapChain->ResizeBuffers(
+				0, static_cast<UINT>(clientW), static_cast<UINT>(clientH), DXGI_FORMAT_UNKNOWN, 0);
+			if (SUCCEEDED(hrResize)) {
+				hrResize = SetBackBuffer(MainHWND(), pDXGISwapChain.Get());
+			} else {
+				Platform::DebugPrintf("Failed ResizeBuffers 0x%lx\n", hrResize);
+			}
 		}
 	}
 	if ((technology == Technology::DirectWriteDC) && targets.pDCRT) {
@@ -2477,12 +3131,17 @@ sptr_t ScintillaWin::SciMessage(Message iMessage, uptr_t wParam, sptr_t lParam) 
 #endif
 
 	case Message::SetTechnology:
-		if (const Technology technologyNew = static_cast<Technology>(wParam);
+		if (Technology technologyNew = static_cast<Technology>(wParam);
 			(technologyNew == Technology::Default) ||
 			(technologyNew == Technology::DirectWriteRetain) ||
 			(technologyNew == Technology::DirectWriteDC) ||
 			(technologyNew == Technology::DirectWrite) ||
 			(technologyNew == Technology::DirectWrite1)) {
+#if defined(USE_D2D)
+			if ((technologyNew == Technology::DirectWrite1) && hardwareBackendDisabled) {
+				technologyNew = Technology::DirectWriteDC;
+			}
+#endif
 			if (technology != technologyNew) {
 				if (technologyNew > Technology::Default) {
 #if defined(USE_D2D)
@@ -2553,11 +3212,55 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 
 		case SCI_WIN_TRIM_GRAPHICS:
 			ReleaseOpaqueDib();
+#if defined(USE_D2D)
+			targets.pCpuReadStagingBitmap = nullptr;
+			targets.pScrollScratchBitmap = nullptr;
+			if (renderingParams && renderingParams->layoutCache) {
+				ClearTextLayoutCache(renderingParams->layoutCache.get());
+			}
+#endif
 			if (wParam != 0) {
 				DropRenderTarget();
 				DropGraphics();
 			}
 			return 0;
+
+		case SCI_WIN_SET_EXTERNAL_SCROLL_PUMP: {
+			const bool enable = (wParam != 0);
+			externalScrollPump = enable;
+			externalScrollNotifyHwnd = enable ? reinterpret_cast<HWND>(lParam) : nullptr;
+			if (enable) {
+				FineTickerCancel(TickReason::platform);
+			}
+			return 0;
+		}
+
+		case SCI_WIN_STEP_SMOOTH_SCROLL:
+			if (!smoothScrollActive) {
+				return 0;
+			}
+			return StepSmoothVerticalScrollAt(static_cast<LONGLONG>(wParam), false) ? 1 : 0;
+
+		case SCI_WIN_PRESENT_NOW:
+			if (IsVisible() && ::GetUpdateRect(MainHWND(), nullptr, FALSE) != FALSE) {
+				::UpdateWindow(MainHWND());
+			}
+			return 0;
+
+		case SCI_WIN_SET_INTERACTIVE_RESIZE: {
+			const bool nextInteractive = (wParam != 0);
+			if (interactiveResize != nextInteractive) {
+				interactiveResize = nextInteractive;
+				if (!interactiveResize && Wrapping() && wrapPending.NeedsWrap()) {
+					SetIdle(true);
+				}
+			}
+			return 0;
+		}
+
+		case WM_DISPLAYCHANGE:
+			cachedMonitorHz = 0.0;
+			return ::DefWindowProc(MainHWND(), msg, wParam, lParam);
 
 		case WM_SHOWWINDOW:
 			if (wParam == FALSE) {
@@ -2684,15 +3387,31 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 
 		case WM_DPICHANGED:
 			dpi = HIWORD(wParam);
+			cachedMonitorHz = 0.0;
 			reverseArrowCursor.Invalidate();
+#if defined(USE_D2D)
+			if (technology != Technology::Default) {
+				UpdateRenderingParams(true);
+			}
+			targets.pendingScrollShiftPx = 0;
+			targets.retainedValid = false;
+#endif
 			InvalidateStyleRedraw();
 			break;
 
 		case WM_DPICHANGED_AFTERPARENT: {
 				const UINT dpiNow = DpiForWindow(wMain.GetID());
+				cachedMonitorHz = 0.0;
 				if (dpi != dpiNow) {
 					dpi = dpiNow;
 					reverseArrowCursor.Invalidate();
+#if defined(USE_D2D)
+					if (technology != Technology::Default) {
+						UpdateRenderingParams(true);
+					}
+					targets.pendingScrollShiftPx = 0;
+					targets.retainedValid = false;
+#endif
 					InvalidateStyleRedraw();
 				}
 			}
@@ -2721,6 +3440,9 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		// Also moves time out to here so profile doesn't count lots of empty message calls.
 
 		case WM_MOVE:
+			cachedMonitorHz = 0.0;
+			return ::DefWindowProc(MainHWND(), msg, wParam, lParam);
+
 		case WM_MOUSEACTIVATE:
 		case WM_NCHITTEST:
 		case WM_NCCALCSIZE:
@@ -2861,7 +3583,35 @@ Sci::Line ScintillaWin::TargetTopLine() const noexcept {
 		static_cast<Sci::Line>(std::llround(smoothScrollTargetY) / lh), 0, MaxScrollPos());
 }
 
+double ScintillaWin::MonitorRefreshHz() noexcept {
+	if (cachedMonitorHz >= 30.0) {
+		return cachedMonitorHz;
+	}
+	double hz = 60.0;
+	if (MainHWND()) {
+		HMONITOR mon = ::MonitorFromWindow(MainHWND(), MONITOR_DEFAULTTONEAREST);
+		MONITORINFOEXW mi{};
+		mi.cbSize = sizeof(mi);
+		DEVMODEW dm{};
+		dm.dmSize = sizeof(dm);
+		if (mon && ::GetMonitorInfoW(mon, &mi) &&
+			::EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+			dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 500) {
+			hz = static_cast<double>(dm.dmDisplayFrequency);
+		}
+	}
+	cachedMonitorHz = std::clamp(hz, 30.0, 500.0);
+	return cachedMonitorHz;
+}
+
+void ScintillaWin::NotifyExternalScrollPump(bool active) noexcept {
+	if (externalScrollPump && externalScrollNotifyHwnd && ::IsWindow(externalScrollNotifyHwnd)) {
+		::SendMessageW(externalScrollNotifyHwnd, WM_APP_EDITOR_SCROLL_WAKE, active ? 1 : 0, 0);
+	}
+}
+
 void ScintillaWin::CancelSmoothVerticalScroll() noexcept {
+	const bool wasActive = smoothScrollActive;
 	if (smoothScrollActive) {
 		smoothScrollActive = false;
 		smoothScrollFast = false;
@@ -2869,6 +3619,9 @@ void ScintillaWin::CancelSmoothVerticalScroll() noexcept {
 	}
 	smoothScrollCurrentY = static_cast<double>(CurrentScrollPixelPos());
 	smoothScrollTargetY = smoothScrollCurrentY;
+	if (wasActive && externalScrollPump) {
+		NotifyExternalScrollPump(false);
+	}
 }
 
 void ScintillaWin::SmoothScrollToPixel(Sci::Position targetYPx, bool fastResponse) {
@@ -2889,12 +3642,36 @@ void ScintillaWin::SmoothScrollToPixel(Sci::Position targetYPx, bool fastRespons
 		CancelSmoothVerticalScroll();
 		SetVerticalPixelPos(static_cast<Sci::Position>(std::llround(clampedTarget)), true);
 		NotifyUpdateUI();
+		if (externalScrollPump) {
+			NotifyExternalScrollPump(false);
+		}
 		return;
 	}
 	if (!smoothScrollActive) {
 		smoothScrollActive = true;
-		::QueryPerformanceCounter(&smoothScrollLastTick);
-		FineTickerStart(TickReason::platform, 8, 0);
+		if (externalScrollPump) {
+			const double framePeriod = 1.0 / MonitorRefreshHz();
+			LARGE_INTEGER nowQpc{};
+			::QueryPerformanceCounter(&nowQpc);
+			double sinceStepSec = framePeriod;
+			if (qpcFreq.QuadPart > 0 && smoothScrollLastStepQpc > 0 && nowQpc.QuadPart >= smoothScrollLastStepQpc) {
+				sinceStepSec = static_cast<double>(nowQpc.QuadPart - smoothScrollLastStepQpc) /
+					static_cast<double>(qpcFreq.QuadPart);
+			}
+			if (sinceStepSec > 0.5 * framePeriod && qpcFreq.QuadPart > 0) {
+				const double initDt = std::clamp(sinceStepSec, 0.002, framePeriod);
+				const LONGLONG deltaTicks = std::max<LONGLONG>(
+					1, static_cast<LONGLONG>(std::llround(initDt * static_cast<double>(qpcFreq.QuadPart))));
+				smoothScrollLastTick.QuadPart = nowQpc.QuadPart - deltaTicks;
+				StepSmoothVerticalScrollAt(nowQpc.QuadPart, false);
+			} else {
+				smoothScrollLastTick = nowQpc;
+			}
+			NotifyExternalScrollPump(smoothScrollActive);
+		} else {
+			::QueryPerformanceCounter(&smoothScrollLastTick);
+			FineTickerStart(TickReason::platform, 8, 0);
+		}
 	}
 }
 
@@ -2917,17 +3694,23 @@ void ScintillaWin::SmoothScrollByDelta(double deltaYPx, bool touchpadLike) {
 	SmoothScrollToPixel(static_cast<Sci::Position>(std::llround(nextTarget)), touchpadLike);
 }
 
-void ScintillaWin::StepSmoothVerticalScroll() {
+bool ScintillaWin::StepSmoothVerticalScrollAt(LONGLONG nowQpcVal, bool allowUpdateWindow) {
 	if (!smoothScrollActive) {
-		FineTickerCancel(TickReason::platform);
-		return;
+		if (!externalScrollPump) {
+			FineTickerCancel(TickReason::platform);
+		}
+		return false;
 	}
 	RefreshStyleData();
 	const double maxPx = static_cast<double>(MaxScrollPixelPos());
 	smoothScrollTargetY = std::clamp(smoothScrollTargetY, 0.0, maxPx);
 
 	LARGE_INTEGER now{};
-	::QueryPerformanceCounter(&now);
+	if (nowQpcVal > 0) {
+		now.QuadPart = nowQpcVal;
+	} else {
+		::QueryPerformanceCounter(&now);
+	}
 	double dt = 0.016;
 	if (qpcFreq.QuadPart > 0 && smoothScrollLastTick.QuadPart > 0) {
 		dt = static_cast<double>(now.QuadPart - smoothScrollLastTick.QuadPart) /
@@ -2935,6 +3718,7 @@ void ScintillaWin::StepSmoothVerticalScroll() {
 		dt = std::clamp(dt, 0.001, 0.050);
 	}
 	smoothScrollLastTick = now;
+	smoothScrollLastStepQpc = now.QuadPart;
 
 	const double diff = smoothScrollTargetY - smoothScrollCurrentY;
 	if (std::abs(diff) <= 0.6) {
@@ -2944,8 +3728,10 @@ void ScintillaWin::StepSmoothVerticalScroll() {
 		FineTickerCancel(TickReason::platform);
 		SetVerticalPixelPos(static_cast<Sci::Position>(std::llround(smoothScrollTargetY)), true);
 		NotifyUpdateUI();
-		::UpdateWindow(MainHWND());
-		return;
+		if (allowUpdateWindow) {
+			::UpdateWindow(MainHWND());
+		}
+		return false;
 	}
 
 	const double lambda = smoothScrollFast ? 44.0 : 25.0;
@@ -2967,7 +3753,14 @@ void ScintillaWin::StepSmoothVerticalScroll() {
 		SetVerticalPixelPos(static_cast<Sci::Position>(std::llround(smoothScrollCurrentY)), true);
 	}
 	NotifyUpdateUI();
-	::UpdateWindow(MainHWND());
+	if (allowUpdateWindow) {
+		::UpdateWindow(MainHWND());
+	}
+	return smoothScrollActive;
+}
+
+void ScintillaWin::StepSmoothVerticalScroll() {
+	StepSmoothVerticalScrollAt(0, !externalScrollPump);
 }
 
 
@@ -4027,7 +4820,11 @@ void ScintillaWin::ScrollMessage(WPARAM wParam) {
 		CancelSmoothVerticalScroll();
 		SetVerticalPixelPos(sci.nTrackPos, true);
 		NotifyUpdateUI();
-		::UpdateWindow(MainHWND());
+		if (externalScrollPump) {
+			NotifyExternalScrollPump(false);
+		} else {
+			::UpdateWindow(MainHWND());
+		}
 		break;
 	default:
 		break;
@@ -4096,7 +4893,16 @@ bool ScintillaWin::FullPaintDC(HDC hdc) {
 	rcPaint = GetClientRectangle();
 	paintingAllText = true;
 	bool painted = false;
-	if (requireOpaqueAlpha && hdc) {
+#if defined(USE_D2D)
+	if ((technology == Technology::DirectWrite1) && hdc) {
+		painted = PaintHardwareToDc(hdc) && (paintState != PaintState::abandoned);
+		paintState = PaintState::notPainting;
+		return painted;
+	}
+#endif
+	const bool needGdiOpaqueFix = requireOpaqueAlpha && hdc &&
+		(technology == Technology::Default || technology == Technology::DirectWriteDC);
+	if (needGdiOpaqueFix) {
 		const RECT clientRc = GetClientRect(MainHWND());
 		const int clientW = static_cast<int>(clientRc.right - clientRc.left);
 		const int clientH = static_cast<int>(clientRc.bottom - clientRc.top);

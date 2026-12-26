@@ -84,10 +84,16 @@ extern HRESULT CreateD3D(D3D11Device &device) noexcept;
 
 using WriteRenderingParams = ComPtr<IDWriteRenderingParams1>;
 
+struct TextLayoutCache;
+
 struct RenderingParams {
 	WriteRenderingParams defaultRenderingParams;
 	WriteRenderingParams customRenderingParams;
+	std::shared_ptr<TextLayoutCache> layoutCache;
 };
+
+std::shared_ptr<TextLayoutCache> CreateTextLayoutCache();
+void ClearTextLayoutCache(TextLayoutCache *cache) noexcept;
 
 struct ISetRenderingParams {
 	virtual void SetRenderingParams(std::shared_ptr<RenderingParams> renderingParams_) = 0;

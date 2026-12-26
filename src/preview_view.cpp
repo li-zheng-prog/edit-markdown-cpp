@@ -3,19 +3,19 @@
 // @module  render.preview_view
 // @layer   Render
 // @brief   Direct2D/DirectWrite Markdown preview renderer, interactive diagrams, and PDF exporter.
-// @deps    preview_view.h, document.h, dx_loader.h, flowchart.h, markdown.h, math_ast.h,
-//          math_render.h, mindmap.h, pixel_draw.h, syntax.h, md4c, Win32, Direct2D, DirectWrite,
-//          D3D11/DXGI, WIC, PrintDocumentPackageTarget, STL
+// @deps    preview_view.h, com_ptr.h, document.h, dx_loader.h, flowchart.h, markdown.h, math_ast.h,
+//          math_render.h, mindmap.h, pixel_draw.h, syntax.h, md4c, Win32, Direct2D 1.1, DirectWrite,
+//          D3D11/DXGI 1.2, WIC, PrintDocumentPackageTarget, STL
 // @exports ParsedMarkdownDoc, parseMarkdownDocument, MarkdownPreview, exportMarkdownToPdf
 // @index
-//   [SECTION:COM_D2D_HELPERS] ComPtr, D2D geometry, color, and continuous-corner helpers
+//   [SECTION:COM_D2D_HELPERS] D2D geometry, color, and continuous-corner helpers
 //   [SECTION:TEXT_ENCODING_AND_PREPROCESS] UTF-16/HTML entity decoding, Obsidian syntax, clipboard
 //   [SECTION:DIB_BACKBUFFER] 32-bit BGRA DIB backbuffer with SSE2 opaque alpha fixup
 //   [SECTION:DWRITE_INLINE_AND_RENDERER] Custom DirectWrite effects, inline objects, text renderer
 //   [SECTION:MARKDOWN_AST_MODELS] Internal Markdown block/inline/table AST and parser state
 //   [SECTION:MD4C_PARSER_AND_POSTPROCESS] md4c callbacks, inline HTML, callouts, blank spacers
 //   [SECTION:LAYOUT_AND_VISUAL_MODELS] LaidOutTextBox, PreparedBlock, VisualItem, diagram states
-//   [SECTION:IMPL_STATE_AND_D2D_RESOURCES] Impl state, D2D/DWrite factory lifecycle, resource pools
+//   [SECTION:IMPL_STATE_AND_D2D_RESOURCES] Impl state, D2D/DWrite/D3D11 factory & swapchain lifecycle
 //   [SECTION:DWRITE_TEXT_LAYOUT_AND_EVICTION] Pooled TextFormat, layout builders, offscreen eviction
 //   [SECTION:BLOCK_PREBUILD_PIPELINE] Width-independent block prebuild (rebuildBlocks)
 //   [SECTION:MINDMAP_LAYOUT_AND_INTERACTION] Mindmap sizing, layout/geometry cache, pan/zoom/hit-test
@@ -25,19 +25,20 @@
 //   [SECTION:HIT_TEST_AND_SELECTION] Copy-button/text hit-testing, selection overlays, clipboard export
 //   [SECTION:SPAN_AND_MINDMAP_PAINTING] Wrapped span backdrops, dot-grid brush, mindmap card painting
 //   [SECTION:FLOWCHART_CARD_PAINTING] Flowchart card painting (subgraphs, edges, shapes)
-//   [SECTION:VISUAL_RENDER_AND_BACKBUFFER_PAINT] Visible visual dispatch, device recovery, paintToDc
+//   [SECTION:VISUAL_RENDER_AND_BACKBUFFER_PAINT] Tile cache, hardware Present1, device recovery, paintToDc
 //   [SECTION:WIN32_WNDPROC_AND_INPUT] Win32 message loop, input handling, content apply, wndProc
 //   [SECTION:PUBLIC_PREVIEW_API] ParsedMarkdownDoc and MarkdownPreview public facade methods
 //   [SECTION:PDF_PRINT_INFRASTRUCTURE] Print package status sink, scoped DLL loader, atomic rename
 //   [SECTION:PDF_PAGINATION_AND_VECTOR_EXPORT] Multi-pass PDF pagination and D2D PrintControl export
 //   [SECTION:PDF_RASTER_FALLBACK_AND_ENTRY] WIC JPEG encoder, 192-DPI PDF 1.4 writer, export entry
 // @invariants
-//   - Software ID2D1DCRenderTarget runs at 96x96 DPI so 1 D2D unit equals 1 physical pixel;
+//   - Both hardware ID2D1DeviceContext (with DXGI Flip-Model SwapChain + 512px GPU tile cache) and
+//     software ID2D1DCRenderTarget run at 96x96 DPI so 1 D2D unit equals 1 physical pixel;
 //     all layout coordinates are pre-scaled by (currentDpi() / 96.0f).
 //   - Two-stage layout pipeline: rebuildBlocks() builds width-independent TextLayouts/diagrams
 //     and releases parsed.blocks; reflowForWidth() positions VisualItems without re-parsing.
-//   - Documents with >80 blocks lazily evict offscreen IDWriteTextLayout instances outside
-//     [-3*vh, +4*vh] and rebuild them on demand during reflow, hit-test, or paint.
+//   - Documents with >250 blocks lazily evict offscreen IDWriteTextLayout instances outside
+//     [-6*vh, +8*vh] after 1500 ms of scroll idle and rebuild them with cached code tokens.
 //   - Inline objects (code pills, inline math) occupy U+FFFC slots in displayText and expand
 //     back to source text on clipboard copy via LaidOutTextBox::inlineReplacements.
 //   - PDF export tries vector ID2D1PrintControl (Microsoft Print to PDF) first, then falls back
@@ -45,6 +46,7 @@
 // ============================================================================
 
 #include "preview_view.h"
+#include "com_ptr.h"
 #include "document.h"
 #include "dx_loader.h"
 #include "flowchart.h"
@@ -52,9 +54,11 @@
 #include "math_ast.h"
 #include "math_render.h"
 #include "mindmap.h"
+#include "incremental_reflow.h"
 #include "pixel_draw.h"
 #include "scroll_sync.h"
 #include "syntax.h"
+#include "vsync_clock.h"
 #include "md4c.h"
 extern "C" {
 #include "entity.h"
@@ -64,7 +68,7 @@ extern "C" {
 #include <d3d11.h>
 #include <documenttarget.h>
 #include <dwrite_3.h>
-#include <dxgi.h>
+#include <dxgi1_2.h>
 #include <ocidl.h>
 #include <shellapi.h>
 #include <uxtheme.h>
@@ -97,54 +101,12 @@ namespace moying {
 namespace {
 
 // ----------------------------------------------------------------------------
-// [SECTION:COM_D2D_HELPERS] ComPtr, D2D geometry, color, and continuous-corner helpers
+// [SECTION:COM_D2D_HELPERS] D2D geometry, color, and continuous-corner helpers
 // ----------------------------------------------------------------------------
 
 constexpr wchar_t kPreviewClass[] = L"MoyingD2DPreview";
 // Object Replacement Character placeholder in IDWriteTextLayout for inline pills and math boxes.
 constexpr wchar_t kInlineObjectChar = L'\uFFFC';
-
-// Minimal intrusive COM smart pointer; put() releases any existing interface before out-param write.
-template <typename T>
-class ComPtr {
-public:
-    ComPtr() = default;
-    ~ComPtr() { reset(); }
-    ComPtr(const ComPtr& other) : ptr_(other.ptr_) {
-        if (ptr_) ptr_->AddRef();
-    }
-    ComPtr(ComPtr&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
-    ComPtr& operator=(const ComPtr& other) {
-        if (this != &other) {
-            if (other.ptr_) other.ptr_->AddRef();
-            reset();
-            ptr_ = other.ptr_;
-        }
-        return *this;
-    }
-    ComPtr& operator=(ComPtr&& other) noexcept {
-        if (this != &other) {
-            reset();
-            ptr_ = other.ptr_;
-            other.ptr_ = nullptr;
-        }
-        return *this;
-    }
-    void reset(T* p = nullptr) {
-        if (ptr_) ptr_->Release();
-        ptr_ = p;
-    }
-    T* get() const { return ptr_; }
-    T* operator->() const { return ptr_; }
-    explicit operator bool() const { return ptr_ != nullptr; }
-    T** put() {
-        reset();
-        return &ptr_;
-    }
-
-private:
-    T* ptr_ = nullptr;
-};
 
 D2D1_COLOR_F toD2dColor(COLORREF c, float alpha = 1.0f) {
     return D2D1_COLOR_F{
@@ -936,8 +898,8 @@ public:
         IDWriteTextRenderer* renderer,
         FLOAT originX,
         FLOAT originY,
-        WINBOOL,
-        WINBOOL,
+        BOOL,
+        BOOL,
         IUnknown*) override {
         auto* ctx = static_cast<DrawContext*>(clientDrawingContext);
         if (!ctx || !ctx->rt || !ctx->brush || !innerLayout_) return S_OK;
@@ -1069,8 +1031,8 @@ public:
         IDWriteTextRenderer*,
         FLOAT originX,
         FLOAT originY,
-        WINBOOL,
-        WINBOOL,
+        BOOL,
+        BOOL,
         IUnknown*) override {
         auto* ctx = static_cast<DrawContext*>(clientDrawingContext);
         if (!ctx || !ctx->rt || !ctx->brush || !box_) return S_OK;
@@ -1153,7 +1115,7 @@ public:
         return n;
     }
 
-    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, WINBOOL* disabled) override {
+    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* disabled) override {
         if (!disabled) return E_POINTER;
         *disabled = FALSE;
         return S_OK;
@@ -1244,8 +1206,8 @@ public:
         FLOAT originX,
         FLOAT originY,
         IDWriteInlineObject* object,
-        WINBOOL isSideways,
-        WINBOOL isRtl,
+        BOOL isSideways,
+        BOOL isRtl,
         IUnknown* drawingEffect) override {
         if (!object) return S_OK;
         return object->Draw(clientDrawingContext, this, originX, originY, isSideways, isRtl, drawingEffect);
@@ -2496,6 +2458,17 @@ struct LaidOutTextBox {
     std::vector<RichSpanStyle> spanStyles;
     std::vector<InlineAttachment> inlineObjects;
     std::string codeLangNorm;
+    std::vector<CodeTokenSpan> cachedCodeTokens;
+    bool hasCachedCodeTokens = false;
+
+    struct CachedSpanRect {
+        D2D1_RECT_F relRect{};
+        float radius = 0.0f;
+    };
+    std::vector<CachedSpanRect> cachedHighlightRects;
+    std::vector<CachedSpanRect> cachedCodePillRects;
+    float cachedSpanRectsWidth = -1.0f;
+    bool spanRectsDirty = true;
 
     bool sameRowNext = false;
     bool isTableCell = false;
@@ -2518,6 +2491,9 @@ struct LaidOutTextBox {
 
     void reflowWidth(float newWidth) {
         width = std::max(20.0f, newWidth);
+        if (std::abs(cachedSpanRectsWidth - width) > 0.5f) {
+            spanRectsDirty = true;
+        }
         if (!layout) {
             if (!hasMeasuredOnce) {
                 height = minLineHeight;
@@ -2531,6 +2507,7 @@ struct LaidOutTextBox {
         if (std::abs(lastMaxWidth - width) > 0.5f) {
             layout->SetMaxWidth(width);
             lastMaxWidth = width;
+            spanRectsDirty = true;
             DWRITE_TEXT_METRICS tm{};
             if (SUCCEEDED(layout->GetMetrics(&tm))) {
                 height = std::max(minLineHeight, tm.height);
@@ -2627,6 +2604,18 @@ struct PreparedBlock {
     std::vector<float> tableColIdeal;
     std::vector<float> tableColMin;
     std::vector<PreparedTableRow> tableRows;
+
+    // Viewport-priority incremental reflow state (updated by reflowForWidthImpl / stepBackfill).
+    float cachedBlockTopY = 0.0f;
+    float cachedBlockHeight = 0.0f;
+    float cachedTargetWidth = 0.0f;
+    float lastExactWidth = -1.0f;
+    float lastExactContentH = 0.0f;
+    float lastExactMinH = 0.0f;
+    bool didWrapAtExactWidth = true;
+    float unwrappedBlockWidth = 0.0f;
+    bool reflowStale = true;
+    uint64_t blockContentHash = 0;
 };
 
 // Flat paint-list entry in document-space physical pixels, emitted in back-to-front draw order.
@@ -2669,6 +2658,7 @@ struct VisualItem {
     float mathBaselineY = 0.0f;
     std::vector<float> colXs;
     std::vector<float> rowYs;
+    uint32_t lastDrawStamp = 0;
 
     static VisualItem make(Kind k, D2D1_RECT_F r, float rad = 0.0f, size_t tbIdx = 0) {
         VisualItem v{};
@@ -2844,6 +2834,7 @@ struct MindmapRuntimeState {
     uint32_t hoveredToggleNodeId = 0;
     uint32_t activeNodeId = 0;
     int hoveredBtn = -1;
+    bool diagramTileStale = false;
 };
 
 ComPtr<ID2D1PathGeometry> buildDiamondGeometry(
@@ -2931,6 +2922,7 @@ struct FlowchartRuntimeState {
     int hoveredNodeIdx = -1;
     int activeNodeIdx = -1;
     int hoveredBtn = -1;
+    bool diagramTileStale = false;
 };
 
 }
@@ -2978,13 +2970,65 @@ struct MarkdownPreview::Impl {
     std::function<void()> scrollCallback;
     std::function<void(bool)> scrollMetricsCallback;
     std::function<void(int)> sourceLineCallback;
+    std::function<void()> frameWakeCallback;
 
     ComPtr<ID2D1Factory> d2dFactory;
+    ComPtr<ID2D1Factory1> d2dFactory1;
     ComPtr<IDWriteFactory> dwriteFactory;
     ComPtr<ID2D1DCRenderTarget> dcTarget;
     ComPtr<ID2D1SolidColorBrush> brush;
+
+    bool hardwareBackendDisabled = false;
+    int hwConsecutiveFailures = 0;
+    bool isWarpDevice = false;
+    bool swapChainFlipModel = false;
+    ComPtr<ID3D11Device> d3dDevice;
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<ID2D1Device> d2dDevice;
+    ComPtr<ID2D1DeviceContext> d2dCtx;
+    ComPtr<IDXGISwapChain1> swapChain;
+    ComPtr<ID2D1Bitmap1> swapBackBitmap;
+    ComPtr<ID2D1SolidColorBrush> gpuBrush;
+    ComPtr<ID2D1Bitmap1> readbackTargetBitmap;
+    ComPtr<ID2D1Bitmap1> cpuReadStagingBitmap;
+    int swapW = 0;
+    int swapH = 0;
+    int readbackW = 0;
+    int readbackH = 0;
+
+    static constexpr int kTileH = 512;
+    static constexpr float kSpatialBinH = 512.0f;
+    static constexpr size_t kMaxPreviewTiles = 16;
+
+    enum class RenderLayer {
+        Full,
+        StaticTile,
+        DynamicOverlay,
+    };
+
+    struct PreviewTile {
+        int tileIndex = -1;
+        int widthPx = 0;
+        uint64_t contentGen = 0;
+        uint64_t lastUsedTick = 0;
+        bool dirty = true;
+        ComPtr<ID2D1Bitmap1> bitmap;
+    };
+
+    std::vector<PreviewTile> tilePool;
+    uint64_t tileContentGen = 1;
+    uint64_t tileLruTick = 0;
+    int scrollDir = 0;
+
+    std::vector<std::vector<uint32_t>> visualBins;
+    std::vector<std::vector<uint32_t>> textBoxBins;
+    std::vector<uint32_t> frameVisIndices;
+    std::vector<DWRITE_HIT_TEST_METRICS> hitMetricsScratch;
+    uint32_t drawStampGen = 0;
+
     ComPtr<ID2D1BitmapBrush> dotGridBrush;
-    int cachedDotStepPx = 0;
+    ID2D1RenderTarget* dotGridOwnerRt = nullptr;
+    float cachedDotBaseScale = 0.0f;
     float cachedDotRadius = 0.0f;
     COLORREF cachedDotColor = 0;
     BYTE cachedDotAlpha = 0;
@@ -3096,11 +3140,22 @@ struct MarkdownPreview::Impl {
     double savedScrollRatio = -1.0;
     int totalSourceLines = 1;
     std::vector<ScrollAnchor> scrollAnchors;
+    uint64_t builtBlocksStyleKey = 0;
     bool suppressScrollCb = false;
     bool blocksDirty = true;
     bool reflowDirty = true;
     bool inLayoutSync = false;
     bool deferLayoutSync = false;
+    bool inReflow = false;
+    bool interactiveResize = false;
+    ResizeAnchor resizeAnchor{};
+    bool backfillPending = false;
+    size_t backfillNextBlock = 0;
+    int backfillWidthPx = 0;
+    int backfillHeightPx = 1;
+    float exactWindowTopY = 0.0f;
+    float exactWindowBotY = 0.0f;
+    bool partialVisualsActive = false;
     int lastSbMax = -1;
     int lastSbPage = -1;
     int lastSbPos = -1;
@@ -3109,6 +3164,8 @@ struct MarkdownPreview::Impl {
     static constexpr UINT_PTR kCopyFeedbackTimerId = 2;
     static constexpr UINT_PTR kPaintRetryTimerId = 3;
     static constexpr UINT_PTR kLayoutEvictTimerId = 4;
+    static constexpr UINT_PTR kBackfillTimerId = 5;
+    static constexpr UINT_PTR kSelectionScrollTimerId = 6;
     static constexpr int kMaxPaintRetries = 3;
     int paintRetryCount = 0;
     uint64_t committedPaintSeq = 0;
@@ -3124,11 +3181,17 @@ struct MarkdownPreview::Impl {
     LARGE_INTEGER smoothLastTick{};
     LARGE_INTEGER qpcFreq{};
     LONGLONG lastWheelQpc = 0;
+    LONGLONG smoothLastStepQpc = 0;
+    double cachedRefreshHz = 0.0;
+    double accumulatedReflowMs = 0.0;
     UINT cachedFrameIntervalMs = 0;
 
     bool selecting = false;
     bool movedDuringPress = false;
     POINT pressClientPt{};
+    POINT lastSelectClientPt{};
+    float selectionEdgeVelocityPxPerSec = 0.0f;
+    LONGLONG selectionEdgeLastQpc = 0;
     TextPos selAnchor{};
     TextPos selFocus{};
     std::wstring hoveredHref;
@@ -3159,23 +3222,16 @@ struct MarkdownPreview::Impl {
         return std::max(96, px::windowDpi(hwnd));
     }
 
+    double monitorRefreshHz() {
+        if (cachedRefreshHz >= 30.0) return cachedRefreshHz;
+        cachedRefreshHz = VsyncClock::queryMonitorRefreshHz(hwnd);
+        return cachedRefreshHz;
+    }
+
     UINT frameIntervalMs() {
         if (cachedFrameIntervalMs != 0) return cachedFrameIntervalMs;
-        double hz = 60.0;
-        if (hwnd) {
-            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            MONITORINFOEXW mi{};
-            mi.cbSize = sizeof(mi);
-            DEVMODEW dm{};
-            dm.dmSize = sizeof(dm);
-            if (mon && GetMonitorInfoW(mon, &mi) &&
-                EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
-                dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360) {
-                hz = static_cast<double>(dm.dmDisplayFrequency);
-            }
-        }
-        hz = std::clamp(hz, 60.0, 144.0);
-        cachedFrameIntervalMs = std::clamp(static_cast<UINT>(std::lround(1000.0 / hz)), 7u, 16u);
+        const double hz = monitorRefreshHz();
+        cachedFrameIntervalMs = std::clamp(static_cast<UINT>(std::lround(1000.0 / hz)), 2u, 33u);
         return cachedFrameIntervalMs;
     }
 
@@ -3185,12 +3241,25 @@ struct MarkdownPreview::Impl {
 
     bool initFactories() {
         if (!d2dFactory) {
-            const HRESULT hr = createD2D1FactoryDynamic(
+            HRESULT hr = createD2D1FactoryDynamic(
                 D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                __uuidof(ID2D1Factory),
+                __uuidof(ID2D1Factory1),
                 nullptr,
-                reinterpret_cast<void**>(d2dFactory.put()));
-            if (FAILED(hr)) return false;
+                reinterpret_cast<void**>(d2dFactory1.put()));
+            if (SUCCEEDED(hr) && d2dFactory1) {
+                d2dFactory.reset(d2dFactory1.get());
+                d2dFactory1->AddRef();
+            } else {
+                d2dFactory1.reset();
+                hr = createD2D1FactoryDynamic(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    __uuidof(ID2D1Factory),
+                    nullptr,
+                    reinterpret_cast<void**>(d2dFactory.put()));
+                if (FAILED(hr)) return false;
+            }
+        } else if (!d2dFactory1) {
+            d2dFactory->QueryInterface(__uuidof(ID2D1Factory1), reinterpret_cast<void**>(d2dFactory1.put()));
         }
         if (!dashedStrokeStyle && d2dFactory) {
             D2D1_STROKE_STYLE_PROPERTIES props{};
@@ -3217,12 +3286,69 @@ struct MarkdownPreview::Impl {
         return true;
     }
 
-    void discardDeviceResources() {
-        dotGridBrush.reset();
-        cachedDotStepPx = 0;
-        roundRectGeomPool.clear();
+    void invalidateAllTiles() {
+        ++tileContentGen;
+        if (tileContentGen == 0) tileContentGen = 1;
+    }
+
+    void invalidateTilesForRect(const D2D1_RECT_F& r) {
+        const int t0 = std::max(0, static_cast<int>(std::floor((r.top - 4.0f) / static_cast<float>(kTileH))));
+        const int t1 = std::max(t0, static_cast<int>(std::floor((r.bottom + 4.0f) / static_cast<float>(kTileH))));
+        for (auto& tile : tilePool) {
+            if (tile.tileIndex >= t0 && tile.tileIndex <= t1) {
+                tile.dirty = true;
+            }
+        }
+    }
+
+    void releaseReadbackBitmaps() {
+        readbackTargetBitmap.reset();
+        cpuReadStagingBitmap.reset();
+        readbackW = 0;
+        readbackH = 0;
+    }
+
+    void discardHardwareResources() {
+        if (d2dCtx && dotGridOwnerRt == d2dCtx.get()) {
+            dotGridBrush.reset();
+            cachedDotBaseScale = 0.0f;
+            dotGridOwnerRt = nullptr;
+        }
+        tilePool.clear();
+        releaseReadbackBitmaps();
+        gpuBrush.reset();
+        swapBackBitmap.reset();
+        if (d2dCtx) {
+            d2dCtx->SetTarget(nullptr);
+            d2dCtx.reset();
+        }
+        swapChain.reset();
+        d2dDevice.reset();
+        dxgiDevice.reset();
+        d3dDevice.reset();
+        swapW = 0;
+        swapH = 0;
+        swapChainFlipModel = false;
+        isWarpDevice = false;
+    }
+
+    void discardSoftwareResources() {
+        if (dcTarget && dotGridOwnerRt == dcTarget.get()) {
+            dotGridBrush.reset();
+            cachedDotBaseScale = 0.0f;
+            dotGridOwnerRt = nullptr;
+        }
         brush.reset();
         dcTarget.reset();
+    }
+
+    void discardDeviceResources() {
+        discardHardwareResources();
+        discardSoftwareResources();
+        dotGridBrush.reset();
+        cachedDotBaseScale = 0.0f;
+        dotGridOwnerRt = nullptr;
+        roundRectGeomPool.clear();
     }
 
     void clearSharedEffects() {
@@ -3359,6 +3485,7 @@ struct MarkdownPreview::Impl {
     }
 
     // Win32: binds a 96-DPI software ID2D1DCRenderTarget so D2D coordinates map 1:1 to physical DIB pixels.
+    // Used by PDF raster export and as a fallback when D3D11/DXGI hardware resources are unavailable.
     bool ensureDeviceResources() {
         if (!initFactories()) return false;
         if (dcTarget && brush) return true;
@@ -3379,9 +3506,164 @@ struct MarkdownPreview::Impl {
 
         hr = dcTarget->CreateSolidColorBrush(toD2dColor(palette.onSurface), brush.put());
         if (FAILED(hr)) {
-            discardDeviceResources();
+            discardSoftwareResources();
             return false;
         }
+        return true;
+    }
+
+    bool bindSwapChainBackBuffer(int curW, int curH) {
+        if (!swapChain || !d2dCtx) return false;
+        ComPtr<IDXGISurface> dxgiSurface;
+        if (FAILED(swapChain->GetBuffer(0, __uuidof(IDXGISurface),
+                reinterpret_cast<void**>(dxgiSurface.put()))) || !dxgiSurface) {
+            return false;
+        }
+        D2D1_BITMAP_PROPERTIES1 bp{};
+        bp.pixelFormat = D2D1_PIXEL_FORMAT{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
+        bp.dpiX = 96.0f;
+        bp.dpiY = 96.0f;
+        bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+        if (FAILED(d2dCtx->CreateBitmapFromDxgiSurface(dxgiSurface.get(), &bp, swapBackBitmap.put())) ||
+            !swapBackBitmap) {
+            return false;
+        }
+        swapW = curW;
+        swapH = curH;
+        return true;
+    }
+
+    // Hardware D3D11 + Direct2D 1.1 + DXGI Flip-Model SwapChain (DXGI_ALPHA_MODE_IGNORE for Acrylic).
+    bool ensureHardwareResources(int curW, int curH) {
+        if (printMode || !hwnd || curW <= 0 || curH <= 0 || hardwareBackendDisabled) return false;
+        if (!initFactories() || !d2dFactory1) return false;
+
+        if (!d3dDevice || !dxgiDevice || !d2dDevice || !d2dCtx || !gpuBrush) {
+            discardHardwareResources();
+            SharedDxDevice dx{};
+            if (!createSharedDxDevice(dx, d2dFactory1.get(), true)) {
+                hardwareBackendDisabled = true;
+                return false;
+            }
+            d3dDevice = std::move(dx.d3dDevice);
+            dxgiDevice = std::move(dx.dxgiDevice);
+            d2dDevice = std::move(dx.d2dDevice);
+            isWarpDevice = dx.isWarp;
+
+            if (FAILED(d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2dCtx.put())) || !d2dCtx) {
+                discardHardwareResources();
+                return false;
+            }
+            d2dCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+            d2dCtx->SetDpi(96.0f, 96.0f);
+            d2dCtx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            d2dCtx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+
+            if (FAILED(d2dCtx->CreateSolidColorBrush(toD2dColor(palette.onSurface), gpuBrush.put())) || !gpuBrush) {
+                discardHardwareResources();
+                return false;
+            }
+        }
+
+        if (!swapChain) {
+            ComPtr<IDXGIAdapter> adapter;
+            if (FAILED(dxgiDevice->GetAdapter(adapter.put())) || !adapter) {
+                discardHardwareResources();
+                return false;
+            }
+            ComPtr<IDXGIFactory2> factory2;
+            if (FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(factory2.put()))) ||
+                !factory2) {
+                discardHardwareResources();
+                return false;
+            }
+
+            struct SwapCfg {
+                DXGI_SWAP_EFFECT effect;
+                DXGI_SCALING scaling;
+                bool flip;
+            };
+            static constexpr SwapCfg kCfgs[] = {
+                {DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SCALING_NONE, true},
+                {DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SCALING_STRETCH, true},
+                {DXGI_SWAP_EFFECT_DISCARD, DXGI_SCALING_STRETCH, false},
+            };
+            for (const auto& cfg : kCfgs) {
+                DXGI_SWAP_CHAIN_DESC1 desc{};
+                desc.Width = static_cast<UINT>(curW);
+                desc.Height = static_cast<UINT>(curH);
+                desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                desc.Stereo = FALSE;
+                desc.SampleDesc.Count = 1;
+                desc.SampleDesc.Quality = 0;
+                desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                desc.BufferCount = 2;
+                desc.Scaling = cfg.scaling;
+                desc.SwapEffect = cfg.effect;
+                desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+                desc.Flags = 0;
+                ComPtr<IDXGISwapChain1> sc;
+                if (SUCCEEDED(factory2->CreateSwapChainForHwnd(
+                        d3dDevice.get(), hwnd, &desc, nullptr, nullptr, sc.put())) && sc) {
+                    swapChain = std::move(sc);
+                    swapChainFlipModel = cfg.flip;
+                    break;
+                }
+            }
+            if (!swapChain) {
+                discardHardwareResources();
+                hardwareBackendDisabled = true;
+                return false;
+            }
+            if (!bindSwapChainBackBuffer(curW, curH)) {
+                discardHardwareResources();
+                return false;
+            }
+        } else if (swapW != curW || swapH != curH || !swapBackBitmap) {
+            // Release all D2D references to the swap chain buffer before ResizeBuffers.
+            d2dCtx->SetTarget(nullptr);
+            swapBackBitmap.reset();
+            const HRESULT rhr = swapChain->ResizeBuffers(
+                0, static_cast<UINT>(curW), static_cast<UINT>(curH), DXGI_FORMAT_UNKNOWN, 0);
+            if (FAILED(rhr) || !bindSwapChainBackBuffer(curW, curH)) {
+                discardHardwareResources();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool ensureReadbackBitmaps(int curW, int curH) {
+        if (!d2dCtx || curW <= 0 || curH <= 0) return false;
+        if (readbackTargetBitmap && cpuReadStagingBitmap && readbackW == curW && readbackH == curH) {
+            return true;
+        }
+        releaseReadbackBitmaps();
+
+        const D2D1_SIZE_U sz{static_cast<UINT32>(curW), static_cast<UINT32>(curH)};
+        D2D1_BITMAP_PROPERTIES1 targetProps{};
+        targetProps.pixelFormat = D2D1_PIXEL_FORMAT{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
+        targetProps.dpiX = 96.0f;
+        targetProps.dpiY = 96.0f;
+        targetProps.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+        if (FAILED(d2dCtx->CreateBitmap(sz, nullptr, 0, &targetProps, readbackTargetBitmap.put())) ||
+            !readbackTargetBitmap) {
+            releaseReadbackBitmaps();
+            return false;
+        }
+
+        D2D1_BITMAP_PROPERTIES1 cpuProps{};
+        cpuProps.pixelFormat = D2D1_PIXEL_FORMAT{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
+        cpuProps.dpiX = 96.0f;
+        cpuProps.dpiY = 96.0f;
+        cpuProps.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+        if (FAILED(d2dCtx->CreateBitmap(sz, nullptr, 0, &cpuProps, cpuReadStagingBitmap.put())) ||
+            !cpuReadStagingBitmap) {
+            releaseReadbackBitmaps();
+            return false;
+        }
+        readbackW = curW;
+        readbackH = curH;
         return true;
     }
 
@@ -3666,10 +3948,15 @@ struct MarkdownPreview::Impl {
         }
 
         applyMixedScriptFonts(box.layout.get(), box.displayText, 0, cFont, zFont);
-        if (!normLang.empty() && normLang != "text") {
-            const auto spans = tokenizeCodeForUtf16(codeUtf8, normLang);
+        if (!box.hasCachedCodeTokens) {
+            if (!normLang.empty() && normLang != "text") {
+                box.cachedCodeTokens = tokenizeCodeForUtf16(codeUtf8, normLang);
+            }
+            box.hasCachedCodeTokens = true;
+        }
+        if (!box.cachedCodeTokens.empty()) {
             const uint32_t maxLen = static_cast<uint32_t>(box.displayText.size());
-            for (const auto& sp : spans) {
+            for (const auto& sp : box.cachedCodeTokens) {
                 if (sp.start >= maxLen || sp.length == 0) continue;
                 const uint32_t clampedLen = std::min(sp.length, maxLen - sp.start);
                 const DWRITE_TEXT_RANGE range{sp.start, clampedLen};
@@ -3692,24 +3979,26 @@ struct MarkdownPreview::Impl {
         if (tb.layout) return true;
         if (tb.isMathBlock || !tb.canEvict) return false;
         if (tb.isCodeBlock) {
-            const std::string utf8 = wideToUtf8Simple(tb.displayText);
+            const std::string utf8 = tb.hasCachedCodeTokens ? std::string{} : wideToUtf8Simple(tb.displayText);
             return buildCodeBlockLayoutInto(tb, utf8, tb.codeLangNorm);
         }
         return buildRichTextLayoutInto(tb, tb.spanStyles, tb.inlineObjects);
     }
 
     void scheduleLayoutEviction() {
-        if (printMode || preparedBlocks.size() <= 80u || !hwnd || !IsWindow(hwnd)) return;
-        SetTimer(hwnd, kLayoutEvictTimerId, 300, nullptr);
+        if (printMode || preparedBlocks.size() <= 250u || !hwnd || !IsWindow(hwnd)) return;
+        if (smoothActive || selecting || panningMindmap || interactiveResize || backfillPending) return;
+        SetTimer(hwnd, kLayoutEvictTimerId, 1500, nullptr);
     }
 
-    // Perf: for large docs (>80 blocks), drops offscreen TextLayouts and pill path geometries outside
-    // [-3*vh, +4*vh] on a 300 ms debounce timer; rebuilt lazily by ensureTextBoxLayout().
+    // Perf: for large docs (>250 blocks), drops offscreen TextLayouts and pill path geometries outside
+    // [-6*vh, +8*vh] on a 1500 ms idle-scroll debounce timer; rebuilt lazily using cached code tokens.
     void evictOffscreenLayouts() {
-        if (printMode || preparedBlocks.size() <= 80u) return;
+        if (printMode || preparedBlocks.size() <= 250u) return;
+        if (smoothActive || selecting || panningMindmap || interactiveResize || backfillPending) return;
         const float vh = static_cast<float>(std::max(1, viewHeightPx));
-        const float keepTop = scrollYPx - 3.0f * vh;
-        const float keepBot = scrollYPx + 4.0f * vh;
+        const float keepTop = scrollYPx - 6.0f * vh;
+        const float keepBot = scrollYPx + 8.0f * vh;
         for (auto& tb : textBoxes) {
             if (!tb.canEvict || !tb.layout || !tb.hasMeasuredOnce) continue;
             const float tbTop = tb.hasHitRect ? tb.hitRect.top : tb.y;
@@ -4062,23 +4351,173 @@ struct MarkdownPreview::Impl {
     // [SECTION:BLOCK_PREBUILD_PIPELINE] Width-independent block prebuild (rebuildBlocks)
     // ----------------------------------------------------------------------------
 
+    static void hashCombineU64(uint64_t& h, uint64_t v) noexcept {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+
+    static void hashCombineBytes(uint64_t& h, const void* data, size_t bytes) noexcept {
+        const auto* p = static_cast<const unsigned char*>(data);
+        uint64_t fnv = 14695981039346656037ULL;
+        for (size_t i = 0; i < bytes; ++i) {
+            fnv ^= p[i];
+            fnv *= 1099511628211ULL;
+        }
+        hashCombineU64(h, fnv);
+    }
+
+    static void hashCombineWstr(uint64_t& h, std::wstring_view ws) noexcept {
+        hashCombineU64(h, static_cast<uint64_t>(ws.size()));
+        if (!ws.empty()) {
+            hashCombineBytes(h, ws.data(), ws.size() * sizeof(wchar_t));
+        }
+    }
+
+    static void hashCombineStr(uint64_t& h, std::string_view s) noexcept {
+        hashCombineU64(h, static_cast<uint64_t>(s.size()));
+        if (!s.empty()) {
+            hashCombineBytes(h, s.data(), s.size());
+        }
+    }
+
+    static void hashInlineRuns(uint64_t& h, const std::vector<InlineRun>& runs) noexcept {
+        hashCombineU64(h, static_cast<uint64_t>(runs.size()));
+        for (const auto& r : runs) {
+            hashCombineWstr(h, r.text);
+            const uint64_t flags =
+                (static_cast<uint64_t>(r.bold) << 0) |
+                (static_cast<uint64_t>(r.italic) << 1) |
+                (static_cast<uint64_t>(r.strike) << 2) |
+                (static_cast<uint64_t>(r.code) << 3) |
+                (static_cast<uint64_t>(r.math) << 4) |
+                (static_cast<uint64_t>(r.mathDisplay) << 5) |
+                (static_cast<uint64_t>(r.link) << 6) |
+                (static_cast<uint64_t>(r.muted) << 7) |
+                (static_cast<uint64_t>(r.highlight) << 8) |
+                (static_cast<uint64_t>(r.underline) << 9) |
+                (static_cast<uint64_t>(static_cast<unsigned char>(r.scriptPos)) << 10);
+            hashCombineU64(h, flags);
+            if (!r.href.empty()) hashCombineWstr(h, r.href);
+        }
+    }
+
+    uint64_t computeBlocksStyleKey(int dpi, bool largeDoc) const noexcept {
+        uint64_t h = 0x517cc1b727220a95ULL;
+        hashCombineU64(h, static_cast<uint64_t>(dpi));
+        hashCombineU64(h, static_cast<uint64_t>(std::clamp(baseFontPt, 9, 22)));
+        hashCombineU64(h, static_cast<uint64_t>(palette.dark ? 1 : 0));
+        hashCombineU64(h, static_cast<uint64_t>(palette.onSurface));
+        hashCombineU64(h, static_cast<uint64_t>(palette.onSurfaceVariant));
+        hashCombineU64(h, static_cast<uint64_t>(palette.primary));
+        hashCombineU64(h, static_cast<uint64_t>(palette.secondary));
+        hashCombineU64(h, static_cast<uint64_t>(palette.tertiary));
+        hashCombineU64(h, static_cast<uint64_t>(palette.codeSurface));
+        hashCombineU64(h, static_cast<uint64_t>(palette.cardBg));
+        hashCombineU64(h, static_cast<uint64_t>(palette.outlineVariant));
+        hashCombineU64(h, static_cast<uint64_t>(palette.selectionBg));
+        hashCombineWstr(h, fonts.zh);
+        hashCombineWstr(h, fonts.en);
+        hashCombineWstr(h, fonts.code);
+        hashCombineWstr(h, fonts.math);
+        hashCombineU64(h, static_cast<uint64_t>(englishUi ? 1 : 0));
+        hashCombineU64(h, static_cast<uint64_t>(largeDoc ? 1 : 0));
+        hashCombineU64(h, static_cast<uint64_t>(printMode ? 1 : 0));
+        return h;
+    }
+
+    static uint64_t computeBlockAstHash(const BlockAst& b, const ParsedDocument& doc) noexcept {
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        hashCombineU64(h, static_cast<uint64_t>(b.kind));
+        hashCombineU64(h, static_cast<uint64_t>(b.headingLevel));
+        hashCombineU64(h, static_cast<uint64_t>(b.blankLines));
+        hashCombineU64(h, static_cast<uint64_t>(b.quoteDepth));
+        hashCombineU64(h, static_cast<uint64_t>(b.quoteIds.size()));
+        for (const uint32_t qid : b.quoteIds) {
+            hashCombineU64(h, qid);
+            if (auto it = doc.quoteCallouts.find(qid); it != doc.quoteCallouts.end()) {
+                hashCombineU64(h, static_cast<uint64_t>(it->second));
+            }
+            if (auto it = doc.quoteOuterListDepth.find(qid); it != doc.quoteOuterListDepth.end()) {
+                hashCombineU64(h, static_cast<uint64_t>(it->second));
+            }
+        }
+        hashCombineU64(h, static_cast<uint64_t>(b.listDepth));
+        hashCombineU64(h, static_cast<uint64_t>(b.isListItemStart ? 1 : 0));
+        hashCombineU64(h, static_cast<uint64_t>(b.listOrdered ? 1 : 0));
+        hashCombineU64(h, static_cast<uint64_t>(b.listIndex));
+        hashCombineU64(h, static_cast<uint64_t>(b.isTask ? 1 : 0));
+        hashCombineU64(h, static_cast<uint64_t>(b.taskChecked ? 1 : 0));
+
+        switch (b.kind) {
+        case BlockKind::Heading:
+        case BlockKind::Paragraph:
+            hashInlineRuns(h, b.runs);
+            break;
+        case BlockKind::CodeBlock:
+            hashCombineStr(h, b.codeLangUtf8);
+            hashCombineWstr(h, b.codeLangDisplay);
+            hashCombineStr(h, b.codeUtf8);
+            break;
+        case BlockKind::MathBlock:
+            hashCombineWstr(h, b.mathLatex);
+            break;
+        case BlockKind::MindmapBlock:
+            hashCombineWstr(h, b.codeText);
+            hashCombineU64(h, static_cast<uint64_t>(b.mindmap.valid ? 1 : 0));
+            hashCombineU64(h, static_cast<uint64_t>(b.sourceStartLine));
+            break;
+        case BlockKind::FlowchartBlock:
+            hashCombineWstr(h, b.codeText);
+            hashCombineU64(h, static_cast<uint64_t>(b.flowchart.valid ? 1 : 0));
+            hashCombineU64(h, static_cast<uint64_t>(b.sourceStartLine));
+            break;
+        case BlockKind::Table:
+            hashCombineU64(h, static_cast<uint64_t>(b.tableCols));
+            hashCombineU64(h, static_cast<uint64_t>(b.tableRows.size()));
+            for (const auto& row : b.tableRows) {
+                hashCombineU64(h, static_cast<uint64_t>(row.isHeader ? 1 : 0));
+                hashCombineU64(h, static_cast<uint64_t>(row.cells.size()));
+                for (const auto& cell : row.cells) {
+                    hashCombineU64(h, static_cast<uint64_t>(cell.isHeader ? 1 : 0));
+                    hashCombineU64(h, static_cast<uint64_t>(cell.align));
+                    hashInlineRuns(h, cell.runs);
+                }
+            }
+            break;
+        case BlockKind::Hr:
+        case BlockKind::BlankSpacer:
+            break;
+        }
+        return h;
+    }
+
     // Stage 1 layout: builds DPI-scaled text boxes, math boxes, diagram layouts, and table column
-    // width metrics independently of viewport width.
+    // width metrics independently of viewport width, reusing unchanged PreparedBlocks by content hash.
     // Invariant: frees parsed.blocks upon completion (astBlocksLoaded = false); later rebuilds
     // lazily re-parse from resolveSourceUtf8() if needed.
     void rebuildBlocks() {
         blocksDirty = false;
         reflowDirty = true;
+        backfillPending = false;
+        backfillNextBlock = 0;
+        partialVisualsActive = false;
+        resizeAnchor = {};
+        if (hwnd && IsWindow(hwnd)) {
+            KillTimer(hwnd, kBackfillTimerId);
+        }
         lastSbMax = -1;
         lastSbPage = -1;
         lastSbPos = -1;
-        textBoxes.clear();
-        preparedBlocks.clear();
         visuals.clear();
         copyButtons.clear();
+        visualBins.clear();
+        textBoxBins.clear();
+        invalidateAllTiles();
 
         if (loadingPlaceholder) {
             builtDpi = currentDpi();
+            builtBlocksStyleKey = 0;
+            textBoxes.clear();
+            preparedBlocks.clear();
             mindmapStates.clear();
             flowchartStates.clear();
             activeMindmapBlock = -1;
@@ -4097,6 +4536,9 @@ struct MarkdownPreview::Impl {
 
         if (parsed.blocks.empty()) {
             builtDpi = currentDpi();
+            builtBlocksStyleKey = 0;
+            textBoxes.clear();
+            preparedBlocks.clear();
             mindmapStates.clear();
             flowchartStates.clear();
             activeMindmapBlock = -1;
@@ -4109,7 +4551,24 @@ struct MarkdownPreview::Impl {
         if (!initFactories()) return;
 
         const int dpi = currentDpi();
+        const bool largeDoc = parsed.blocks.size() > 250u;
+        const uint64_t nextStyleKey = computeBlocksStyleKey(dpi, largeDoc);
+        const bool canReuseOld = !printMode && !preparedBlocks.empty() && builtBlocksStyleKey == nextStyleKey;
+
+        std::vector<PreparedBlock> oldPrepared = std::move(preparedBlocks);
+        std::vector<LaidOutTextBox> oldBoxes = std::move(textBoxes);
+        std::vector<MindmapRuntimeState> oldMindmapStates = std::move(mindmapStates);
+        std::vector<FlowchartRuntimeState> oldFlowchartStates = std::move(flowchartStates);
+        const int prevActiveMindmapOldIdx = activeMindmapBlock;
+        activeMindmapBlock = -1;
+
+        preparedBlocks.clear();
+        textBoxes.clear();
+        mindmapStates.clear();
+        flowchartStates.clear();
+
         builtDpi = dpi;
+        builtBlocksStyleKey = nextStyleKey;
         const float s = dpi / 96.0f;
         const float baseFontPx = std::clamp(baseFontPt, 9, 22) * (dpi / 72.0f);
         const float bodyLineSpacing = std::ceil(baseFontPx * 1.72f);
@@ -4145,13 +4604,134 @@ struct MarkdownPreview::Impl {
         const VsCodePalette vsPal = vscodeCodePalette(palette.dark);
         ensureSharedEffects();
 
-        const bool largeDoc = parsed.blocks.size() > 80u;
+        std::unordered_map<uint64_t, std::vector<size_t>> oldByHash;
+        std::vector<bool> oldUsed;
+        std::vector<bool> oldMmUsed(oldMindmapStates.size(), false);
+        std::vector<bool> oldFlowUsed(oldFlowchartStates.size(), false);
+        if (canReuseOld) {
+            oldUsed.assign(oldPrepared.size(), false);
+            oldByHash.reserve(oldPrepared.size());
+            // Push in reverse so pop_back() consumes matching blocks in forward document order.
+            for (size_t idx = oldPrepared.size(); idx-- > 0;) {
+                oldByHash[oldPrepared[idx].blockContentHash].push_back(idx);
+            }
+        } else {
+            oldPrepared.clear();
+            oldBoxes.clear();
+        }
+
         preparedBlocks.reserve(parsed.blocks.size());
         MathBoxCache mathBoxCache;
         size_t mindmapCount = 0;
         size_t flowchartCount = 0;
 
-        for (const auto& b : parsed.blocks) {
+        for (size_t newBlockIdx = 0; newBlockIdx < parsed.blocks.size(); ++newBlockIdx) {
+            const auto& b = parsed.blocks[newBlockIdx];
+            const uint64_t blkHash = computeBlockAstHash(b, parsed);
+
+            if (canReuseOld) {
+                auto itPool = oldByHash.find(blkHash);
+                if (itPool != oldByHash.end()) {
+                    size_t matchedOldIdx = static_cast<size_t>(-1);
+                    while (!itPool->second.empty()) {
+                        const size_t cand = itPool->second.back();
+                        itPool->second.pop_back();
+                        if (!oldUsed[cand] && oldPrepared[cand].kind == b.kind) {
+                            matchedOldIdx = cand;
+                            break;
+                        }
+                    }
+                    if (matchedOldIdx != static_cast<size_t>(-1)) {
+                        oldUsed[matchedOldIdx] = true;
+                        PreparedBlock reused = std::move(oldPrepared[matchedOldIdx]);
+                        reused.sourceStartLine = b.sourceStartLine;
+                        reused.sourceEndLine = b.sourceEndLine;
+                        reused.codeBodyStartLine = b.codeBodyStartLine;
+                        reused.blockContentHash = blkHash;
+
+                        if (reused.kind == BlockKind::Heading ||
+                            reused.kind == BlockKind::Paragraph ||
+                            reused.kind == BlockKind::CodeBlock ||
+                            reused.kind == BlockKind::MathBlock) {
+                            if (reused.textBoxIndex < oldBoxes.size()) {
+                                const size_t newTbIdx = textBoxes.size();
+                                textBoxes.push_back(std::move(oldBoxes[reused.textBoxIndex]));
+                                reused.textBoxIndex = newTbIdx;
+                            }
+                        } else if (reused.kind == BlockKind::MindmapBlock) {
+                            const size_t newMmIdx = mindmapCount++;
+                            if (reused.textBoxIndex < oldBoxes.size()) {
+                                const size_t newTbIdx = textBoxes.size();
+                                textBoxes.push_back(std::move(oldBoxes[reused.textBoxIndex]));
+                                reused.textBoxIndex = newTbIdx;
+                            }
+                            if (reused.mindmapIndex < oldMindmapStates.size() && !oldMmUsed[reused.mindmapIndex]) {
+                                oldMmUsed[reused.mindmapIndex] = true;
+                                MindmapRuntimeState st = std::move(oldMindmapStates[reused.mindmapIndex]);
+                                st.blockIndex = newBlockIdx;
+                                st.hoveredNodeId = 0;
+                                st.hoveredToggleNodeId = 0;
+                                st.hoveredBtn = -1;
+                                st.diagramTileStale = false;
+                                mindmapStates.push_back(std::move(st));
+                            } else {
+                                MindmapRuntimeState st{};
+                                st.blockIndex = newBlockIdx;
+                                st.lastRootText = reused.mindmap.root.text;
+                                st.layoutDirty = true;
+                                mindmapStates.push_back(std::move(st));
+                            }
+                            reused.mindmapIndex = newMmIdx;
+                            if (static_cast<int>(matchedOldIdx) == prevActiveMindmapOldIdx) {
+                                activeMindmapBlock = static_cast<int>(newBlockIdx);
+                            }
+                        } else if (reused.kind == BlockKind::FlowchartBlock) {
+                            const size_t newFcIdx = flowchartCount++;
+                            if (reused.textBoxIndex < oldBoxes.size()) {
+                                const size_t newTbIdx = textBoxes.size();
+                                textBoxes.push_back(std::move(oldBoxes[reused.textBoxIndex]));
+                                reused.textBoxIndex = newTbIdx;
+                            }
+                            if (reused.flowchartIndex < oldFlowchartStates.size() && !oldFlowUsed[reused.flowchartIndex]) {
+                                oldFlowUsed[reused.flowchartIndex] = true;
+                                FlowchartRuntimeState st = std::move(oldFlowchartStates[reused.flowchartIndex]);
+                                st.blockIndex = newBlockIdx;
+                                st.hoveredNodeIdx = -1;
+                                st.hoveredBtn = -1;
+                                st.diagramTileStale = false;
+                                flowchartStates.push_back(std::move(st));
+                            } else {
+                                FlowchartRuntimeState st{};
+                                st.blockIndex = newBlockIdx;
+                                st.layoutDirty = true;
+                                flowchartStates.push_back(std::move(st));
+                            }
+                            reused.flowchartIndex = newFcIdx;
+                            if (static_cast<int>(matchedOldIdx) == prevActiveMindmapOldIdx) {
+                                activeMindmapBlock = static_cast<int>(newBlockIdx);
+                            }
+                        } else if (reused.kind == BlockKind::Table) {
+                            for (size_t r = 0; r < reused.tableRows.size(); ++r) {
+                                auto& row = reused.tableRows[r];
+                                if (r < b.tableRows.size()) {
+                                    row.sourceLine = b.tableRows[r].sourceLine;
+                                }
+                                for (size_t& cellTbIdx : row.cellBoxIndices) {
+                                    if (cellTbIdx < oldBoxes.size()) {
+                                        const size_t newIdx = textBoxes.size();
+                                        textBoxes.push_back(std::move(oldBoxes[cellTbIdx]));
+                                        cellTbIdx = newIdx;
+                                    }
+                                }
+                            }
+                        }
+
+                        preparedBlocks.push_back(std::move(reused));
+                        continue;
+                    }
+                }
+            }
+
             PreparedBlock pb{};
             pb.kind = b.kind;
             pb.headingLevel = b.headingLevel;
@@ -4169,6 +4749,7 @@ struct MarkdownPreview::Impl {
             pb.codeBodyStartLine = b.codeBodyStartLine;
             pb.codeLangDisplay = b.codeLangDisplay;
             pb.tableCols = b.tableCols;
+            pb.blockContentHash = blkHash;
 
             switch (b.kind) {
             case BlockKind::Heading: {
@@ -4247,10 +4828,12 @@ struct MarkdownPreview::Impl {
 
                 prepareMindmapNodeLayouts(pb, baseFontPx, s);
 
-                if (mindmapStates.size() <= mmIdx) {
-                    mindmapStates.resize(mmIdx + 1);
+                MindmapRuntimeState st{};
+                if (mmIdx < oldMindmapStates.size() && !oldMmUsed[mmIdx]) {
+                    oldMmUsed[mmIdx] = true;
+                    st = std::move(oldMindmapStates[mmIdx]);
                 }
-                auto& st = mindmapStates[mmIdx];
+                st.blockIndex = newBlockIdx;
                 if (!st.lastRootText.empty() && st.lastRootText != pb.mindmap.root.text) {
                     st.collapsedIds.clear();
                     st.userModifiedView = false;
@@ -4268,6 +4851,11 @@ struct MarkdownPreview::Impl {
                 st.hoveredNodeId = 0;
                 st.hoveredToggleNodeId = 0;
                 st.hoveredBtn = -1;
+                st.diagramTileStale = false;
+                mindmapStates.push_back(std::move(st));
+                if (static_cast<int>(newBlockIdx) == prevActiveMindmapOldIdx) {
+                    activeMindmapBlock = static_cast<int>(newBlockIdx);
+                }
 
                 LaidOutTextBox box{};
                 box.minLineHeight = bodyLineSpacing;
@@ -4285,10 +4873,12 @@ struct MarkdownPreview::Impl {
 
                 prepareFlowchartLayouts(pb, baseFontPx, s);
 
-                if (flowchartStates.size() <= fcIdx) {
-                    flowchartStates.resize(fcIdx + 1);
+                FlowchartRuntimeState st{};
+                if (fcIdx < oldFlowchartStates.size() && !oldFlowUsed[fcIdx]) {
+                    oldFlowUsed[fcIdx] = true;
+                    st = std::move(oldFlowchartStates[fcIdx]);
                 }
-                auto& st = flowchartStates[fcIdx];
+                st.blockIndex = newBlockIdx;
                 const std::string sig = std::to_string(static_cast<int>(pb.flowchart.direction)) + ":" +
                     (pb.flowchart.nodes.empty() ? std::string{} : pb.flowchart.nodes[0].id);
                 if (!st.lastSignature.empty() && st.lastSignature != sig) {
@@ -4299,6 +4889,11 @@ struct MarkdownPreview::Impl {
                 st.layoutDirty = true;
                 st.hoveredNodeIdx = -1;
                 st.hoveredBtn = -1;
+                st.diagramTileStale = false;
+                flowchartStates.push_back(std::move(st));
+                if (static_cast<int>(newBlockIdx) == prevActiveMindmapOldIdx) {
+                    activeMindmapBlock = static_cast<int>(newBlockIdx);
+                }
 
                 LaidOutTextBox box{};
                 box.minLineHeight = bodyLineSpacing;
@@ -4365,8 +4960,6 @@ struct MarkdownPreview::Impl {
             preparedBlocks.push_back(std::move(pb));
         }
 
-        mindmapStates.resize(mindmapCount);
-        flowchartStates.resize(flowchartCount);
         if (activeMindmapBlock >= static_cast<int>(preparedBlocks.size()) ||
             (activeMindmapBlock >= 0 &&
              preparedBlocks[static_cast<size_t>(activeMindmapBlock)].kind != BlockKind::MindmapBlock &&
@@ -5018,18 +5611,218 @@ struct MarkdownPreview::Impl {
     // [SECTION:WIDTH_REFLOW_LAYOUT] Width-dependent visual reflow (reflowForWidth) and table solver
     // ----------------------------------------------------------------------------
 
+    float currentPadTopPx() const {
+        return printMode ? 0.0f : std::round(8.0f * (static_cast<float>(currentDpi()) / 96.0f));
+    }
+
+    ResizeAnchor captureCurrentResizeAnchor() const {
+        if (preparedBlocks.empty()) {
+            return {};
+        }
+        std::vector<ReflowBlockSpan> spans;
+        spans.reserve(preparedBlocks.size());
+        for (const auto& pb : preparedBlocks) {
+            spans.push_back({pb.cachedBlockTopY, pb.cachedBlockHeight, pb.reflowStale});
+        }
+        return captureResizeAnchor(spans, scrollYPx, currentPadTopPx());
+    }
+
+    // Shared 3-regime table column solver and cell reflow used by both full/exact reflow and chunked backfill.
+    float solveAndLayoutTableBlock(
+        size_t blockIdx,
+        PreparedBlock& b,
+        float blockLeft,
+        float blockW,
+        float tableTopY,
+        float s,
+        float bodyLineSpacing,
+        float containerRadius,
+        bool emitVisuals,
+        bool openedCalloutHeader,
+        float calloutTopY,
+        std::vector<ScrollAnchor>* outAnchors,
+        float padTopForAnchor) {
+        if (b.tableRows.empty() || b.tableCols <= 0) return 0.0f;
+        const int cols = b.tableCols;
+        const float cellPadX = std::round(11.0f * s);
+        const float cellPadY = std::round(7.0f * s);
+
+        std::vector<float> colW(static_cast<size_t>(cols), blockW / cols);
+        float sumIdeal = 0.0f;
+        float sumMin = 0.0f;
+        for (int c = 0; c < cols; ++c) {
+            sumIdeal += b.tableColIdeal[static_cast<size_t>(c)];
+            sumMin += b.tableColMin[static_cast<size_t>(c)];
+        }
+
+        // Three-regime column width solver:
+        // 1) sumIdeal <= blockW: distribute extra slack proportionally to ideal width;
+        // 2) sumMin < blockW < sumIdeal: distribute slack above min by excess^0.72;
+        // 3) sumMin >= blockW: scale down proportionally with a 24*s floor and renormalize.
+        if (sumIdeal > 1.0f) {
+            if (sumIdeal <= blockW) {
+                const float extra = blockW - sumIdeal;
+                for (int c = 0; c < cols; ++c) {
+                    const float share = b.tableColIdeal[static_cast<size_t>(c)] / sumIdeal;
+                    colW[static_cast<size_t>(c)] = b.tableColIdeal[static_cast<size_t>(c)] + extra * share;
+                }
+            } else if (sumMin < blockW) {
+                const float availExtra = blockW - sumMin;
+                std::vector<float> weights(static_cast<size_t>(cols), 0.0f);
+                float totalWeight = 0.0f;
+                for (int c = 0; c < cols; ++c) {
+                    const float excess = std::max(0.0f, b.tableColIdeal[static_cast<size_t>(c)] - b.tableColMin[static_cast<size_t>(c)]);
+                    weights[static_cast<size_t>(c)] = std::pow(excess, 0.72f);
+                    totalWeight += weights[static_cast<size_t>(c)];
+                }
+                for (int c = 0; c < cols; ++c) {
+                    const float add = (totalWeight > 0.01f) ? (availExtra * weights[static_cast<size_t>(c)] / totalWeight) : (availExtra / cols);
+                    colW[static_cast<size_t>(c)] = b.tableColMin[static_cast<size_t>(c)] + add;
+                }
+            } else {
+                const float scaleDown = blockW / sumMin;
+                for (int c = 0; c < cols; ++c) {
+                    colW[static_cast<size_t>(c)] = std::max(24.0f * s, b.tableColMin[static_cast<size_t>(c)] * scaleDown);
+                }
+                float total = 0.0f;
+                for (float w : colW) total += w;
+                if (total > 0.0f) {
+                    const float norm = blockW / total;
+                    for (float& w : colW) w *= norm;
+                }
+            }
+        }
+
+        std::vector<float> colXs;
+        colXs.reserve(static_cast<size_t>(cols) + 1);
+        const float tableLeft = std::round(blockLeft);
+        const float tableRight = std::round(blockLeft + blockW);
+        float cx = tableLeft;
+        colXs.push_back(cx);
+        for (int c = 0; c < cols; ++c) {
+            cx = (c + 1 == cols) ? tableRight : std::round(cx + colW[static_cast<size_t>(c)]);
+            colXs.push_back(cx);
+        }
+
+        const float tableTop = std::round(tableTopY);
+        float ry = tableTop;
+        float headerBottomY = tableTop;
+        std::vector<float> rowYs;
+        if (emitVisuals) {
+            rowYs.reserve(b.tableRows.size() + 1);
+            rowYs.push_back(ry);
+        }
+
+        size_t frameIdx = 0;
+        if (emitVisuals) {
+            frameIdx = visuals.size();
+            visuals.push_back(VisualItem{});
+        }
+
+        for (size_t rIdx = 0; rIdx < b.tableRows.size(); ++rIdx) {
+            const auto& row = b.tableRows[rIdx];
+            if (emitVisuals && outAnchors && !printMode) {
+                const float rowTopY = (rIdx == 0 && openedCalloutHeader) ? calloutTopY : ry;
+                const double anchorY = std::max(0.0, static_cast<double>(rowTopY - padTopForAnchor));
+                outAnchors->push_back({static_cast<double>(std::max(0, row.sourceLine)), anchorY});
+            }
+            float rowH = bodyLineSpacing + cellPadY * 2.0f;
+            for (int c = 0; c < cols && c < static_cast<int>(row.cellBoxIndices.size()); ++c) {
+                const size_t tbIdx = row.cellBoxIndices[static_cast<size_t>(c)];
+                auto& tb = textBoxes[tbIdx];
+                const float actualColW = std::max(12.0f, colXs[static_cast<size_t>(c) + 1] - colXs[static_cast<size_t>(c)]);
+                const float effPadX = std::min(cellPadX, actualColW * 0.2f);
+                const float innerW = std::max(8.0f, actualColW - effPadX * 2.0f);
+                tb.x = colXs[static_cast<size_t>(c)] + effPadX;
+                tb.y = ry + cellPadY;
+                if (!tb.layout && tb.canEvict && tb.needsReflow(innerW)) {
+                    ensureTextBoxLayout(tb);
+                }
+                tb.reflowWidth(innerW);
+                rowH = std::max(rowH, std::ceil(tb.height + cellPadY * 2.0f));
+            }
+
+            const float nextRy = std::round(ry + rowH);
+            const float snappedRowH = nextRy - ry;
+            for (int c = 0; c < cols && c < static_cast<int>(row.cellBoxIndices.size()); ++c) {
+                const size_t tbIdx = row.cellBoxIndices[static_cast<size_t>(c)];
+                auto& tb = textBoxes[tbIdx];
+                const float availH = snappedRowH - cellPadY * 2.0f;
+                if (tb.height < availH - 1.0f) {
+                    tb.y = ry + cellPadY + (availH - tb.height) * 0.5f;
+                }
+                const float cellL = colXs[static_cast<size_t>(c)];
+                const float cellR = colXs[static_cast<size_t>(c) + 1];
+                tb.hasClipRect = true;
+                tb.clipRect = makeRectF(cellL + 1.0f, ry + 1.0f, std::max(cellL + 2.0f, cellR - 1.0f), std::max(ry + 2.0f, nextRy - 1.0f));
+                tb.hasHitRect = true;
+                tb.hitRect = makeRectF(cellL, ry, cellR, nextRy);
+
+                if (emitVisuals) {
+                    visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
+                        makeRectF(cellL, ry, cellR, nextRy), 0.0f, tbIdx));
+                }
+            }
+
+            ry = nextRy;
+            if (emitVisuals) {
+                rowYs.push_back(ry);
+            }
+            if (row.isHeader) headerBottomY = ry;
+        }
+
+        if (emitVisuals) {
+            VisualItem frame{};
+            frame.kind = VisualItem::Kind::TableFrame;
+            frame.rect = makeRectF(tableLeft, tableTop, tableRight, ry);
+            frame.radius = containerRadius;
+            frame.headerBottomY = headerBottomY;
+            frame.colXs = std::move(colXs);
+            frame.rowYs = std::move(rowYs);
+            frame.blockIndex = blockIdx;
+            visuals[frameIdx] = std::move(frame);
+        }
+
+        const float tableH = std::max(1.0f, ry - tableTop);
+        b.lastExactWidth = blockW;
+        b.lastExactContentH = tableH;
+        b.lastExactMinH = static_cast<float>(b.tableRows.size()) * (bodyLineSpacing + cellPadY * 2.0f);
+        b.didWrapAtExactWidth = true;
+        b.reflowStale = false;
+        return ry;
+    }
+
     // Stage 2 layout: positions PreparedBlocks into flat document-space VisualItems for (widthPx, heightPx)
-    // without re-parsing Markdown; solves proportional table columns and clamps scroll state.
+    // without re-parsing Markdown. When interactiveMode is active on documents >40 blocks, lays out only
+    // the viewport-anchored window with DirectWrite/table solver and estimates offscreen blocks in O(1).
     void reflowForWidth(int widthPx, int heightPx) {
+        const bool useIncremental = interactiveResize && !printMode && !blocksDirty &&
+            builtDpi == currentDpi() && preparedBlocks.size() > 40u;
+        reflowForWidthImpl(widthPx, heightPx, useIncremental, useIncremental && resizeAnchor.valid);
+    }
+
+    void reflowForWidthImpl(int widthPx, int heightPx, bool interactiveMode, bool preserveAnchor) {
+        if (inReflow) return;
+        inReflow = true;
+        LARGE_INTEGER rfStart{};
+        if (!printMode) {
+            QueryPerformanceCounter(&rfStart);
+        }
         if (blocksDirty || builtDpi != currentDpi()) {
             rebuildBlocks();
         }
         reflowDirty = false;
         layoutWidthPx = std::max(60, widthPx);
         viewHeightPx = std::max(20, heightPx);
+        if (!interactiveMode) {
+            backfillPending = false;
+            backfillNextBlock = 0;
+            if (hwnd && IsWindow(hwnd)) {
+                KillTimer(hwnd, kBackfillTimerId);
+            }
+        }
         visuals.clear();
         copyButtons.clear();
-        visuals.reserve(preparedBlocks.size() * 3);
 
         const int dpi = currentDpi();
         const float s = dpi / 96.0f;
@@ -5059,9 +5852,48 @@ struct MarkdownPreview::Impl {
         const float quoteTopPad = std::round(2.0f * s);
         const float quoteBotPad = std::round(2.0f * s);
 
+        ResizeAnchor activeAnchor = resizeAnchor;
+        if (preserveAnchor && (!activeAnchor.valid || activeAnchor.blockIndex >= preparedBlocks.size())) {
+            activeAnchor = captureCurrentResizeAnchor();
+        } else if (!preserveAnchor && interactiveMode && !activeAnchor.valid) {
+            activeAnchor = captureCurrentResizeAnchor();
+        }
+
+        size_t exactStart = 0;
+        size_t exactEnd = preparedBlocks.size();
+        if (interactiveMode && preparedBlocks.size() > 40u) {
+            std::vector<float> estHeights(preparedBlocks.size(), bodyLineSpacing);
+            for (size_t i = 0; i < preparedBlocks.size(); ++i) {
+                const auto& pb = preparedBlocks[i];
+                if (pb.lastExactWidth > 0.0f) {
+                    const float approxW = std::max(60.0f * s, contentW - pb.listDepth * listIndentStep);
+                    if (!pb.didWrapAtExactWidth && approxW >= pb.unwrappedBlockWidth + 1.0f &&
+                        pb.lastExactWidth >= pb.unwrappedBlockWidth + 1.0f) {
+                        estHeights[i] = std::max(1.0f, pb.lastExactContentH);
+                    } else {
+                        estHeights[i] = estimateScaledBlockHeight(
+                            pb.lastExactWidth, pb.lastExactContentH, approxW,
+                            pb.lastExactMinH > 0.0f ? pb.lastExactMinH : bodyLineSpacing);
+                    }
+                } else if (pb.cachedBlockHeight > 0.0f) {
+                    estHeights[i] = pb.cachedBlockHeight;
+                }
+            }
+            const size_t anchorIdx = activeAnchor.valid
+                ? std::min(activeAnchor.blockIndex, preparedBlocks.size() - 1u)
+                : 0u;
+            const ExactReflowWindow win = computeExactReflowWindow(
+                estHeights, anchorIdx, static_cast<float>(viewHeightPx));
+            exactStart = win.start;
+            exactEnd = win.end;
+        }
+        visuals.reserve((exactEnd - exactStart) * 3u + 16u);
+
+        constexpr size_t kNoVisual = static_cast<size_t>(-1);
         struct ActiveQuote {
             uint32_t id = 0;
-            size_t visualIdx = 0;
+            size_t visualIdx = kNoVisual;
+            float startY = 0.0f;
             float left = 0.0f;
             float right = 0.0f;
             float contentLeft = 0.0f;
@@ -5079,7 +5911,7 @@ struct MarkdownPreview::Impl {
         float y = padTop;
         std::vector<ScrollAnchor> rawAnchors;
         if (!printMode) {
-            rawAnchors.reserve(preparedBlocks.size() * 2 + 2);
+            rawAnchors.reserve((exactEnd - exactStart) * 2u + 4u);
         }
         auto pushAnchor = [&](int docLine, float blockY) {
             if (printMode) return;
@@ -5087,18 +5919,30 @@ struct MarkdownPreview::Impl {
             rawAnchors.push_back({static_cast<double>(std::max(0, docLine)), anchorY});
         };
 
+        auto materializeOpenQuote = [&](ActiveQuote& aq, float curBottomY) {
+            if (aq.visualIdx != kNoVisual) return;
+            aq.visualIdx = visuals.size();
+            VisualItem qc{};
+            qc.kind = VisualItem::Kind::QuoteCard;
+            qc.rect = makeRectF(aq.left, aq.startY, aq.right, std::max(aq.startY + quoteTopPad, curBottomY));
+            qc.radius = aq.radius;
+            qc.quoteDepth = aq.depth;
+            qc.callout = aq.callout;
+            visuals.push_back(std::move(qc));
+        };
+
         auto closeQuotesDownTo = [&](size_t targetDepth) {
-            const bool closedAny = openQuotes.size() > targetDepth;
             while (openQuotes.size() > targetDepth) {
                 const auto q = openQuotes.back();
                 openQuotes.pop_back();
                 y += quoteBotPad;
-                visuals[q.visualIdx].rect.bottom = y;
+                if (q.visualIdx != kNoVisual && q.visualIdx < visuals.size()) {
+                    visuals[q.visualIdx].rect.bottom = y;
+                }
                 if (openQuotes.size() == targetDepth) {
                     y += std::round((openQuotes.empty() ? 10.0f : 8.0f) * s);
                 }
             }
-            (void)closedAny;
         };
 
         auto emitListMarker = [&](const PreparedBlock& b, float anchorX, float firstLineY, float firstLineBaseline, float firstLineH) {
@@ -5139,8 +5983,13 @@ struct MarkdownPreview::Impl {
             }
         };
 
+        float anchorNewTopY = 0.0f;
+        float anchorNewHeight = 1.0f;
+        bool anchorCaptured = false;
+
         for (size_t i = 0; i < preparedBlocks.size(); ++i) {
-            const auto& b = preparedBlocks[i];
+            auto& b = preparedBlocks[i];
+            const bool inExact = (i >= exactStart && i < exactEnd);
 
             size_t common = 0;
             while (common < openQuotes.size() && common < b.quoteIds.size() &&
@@ -5148,6 +5997,14 @@ struct MarkdownPreview::Impl {
                 ++common;
             }
             closeQuotesDownTo(common);
+
+            if (inExact) {
+                for (auto& oq : openQuotes) {
+                    if (oq.visualIdx == kNoVisual) {
+                        materializeOpenQuote(oq, y);
+                    }
+                }
+            }
 
             bool openedCalloutHeader = false;
             float calloutTopY = y;
@@ -5181,18 +6038,9 @@ struct MarkdownPreview::Impl {
                 }
 
                 const float qRadius = currentContainerRadius();
-                const size_t qVisIdx = visuals.size();
-                VisualItem qc{};
-                qc.kind = VisualItem::Kind::QuoteCard;
-                qc.rect = makeRectF(outerLeft, y, std::max(outerLeft + 80.0f * s, outerRight), y + quoteTopPad);
-                qc.radius = qRadius;
-                qc.quoteDepth = static_cast<int>(d + 1);
-                qc.callout = ck;
-                visuals.push_back(std::move(qc));
-
                 ActiveQuote aq{};
                 aq.id = qid;
-                aq.visualIdx = qVisIdx;
+                aq.startY = y;
                 aq.left = outerLeft;
                 aq.right = std::max(outerLeft + 80.0f * s, outerRight);
                 aq.contentLeft = aq.left + quoteInnerLeft;
@@ -5200,6 +6048,9 @@ struct MarkdownPreview::Impl {
                 aq.radius = qRadius;
                 aq.depth = static_cast<int>(d + 1);
                 aq.callout = ck;
+                if (inExact) {
+                    materializeOpenQuote(aq, y + quoteTopPad);
+                }
                 openQuotes.push_back(aq);
 
                 y += quoteTopPad;
@@ -5210,11 +6061,13 @@ struct MarkdownPreview::Impl {
                         calloutTopY = cardStartY;
                     }
                     const float hdrH = std::round(22.0f * s);
-                    VisualItem ch{};
-                    ch.kind = VisualItem::Kind::CalloutHeader;
-                    ch.rect = makeRectF(aq.contentLeft, y, aq.contentRight, y + hdrH);
-                    ch.callout = ck;
-                    visuals.push_back(std::move(ch));
+                    if (inExact) {
+                        VisualItem ch{};
+                        ch.kind = VisualItem::Kind::CalloutHeader;
+                        ch.rect = makeRectF(aq.contentLeft, y, aq.contentRight, y + hdrH);
+                        ch.callout = ck;
+                        visuals.push_back(std::move(ch));
+                    }
                     y += hdrH + std::round(4.0f * s);
                 }
             }
@@ -5237,6 +6090,7 @@ struct MarkdownPreview::Impl {
                 ? (padLeft + b.listDepth * listIndentStep)
                 : std::min(containerRight - 60.0f * s, containerLeft + relListDepth * listIndentStep);
             const float blockW = std::max(60.0f * s, containerRight - blockLeft);
+            b.cachedTargetWidth = blockW;
             float markerAnchorX = blockLeft;
             if (!openQuotes.empty() && relListDepth == 0 && b.listDepth > 0) {
                 for (const auto& oq : openQuotes) {
@@ -5252,6 +6106,9 @@ struct MarkdownPreview::Impl {
             }
 
             const int endAnchorLine = std::max(b.sourceStartLine + 1, b.sourceEndLine);
+            float blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
+            float blockSpanBotY = y;
+
             switch (b.kind) {
             case BlockKind::Heading: {
                 const int lvl = std::clamp(b.headingLevel, 1, 6);
@@ -5261,56 +6118,108 @@ struct MarkdownPreview::Impl {
                     y += std::round(6.0f * s);
                 }
                 auto& tb = textBoxes[b.textBoxIndex];
-                tb.x = blockLeft;
-                tb.y = y;
-                if (!tb.layout && tb.canEvict && tb.needsReflow(blockW)) {
-                    ensureTextBoxLayout(tb);
+                const float textTopY = y;
+                float textH = tb.minLineHeight;
+                if (inExact) {
+                    tb.x = blockLeft;
+                    tb.y = y;
+                    if (!tb.layout && tb.canEvict && tb.needsReflow(blockW)) {
+                        ensureTextBoxLayout(tb);
+                    }
+                    tb.reflowWidth(blockW);
+                    textH = tb.height;
+                    b.lastExactWidth = blockW;
+                    b.lastExactContentH = tb.height;
+                    b.lastExactMinH = tb.minLineHeight;
+                    b.didWrapAtExactWidth = tb.didSoftWrap;
+                    b.unwrappedBlockWidth = tb.unwrappedWidth;
+                    b.reflowStale = false;
+                    emitListMarker(b, markerAnchorX, tb.y, tb.firstLineBaseline, tb.minLineHeight);
+                    auto hVis = VisualItem::make(VisualItem::Kind::TextBoxRef,
+                        makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex);
+                    hVis.isHeading = true;
+                    hVis.blockIndex = i;
+                    visuals.push_back(std::move(hVis));
+                } else {
+                    if (b.lastExactWidth > 0.0f) {
+                        if (!b.didWrapAtExactWidth && blockW >= b.unwrappedBlockWidth + 1.0f &&
+                            b.lastExactWidth >= b.unwrappedBlockWidth + 1.0f) {
+                            textH = b.lastExactContentH;
+                        } else {
+                            textH = estimateScaledBlockHeight(b.lastExactWidth, b.lastExactContentH, blockW, tb.minLineHeight);
+                        }
+                    } else if (tb.hasMeasuredOnce) {
+                        textH = tb.height;
+                    }
+                    b.reflowStale = true;
                 }
-                tb.reflowWidth(blockW);
-                emitListMarker(b, markerAnchorX, tb.y, tb.firstLineBaseline, tb.minLineHeight);
-                auto hVis = VisualItem::make(VisualItem::Kind::TextBoxRef,
-                    makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex);
-                hVis.isHeading = true;
-                hVis.blockIndex = i;
-                visuals.push_back(std::move(hVis));
-                y += tb.height;
+                y += textH;
 
-                const float blockTopY = openedCalloutHeader ? calloutTopY : tb.y;
-                float blockBotY = y;
+                blockSpanTopY = openedCalloutHeader ? calloutTopY : textTopY;
+                blockSpanBotY = y;
                 if (lvl == 1) {
                     y += std::round(7.0f * s);
                     const float rh = std::max(1.0f, std::round(1.0f * s));
-                    visuals.push_back(VisualItem::make(VisualItem::Kind::HeadingRule,
-                        makeRectF(blockLeft, y, blockLeft + blockW, y + rh), rh * 0.5f, 0));
-                    blockBotY = y + rh;
+                    if (inExact) {
+                        visuals.push_back(VisualItem::make(VisualItem::Kind::HeadingRule,
+                            makeRectF(blockLeft, y, blockLeft + blockW, y + rh), rh * 0.5f, 0));
+                    }
+                    blockSpanBotY = y + rh;
                     y += isLastInInnerQuote ? std::round(4.0f * s) : std::round(13.0f * s);
                 } else {
                     y += isLastInInnerQuote ? std::round(2.0f * s) : std::round(9.0f * s);
                 }
-                pushAnchor(b.sourceStartLine, blockTopY);
-                pushAnchor(endAnchorLine, std::max(blockTopY, blockBotY));
+                if (inExact) {
+                    pushAnchor(b.sourceStartLine, blockSpanTopY);
+                    pushAnchor(endAnchorLine, std::max(blockSpanTopY, blockSpanBotY));
+                }
                 break;
             }
 
             case BlockKind::Paragraph: {
                 auto& tb = textBoxes[b.textBoxIndex];
-                tb.x = blockLeft;
-                tb.y = y;
-                if (!tb.layout && tb.canEvict && tb.needsReflow(blockW)) {
-                    ensureTextBoxLayout(tb);
+                const float textTopY = y;
+                float textH = tb.minLineHeight;
+                if (inExact) {
+                    tb.x = blockLeft;
+                    tb.y = y;
+                    if (!tb.layout && tb.canEvict && tb.needsReflow(blockW)) {
+                        ensureTextBoxLayout(tb);
+                    }
+                    tb.reflowWidth(blockW);
+                    textH = tb.height;
+                    b.lastExactWidth = blockW;
+                    b.lastExactContentH = tb.height;
+                    b.lastExactMinH = tb.minLineHeight;
+                    b.didWrapAtExactWidth = tb.didSoftWrap;
+                    b.unwrappedBlockWidth = tb.unwrappedWidth;
+                    b.reflowStale = false;
+                    emitListMarker(b, markerAnchorX, tb.y, tb.firstLineBaseline, bodyLineSpacing);
+                    visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
+                        makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex));
+                } else {
+                    if (b.lastExactWidth > 0.0f) {
+                        if (!b.didWrapAtExactWidth && blockW >= b.unwrappedBlockWidth + 1.0f &&
+                            b.lastExactWidth >= b.unwrappedBlockWidth + 1.0f) {
+                            textH = b.lastExactContentH;
+                        } else {
+                            textH = estimateScaledBlockHeight(b.lastExactWidth, b.lastExactContentH, blockW, tb.minLineHeight);
+                        }
+                    } else if (tb.hasMeasuredOnce) {
+                        textH = tb.height;
+                    }
+                    b.reflowStale = true;
                 }
-                tb.reflowWidth(blockW);
-                emitListMarker(b, markerAnchorX, tb.y, tb.firstLineBaseline, bodyLineSpacing);
-                visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
-                    makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex));
-                const float blockTopY = openedCalloutHeader ? calloutTopY : tb.y;
-                const float blockBotY = std::max(blockTopY, tb.y + tb.height);
-                pushAnchor(b.sourceStartLine, blockTopY);
-                pushAnchor(endAnchorLine, blockBotY);
+                blockSpanTopY = openedCalloutHeader ? calloutTopY : textTopY;
+                blockSpanBotY = std::max(blockSpanTopY, textTopY + textH);
+                if (inExact) {
+                    pushAnchor(b.sourceStartLine, blockSpanTopY);
+                    pushAnchor(endAnchorLine, blockSpanBotY);
+                }
                 const float afterGap = isLastInInnerQuote
                     ? 0.0f
                     : std::round((b.listDepth > 0 ? 6.0f : (!openQuotes.empty() ? 8.0f : 10.0f)) * s);
-                y += tb.height + afterGap;
+                y += textH + afterGap;
                 break;
             }
 
@@ -5322,48 +6231,74 @@ struct MarkdownPreview::Impl {
                 const float padY = std::round(10.0f * s);
 
                 auto& tb = textBoxes[b.textBoxIndex];
-                tb.x = blockLeft + padX;
-                tb.y = y + hdrH + padY;
                 const float codeInnerW = std::max(50.0f * s, blockW - padX * 2.0f);
-                if (!tb.layout && tb.canEvict && tb.needsReflow(codeInnerW)) {
-                    ensureTextBoxLayout(tb);
+                float textH = tb.minLineHeight;
+                if (inExact) {
+                    tb.x = blockLeft + padX;
+                    tb.y = y + hdrH + padY;
+                    if (!tb.layout && tb.canEvict && tb.needsReflow(codeInnerW)) {
+                        ensureTextBoxLayout(tb);
+                    }
+                    tb.reflowWidth(codeInnerW);
+                    textH = tb.height;
+                    b.lastExactWidth = codeInnerW;
+                    b.lastExactContentH = tb.height;
+                    b.lastExactMinH = tb.minLineHeight;
+                    b.didWrapAtExactWidth = tb.didSoftWrap;
+                    b.unwrappedBlockWidth = tb.unwrappedWidth;
+                    b.reflowStale = false;
+                } else {
+                    if (b.lastExactWidth > 0.0f) {
+                        if (!b.didWrapAtExactWidth && codeInnerW >= b.unwrappedBlockWidth + 1.0f &&
+                            b.lastExactWidth >= b.unwrappedBlockWidth + 1.0f) {
+                            textH = b.lastExactContentH;
+                        } else {
+                            textH = estimateScaledBlockHeight(b.lastExactWidth, b.lastExactContentH, codeInnerW, tb.minLineHeight);
+                        }
+                    } else if (tb.hasMeasuredOnce) {
+                        textH = tb.height;
+                    }
+                    b.reflowStale = true;
                 }
-                tb.reflowWidth(codeInnerW);
-                const float cardH = hdrH + tb.height + padY * 2.0f;
+                const float cardH = hdrH + textH + padY * 2.0f;
 
-                emitListMarker(b, markerAnchorX, y + std::round(4.0f * s), bodyLineBaseline, bodyLineSpacing);
+                if (inExact) {
+                    emitListMarker(b, markerAnchorX, y + std::round(4.0f * s), bodyLineBaseline, bodyLineSpacing);
 
-                const float btnW = std::round(56.0f * s);
-                const float btnH = std::max(std::round(16.0f * s), hdrH - btnPad * 2.0f);
-                const float btnRight = blockLeft + blockW - btnPad;
-                const float btnTop = y + btnPad;
-                const D2D1_RECT_F copyBtnR = makeRectF(btnRight - btnW, btnTop, btnRight, btnTop + btnH);
-                const float copyBtnRRad = apple::concentricRadius(
-                    cardRadius, btnPad, std::round(apple::kMinControlRadiusDp * s));
+                    const float btnW = std::round(56.0f * s);
+                    const float btnH = std::max(std::round(16.0f * s), hdrH - btnPad * 2.0f);
+                    const float btnRight = blockLeft + blockW - btnPad;
+                    const float btnTop = y + btnPad;
+                    const D2D1_RECT_F copyBtnR = makeRectF(btnRight - btnW, btnTop, btnRight, btnTop + btnH);
+                    const float copyBtnRRad = apple::concentricRadius(
+                        cardRadius, btnPad, std::round(apple::kMinControlRadiusDp * s));
 
-                VisualItem card{};
-                card.kind = VisualItem::Kind::CodeBlockCard;
-                card.rect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
-                card.radius = cardRadius;
-                card.label = b.codeLangDisplay;
-                card.headerBottomY = y + hdrH;
-                card.copyBtnRect = copyBtnR;
-                card.copyBtnRadius = copyBtnRRad;
-                card.blockIndex = i;
-                visuals.push_back(std::move(card));
+                    VisualItem card{};
+                    card.kind = VisualItem::Kind::CodeBlockCard;
+                    card.rect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
+                    card.radius = cardRadius;
+                    card.label = b.codeLangDisplay;
+                    card.headerBottomY = y + hdrH;
+                    card.copyBtnRect = copyBtnR;
+                    card.copyBtnRadius = copyBtnRRad;
+                    card.blockIndex = i;
+                    visuals.push_back(std::move(card));
 
-                copyButtons.push_back({copyBtnR, i});
+                    copyButtons.push_back({copyBtnR, i});
 
-                visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
-                    makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex));
-
-                const float cardTop = openedCalloutHeader ? calloutTopY : y;
-                const float cardBot = std::max(cardTop, y + cardH);
-                pushAnchor(b.sourceStartLine, cardTop);
-                if (b.codeBodyStartLine > b.sourceStartLine && b.codeBodyStartLine < endAnchorLine) {
-                    pushAnchor(b.codeBodyStartLine, std::max(cardTop, tb.y));
+                    visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
+                        makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex));
                 }
-                pushAnchor(endAnchorLine, cardBot);
+
+                blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
+                blockSpanBotY = std::max(blockSpanTopY, y + cardH);
+                if (inExact) {
+                    pushAnchor(b.sourceStartLine, blockSpanTopY);
+                    if (b.codeBodyStartLine > b.sourceStartLine && b.codeBodyStartLine < endAnchorLine) {
+                        pushAnchor(b.codeBodyStartLine, std::max(blockSpanTopY, tb.y));
+                    }
+                    pushAnchor(endAnchorLine, blockSpanBotY);
+                }
 
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
@@ -5381,34 +6316,46 @@ struct MarkdownPreview::Impl {
                 const float actualH = rawH * mathScale;
                 const float cardH = std::max(bodyLineSpacing + padY * 2.0f, actualH + padY * 2.0f);
 
-                emitListMarker(b, markerAnchorX, y + padY, bodyLineBaseline, bodyLineSpacing);
+                if (inExact) {
+                    emitListMarker(b, markerAnchorX, y + padY, bodyLineBaseline, bodyLineSpacing);
 
-                VisualItem card{};
-                card.kind = VisualItem::Kind::MathBlockCard;
-                card.rect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
-                card.radius = std::round(6.0f * s);
-                card.textBoxIndex = b.textBoxIndex;
-                card.blockIndex = i;
-                card.mathBox = b.mathBox;
-                card.mathScale = mathScale;
-                card.mathOriginX = (scaledW > innerW)
-                    ? (blockLeft + padX)
-                    : (blockLeft + padX + (innerW - scaledW) * 0.5f);
-                card.mathBaselineY = y + (cardH - actualH) * 0.5f + rawA * mathScale;
-                visuals.push_back(std::move(card));
+                    VisualItem card{};
+                    card.kind = VisualItem::Kind::MathBlockCard;
+                    card.rect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
+                    card.radius = std::round(6.0f * s);
+                    card.textBoxIndex = b.textBoxIndex;
+                    card.blockIndex = i;
+                    card.mathBox = b.mathBox;
+                    card.mathScale = mathScale;
+                    card.mathOriginX = (scaledW > innerW)
+                        ? (blockLeft + padX)
+                        : (blockLeft + padX + (innerW - scaledW) * 0.5f);
+                    card.mathBaselineY = y + (cardH - actualH) * 0.5f + rawA * mathScale;
+                    visuals.push_back(std::move(card));
 
-                auto& tb = textBoxes[b.textBoxIndex];
-                tb.x = card.rect.left;
-                tb.y = card.rect.top;
-                tb.width = blockW;
-                tb.height = cardH;
-                tb.hasHitRect = true;
-                tb.hitRect = card.rect;
+                    auto& tb = textBoxes[b.textBoxIndex];
+                    tb.x = card.rect.left;
+                    tb.y = card.rect.top;
+                    tb.width = blockW;
+                    tb.height = cardH;
+                    tb.hasHitRect = true;
+                    tb.hitRect = card.rect;
+                    b.lastExactWidth = blockW;
+                    b.lastExactContentH = cardH;
+                    b.lastExactMinH = cardH;
+                    b.didWrapAtExactWidth = false;
+                    b.unwrappedBlockWidth = rawW + padX * 2.0f;
+                    b.reflowStale = false;
+                } else {
+                    b.reflowStale = true;
+                }
 
-                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
-                const float blockBotY = std::max(blockTopY, y + cardH);
-                pushAnchor(b.sourceStartLine, blockTopY);
-                pushAnchor(endAnchorLine, blockBotY);
+                blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
+                blockSpanBotY = std::max(blockSpanTopY, y + cardH);
+                if (inExact) {
+                    pushAnchor(b.sourceStartLine, blockSpanTopY);
+                    pushAnchor(endAnchorLine, blockSpanBotY);
+                }
 
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(8.0f * s));
                 break;
@@ -5427,61 +6374,72 @@ struct MarkdownPreview::Impl {
                 const float canvasH = std::clamp(std::round(natH), std::round(240.0f * s), std::round(440.0f * s));
                 const float cardH = hdrH + canvasH;
 
-                emitListMarker(b, markerAnchorX, y + std::round(6.0f * s), bodyLineBaseline, bodyLineSpacing);
+                if (inExact) {
+                    emitListMarker(b, markerAnchorX, y + std::round(6.0f * s), bodyLineBaseline, bodyLineSpacing);
 
-                st.cardRect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
-                st.headerRect = makeRectF(blockLeft, y, blockLeft + blockW, y + hdrH);
-                st.canvasRect = makeRectF(blockLeft + 1.0f, y + hdrH, blockLeft + blockW - 1.0f, y + cardH - 1.0f);
-                st.cardRadius = cardRadius;
-                st.btnRadius = apple::concentricRadius(
-                    cardRadius, btnPad, std::round(apple::kMinControlRadiusDp * s));
+                    st.cardRect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
+                    st.headerRect = makeRectF(blockLeft, y, blockLeft + blockW, y + hdrH);
+                    st.canvasRect = makeRectF(blockLeft + 1.0f, y + hdrH, blockLeft + blockW - 1.0f, y + cardH - 1.0f);
+                    st.cardRadius = cardRadius;
+                    st.btnRadius = apple::concentricRadius(
+                        cardRadius, btnPad, std::round(apple::kMinControlRadiusDp * s));
 
-                const float btnH = std::max(std::round(18.0f * s), hdrH - btnPad * 2.0f);
-                const float btnTop = y + btnPad;
-                const float btnGap = std::round(4.0f * s);
-                const float minTitleReserve = blockLeft + std::round(96.0f * s);
-                float curRight = blockLeft + blockW - btnPad;
+                    const float btnH = std::max(std::round(18.0f * s), hdrH - btnPad * 2.0f);
+                    const float btnTop = y + btnPad;
+                    const float btnGap = std::round(4.0f * s);
+                    const float minTitleReserve = blockLeft + std::round(96.0f * s);
+                    float curRight = blockLeft + blockW - btnPad;
 
-                auto placeBtn = [&](float w) -> D2D1_RECT_F {
-                    if (curRight - w < minTitleReserve) return makeRectF(0, 0, 0, 0);
-                    D2D1_RECT_F r = makeRectF(curRight - w, btnTop, curRight, btnTop + btnH);
-                    curRight = r.left - btnGap;
-                    return r;
-                };
+                    auto placeBtn = [&](float w) -> D2D1_RECT_F {
+                        if (curRight - w < minTitleReserve) return makeRectF(0, 0, 0, 0);
+                        D2D1_RECT_F r = makeRectF(curRight - w, btnTop, curRight, btnTop + btnH);
+                        curRight = r.left - btnGap;
+                        return r;
+                    };
 
-                st.toolbar = {};
-                st.toolbar.fitBtnRect = placeBtn(std::round((englishUi ? 38.0f : 44.0f) * s));
-                st.toolbar.zoomInBtnRect = placeBtn(std::round(24.0f * s));
-                st.toolbar.zoomPctRect = placeBtn(std::round(40.0f * s));
-                st.toolbar.zoomOutBtnRect = placeBtn(std::round(24.0f * s));
-                curRight -= std::round(3.0f * s);
-                st.toolbar.layoutBtnRect = placeBtn(std::round((englishUi ? 76.0f : 68.0f) * s));
+                    st.toolbar = {};
+                    st.toolbar.fitBtnRect = placeBtn(std::round((englishUi ? 38.0f : 44.0f) * s));
+                    st.toolbar.zoomInBtnRect = placeBtn(std::round(24.0f * s));
+                    st.toolbar.zoomPctRect = placeBtn(std::round(40.0f * s));
+                    st.toolbar.zoomOutBtnRect = placeBtn(std::round(24.0f * s));
+                    curRight -= std::round(3.0f * s);
+                    st.toolbar.layoutBtnRect = placeBtn(std::round((englishUi ? 76.0f : 68.0f) * s));
 
-                if (!st.userModifiedView) {
-                    fitMindmapToCanvas(b.mindmapIndex, s);
+                    if (!st.userModifiedView) {
+                        fitMindmapToCanvas(b.mindmapIndex, s);
+                    }
+
+                    VisualItem card{};
+                    card.kind = VisualItem::Kind::MindmapCard;
+                    card.rect = st.cardRect;
+                    card.radius = cardRadius;
+                    card.textBoxIndex = b.textBoxIndex;
+                    card.blockIndex = i;
+                    card.mindmapIndex = b.mindmapIndex;
+                    card.headerBottomY = y + hdrH;
+                    visuals.push_back(std::move(card));
+
+                    auto& tb = textBoxes[b.textBoxIndex];
+                    tb.x = st.cardRect.left;
+                    tb.y = st.cardRect.top;
+                    tb.width = blockW;
+                    tb.height = cardH;
+                    tb.hasHitRect = false;
+                    b.lastExactWidth = blockW;
+                    b.lastExactContentH = cardH;
+                    b.lastExactMinH = cardH;
+                    b.didWrapAtExactWidth = false;
+                    b.reflowStale = false;
+                } else {
+                    b.reflowStale = true;
                 }
 
-                VisualItem card{};
-                card.kind = VisualItem::Kind::MindmapCard;
-                card.rect = st.cardRect;
-                card.radius = cardRadius;
-                card.textBoxIndex = b.textBoxIndex;
-                card.blockIndex = i;
-                card.mindmapIndex = b.mindmapIndex;
-                card.headerBottomY = y + hdrH;
-                visuals.push_back(std::move(card));
-
-                auto& tb = textBoxes[b.textBoxIndex];
-                tb.x = st.cardRect.left;
-                tb.y = st.cardRect.top;
-                tb.width = blockW;
-                tb.height = cardH;
-                tb.hasHitRect = false;
-
-                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
-                const float blockBotY = std::max(blockTopY, y + cardH);
-                pushAnchor(b.sourceStartLine, blockTopY);
-                pushAnchor(endAnchorLine, blockBotY);
+                blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
+                blockSpanBotY = std::max(blockSpanTopY, y + cardH);
+                if (inExact) {
+                    pushAnchor(b.sourceStartLine, blockSpanTopY);
+                    pushAnchor(endAnchorLine, blockSpanBotY);
+                }
 
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
@@ -5500,227 +6458,169 @@ struct MarkdownPreview::Impl {
                 const float canvasH = std::clamp(std::round(natH), std::round(210.0f * s), std::round(440.0f * s));
                 const float cardH = hdrH + canvasH;
 
-                emitListMarker(b, markerAnchorX, y + std::round(6.0f * s), bodyLineBaseline, bodyLineSpacing);
+                if (inExact) {
+                    emitListMarker(b, markerAnchorX, y + std::round(6.0f * s), bodyLineBaseline, bodyLineSpacing);
 
-                st.cardRect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
-                st.headerRect = makeRectF(blockLeft, y, blockLeft + blockW, y + hdrH);
-                st.canvasRect = makeRectF(blockLeft + 1.0f, y + hdrH, blockLeft + blockW - 1.0f, y + cardH - 1.0f);
-                st.cardRadius = cardRadius;
-                st.btnRadius = apple::concentricRadius(
-                    cardRadius, btnPad, std::round(apple::kMinControlRadiusDp * s));
+                    st.cardRect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
+                    st.headerRect = makeRectF(blockLeft, y, blockLeft + blockW, y + hdrH);
+                    st.canvasRect = makeRectF(blockLeft + 1.0f, y + hdrH, blockLeft + blockW - 1.0f, y + cardH - 1.0f);
+                    st.cardRadius = cardRadius;
+                    st.btnRadius = apple::concentricRadius(
+                        cardRadius, btnPad, std::round(apple::kMinControlRadiusDp * s));
 
-                const float btnH = std::max(std::round(18.0f * s), hdrH - btnPad * 2.0f);
-                const float btnTop = y + btnPad;
-                const float btnGap = std::round(4.0f * s);
-                const float minTitleReserve = blockLeft + std::round(96.0f * s);
-                float curRight = blockLeft + blockW - btnPad;
-                auto placeBtn = [&](float w) -> D2D1_RECT_F {
-                    if (curRight - w < minTitleReserve) return makeRectF(0, 0, 0, 0);
-                    D2D1_RECT_F r = makeRectF(curRight - w, btnTop, curRight, btnTop + btnH);
-                    curRight = r.left - btnGap;
-                    return r;
-                };
+                    const float btnH = std::max(std::round(18.0f * s), hdrH - btnPad * 2.0f);
+                    const float btnTop = y + btnPad;
+                    const float btnGap = std::round(4.0f * s);
+                    const float minTitleReserve = blockLeft + std::round(96.0f * s);
+                    float curRight = blockLeft + blockW - btnPad;
+                    auto placeBtn = [&](float w) -> D2D1_RECT_F {
+                        if (curRight - w < minTitleReserve) return makeRectF(0, 0, 0, 0);
+                        D2D1_RECT_F r = makeRectF(curRight - w, btnTop, curRight, btnTop + btnH);
+                        curRight = r.left - btnGap;
+                        return r;
+                    };
 
-                st.toolbar = {};
-                st.toolbar.fitBtnRect = placeBtn(std::round((englishUi ? 38.0f : 44.0f) * s));
-                st.toolbar.zoomInBtnRect = placeBtn(std::round(24.0f * s));
-                st.toolbar.zoomPctRect = placeBtn(std::round(40.0f * s));
-                st.toolbar.zoomOutBtnRect = placeBtn(std::round(24.0f * s));
+                    st.toolbar = {};
+                    st.toolbar.fitBtnRect = placeBtn(std::round((englishUi ? 38.0f : 44.0f) * s));
+                    st.toolbar.zoomInBtnRect = placeBtn(std::round(24.0f * s));
+                    st.toolbar.zoomPctRect = placeBtn(std::round(40.0f * s));
+                    st.toolbar.zoomOutBtnRect = placeBtn(std::round(24.0f * s));
 
-                if (!st.userModifiedView) {
-                    fitFlowchartToCanvas(b.flowchartIndex, s);
+                    if (!st.userModifiedView) {
+                        fitFlowchartToCanvas(b.flowchartIndex, s);
+                    }
+
+                    VisualItem card{};
+                    card.kind = VisualItem::Kind::FlowchartCard;
+                    card.rect = st.cardRect;
+                    card.radius = cardRadius;
+                    card.textBoxIndex = b.textBoxIndex;
+                    card.blockIndex = i;
+                    card.flowchartIndex = b.flowchartIndex;
+                    card.headerBottomY = y + hdrH;
+                    visuals.push_back(std::move(card));
+
+                    auto& tb = textBoxes[b.textBoxIndex];
+                    tb.x = st.cardRect.left;
+                    tb.y = st.cardRect.top;
+                    tb.width = blockW;
+                    tb.height = cardH;
+                    tb.hasHitRect = false;
+                    b.lastExactWidth = blockW;
+                    b.lastExactContentH = cardH;
+                    b.lastExactMinH = cardH;
+                    b.didWrapAtExactWidth = false;
+                    b.reflowStale = false;
+                } else {
+                    b.reflowStale = true;
                 }
 
-                VisualItem card{};
-                card.kind = VisualItem::Kind::FlowchartCard;
-                card.rect = st.cardRect;
-                card.radius = cardRadius;
-                card.textBoxIndex = b.textBoxIndex;
-                card.blockIndex = i;
-                card.flowchartIndex = b.flowchartIndex;
-                card.headerBottomY = y + hdrH;
-                visuals.push_back(std::move(card));
-
-                auto& tb = textBoxes[b.textBoxIndex];
-                tb.x = st.cardRect.left;
-                tb.y = st.cardRect.top;
-                tb.width = blockW;
-                tb.height = cardH;
-                tb.hasHitRect = false;
-
-                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
-                const float blockBotY = std::max(blockTopY, y + cardH);
-                pushAnchor(b.sourceStartLine, blockTopY);
-                pushAnchor(endAnchorLine, blockBotY);
+                blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
+                blockSpanBotY = std::max(blockSpanTopY, y + cardH);
+                if (inExact) {
+                    pushAnchor(b.sourceStartLine, blockSpanTopY);
+                    pushAnchor(endAnchorLine, blockSpanBotY);
+                }
 
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
             }
 
             case BlockKind::Hr: {
-                emitListMarker(b, markerAnchorX, y, bodyLineBaseline, bodyLineSpacing);
-                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
+                if (inExact) {
+                    emitListMarker(b, markerAnchorX, y, bodyLineBaseline, bodyLineSpacing);
+                }
+                blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
                 y += std::round(8.0f * s);
                 const float hh = std::max(1.0f, std::round(1.5f * s));
-                visuals.push_back(VisualItem::make(VisualItem::Kind::HrLine,
-                    makeRectF(blockLeft, y, blockLeft + blockW, y + hh), hh * 0.5f, 0));
-                const float blockBotY = std::max(blockTopY, y + hh);
-                pushAnchor(b.sourceStartLine, blockTopY);
-                pushAnchor(endAnchorLine, blockBotY);
+                if (inExact) {
+                    visuals.push_back(VisualItem::make(VisualItem::Kind::HrLine,
+                        makeRectF(blockLeft, y, blockLeft + blockW, y + hh), hh * 0.5f, 0));
+                }
+                blockSpanBotY = std::max(blockSpanTopY, y + hh);
+                b.lastExactWidth = blockW;
+                b.lastExactContentH = std::max(1.0f, blockSpanBotY - blockSpanTopY);
+                b.lastExactMinH = b.lastExactContentH;
+                b.didWrapAtExactWidth = false;
+                b.reflowStale = !inExact;
+                if (inExact) {
+                    pushAnchor(b.sourceStartLine, blockSpanTopY);
+                    pushAnchor(endAnchorLine, blockSpanBotY);
+                }
                 y += isLastInInnerQuote ? std::round(4.0f * s) : std::round(16.0f * s);
                 break;
             }
 
             case BlockKind::BlankSpacer: {
-                const float blockTopY = openedCalloutHeader ? calloutTopY : y;
+                blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
                 if (b.blankLines > 0) {
                     y += static_cast<float>(b.blankLines) * bodyLineSpacing;
                 }
-                const float blockBotY = std::max(blockTopY, y);
-                pushAnchor(b.sourceStartLine, blockTopY);
-                pushAnchor(endAnchorLine, blockBotY);
+                blockSpanBotY = std::max(blockSpanTopY, y);
+                b.lastExactWidth = blockW;
+                b.lastExactContentH = std::max(1.0f, blockSpanBotY - blockSpanTopY);
+                b.lastExactMinH = b.lastExactContentH;
+                b.didWrapAtExactWidth = false;
+                b.reflowStale = !inExact;
+                if (inExact) {
+                    pushAnchor(b.sourceStartLine, blockSpanTopY);
+                    pushAnchor(endAnchorLine, blockSpanBotY);
+                }
                 break;
             }
 
             case BlockKind::Table: {
                 if (b.tableRows.empty() || b.tableCols <= 0) break;
-                const int cols = b.tableCols;
-                const float cellPadX = std::round(11.0f * s);
                 const float cellPadY = std::round(7.0f * s);
-
-                emitListMarker(b, markerAnchorX, y + cellPadY, bodyLineBaseline, bodyLineSpacing);
-
-                std::vector<float> colW(static_cast<size_t>(cols), blockW / cols);
-                float sumIdeal = 0.0f;
-                float sumMin = 0.0f;
-                for (int c = 0; c < cols; ++c) {
-                    sumIdeal += b.tableColIdeal[static_cast<size_t>(c)];
-                    sumMin += b.tableColMin[static_cast<size_t>(c)];
+                if (inExact) {
+                    emitListMarker(b, markerAnchorX, y + cellPadY, bodyLineBaseline, bodyLineSpacing);
+                    const float ry = solveAndLayoutTableBlock(
+                        i, b, blockLeft, blockW, y, s, bodyLineSpacing, currentContainerRadius(),
+                        true, openedCalloutHeader, calloutTopY, &rawAnchors, padTop);
+                    const float tableTop = std::round(y);
+                    blockSpanTopY = openedCalloutHeader ? calloutTopY : tableTop;
+                    blockSpanBotY = std::max(tableTop, ry);
+                    pushAnchor(endAnchorLine, blockSpanBotY);
+                    y = ry + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
+                } else {
+                    const float minTableH = static_cast<float>(b.tableRows.size()) * (bodyLineSpacing + cellPadY * 2.0f);
+                    const float estH = (b.lastExactWidth > 0.0f)
+                        ? estimateScaledBlockHeight(b.lastExactWidth, b.lastExactContentH, blockW, minTableH)
+                        : (b.cachedBlockHeight > 0.0f ? b.cachedBlockHeight : minTableH);
+                    const float tableTop = std::round(y);
+                    const float ry = tableTop + estH;
+                    blockSpanTopY = openedCalloutHeader ? calloutTopY : tableTop;
+                    blockSpanBotY = std::max(tableTop, ry);
+                    b.reflowStale = true;
+                    y = ry + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 }
-
-                // Three-regime column width solver:
-                // 1) sumIdeal <= blockW: distribute extra slack proportionally to ideal width;
-                // 2) sumMin < blockW < sumIdeal: distribute slack above min by excess^0.72;
-                // 3) sumMin >= blockW: scale down proportionally with a 24*s floor and renormalize.
-                if (sumIdeal > 1.0f) {
-                    if (sumIdeal <= blockW) {
-                        const float extra = blockW - sumIdeal;
-                        for (int c = 0; c < cols; ++c) {
-                            const float share = b.tableColIdeal[static_cast<size_t>(c)] / sumIdeal;
-                            colW[static_cast<size_t>(c)] = b.tableColIdeal[static_cast<size_t>(c)] + extra * share;
-                        }
-                    } else if (sumMin < blockW) {
-                        const float availExtra = blockW - sumMin;
-                        std::vector<float> weights(static_cast<size_t>(cols), 0.0f);
-                        float totalWeight = 0.0f;
-                        for (int c = 0; c < cols; ++c) {
-                            const float excess = std::max(0.0f, b.tableColIdeal[static_cast<size_t>(c)] - b.tableColMin[static_cast<size_t>(c)]);
-                            weights[static_cast<size_t>(c)] = std::pow(excess, 0.72f);
-                            totalWeight += weights[static_cast<size_t>(c)];
-                        }
-                        for (int c = 0; c < cols; ++c) {
-                            const float add = (totalWeight > 0.01f) ? (availExtra * weights[static_cast<size_t>(c)] / totalWeight) : (availExtra / cols);
-                            colW[static_cast<size_t>(c)] = b.tableColMin[static_cast<size_t>(c)] + add;
-                        }
-                    } else {
-                        const float scaleDown = blockW / sumMin;
-                        for (int c = 0; c < cols; ++c) {
-                            colW[static_cast<size_t>(c)] = std::max(24.0f * s, b.tableColMin[static_cast<size_t>(c)] * scaleDown);
-                        }
-                        float total = 0.0f;
-                        for (float w : colW) total += w;
-                        if (total > 0.0f) {
-                            const float norm = blockW / total;
-                            for (float& w : colW) w *= norm;
-                        }
-                    }
-                }
-
-                std::vector<float> colXs;
-                colXs.reserve(static_cast<size_t>(cols) + 1);
-                const float tableLeft = std::round(blockLeft);
-                const float tableRight = std::round(blockLeft + blockW);
-                float cx = tableLeft;
-                colXs.push_back(cx);
-                for (int c = 0; c < cols; ++c) {
-                    cx = (c + 1 == cols) ? tableRight : std::round(cx + colW[static_cast<size_t>(c)]);
-                    colXs.push_back(cx);
-                }
-
-                const float tableTop = std::round(y);
-                float ry = tableTop;
-                float headerBottomY = tableTop;
-                std::vector<float> rowYs;
-                rowYs.reserve(b.tableRows.size() + 1);
-                rowYs.push_back(ry);
-
-                const size_t frameIdx = visuals.size();
-                visuals.push_back(VisualItem{});
-
-                for (size_t rIdx = 0; rIdx < b.tableRows.size(); ++rIdx) {
-                    const auto& row = b.tableRows[rIdx];
-                    const float rowTopY = (rIdx == 0 && openedCalloutHeader) ? calloutTopY : ry;
-                    pushAnchor(row.sourceLine, rowTopY);
-                    float rowH = bodyLineSpacing + cellPadY * 2.0f;
-                    for (int c = 0; c < cols && c < static_cast<int>(row.cellBoxIndices.size()); ++c) {
-                        const size_t tbIdx = row.cellBoxIndices[static_cast<size_t>(c)];
-                        auto& tb = textBoxes[tbIdx];
-                        const float actualColW = std::max(12.0f, colXs[static_cast<size_t>(c) + 1] - colXs[static_cast<size_t>(c)]);
-                        const float effPadX = std::min(cellPadX, actualColW * 0.2f);
-                        const float innerW = std::max(8.0f, actualColW - effPadX * 2.0f);
-                        tb.x = colXs[static_cast<size_t>(c)] + effPadX;
-                        tb.y = ry + cellPadY;
-                        if (!tb.layout && tb.canEvict && tb.needsReflow(innerW)) {
-                            ensureTextBoxLayout(tb);
-                        }
-                        tb.reflowWidth(innerW);
-                        rowH = std::max(rowH, std::ceil(tb.height + cellPadY * 2.0f));
-                    }
-
-                    const float nextRy = std::round(ry + rowH);
-                    const float snappedRowH = nextRy - ry;
-                    for (int c = 0; c < cols && c < static_cast<int>(row.cellBoxIndices.size()); ++c) {
-                        const size_t tbIdx = row.cellBoxIndices[static_cast<size_t>(c)];
-                        auto& tb = textBoxes[tbIdx];
-                        const float availH = snappedRowH - cellPadY * 2.0f;
-                        if (tb.height < availH - 1.0f) {
-                            tb.y = ry + cellPadY + (availH - tb.height) * 0.5f;
-                        }
-                        const float cellL = colXs[static_cast<size_t>(c)];
-                        const float cellR = colXs[static_cast<size_t>(c) + 1];
-                        tb.hasClipRect = true;
-                        tb.clipRect = makeRectF(cellL + 1.0f, ry + 1.0f, std::max(cellL + 2.0f, cellR - 1.0f), std::max(ry + 2.0f, nextRy - 1.0f));
-                        tb.hasHitRect = true;
-                        tb.hitRect = makeRectF(cellL, ry, cellR, nextRy);
-
-                        visuals.push_back(VisualItem::make(VisualItem::Kind::TextBoxRef,
-                            makeRectF(cellL, ry, cellR, nextRy), 0.0f, tbIdx));
-                    }
-
-                    ry = nextRy;
-                    rowYs.push_back(ry);
-                    if (row.isHeader) headerBottomY = ry;
-                }
-
-                VisualItem frame{};
-                frame.kind = VisualItem::Kind::TableFrame;
-                frame.rect = makeRectF(tableLeft, tableTop, tableRight, ry);
-                frame.radius = currentContainerRadius();
-                frame.headerBottomY = headerBottomY;
-                frame.colXs = std::move(colXs);
-                frame.rowYs = std::move(rowYs);
-                visuals[frameIdx] = std::move(frame);
-                pushAnchor(endAnchorLine, std::max(tableTop, ry));
-
-                y = ry + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
             }
+            }
+
+            b.cachedBlockTopY = blockSpanTopY;
+            b.cachedBlockHeight = std::max(1.0f, blockSpanBotY - blockSpanTopY);
+            if (activeAnchor.valid && i == activeAnchor.blockIndex) {
+                anchorNewTopY = b.cachedBlockTopY;
+                anchorNewHeight = b.cachedBlockHeight;
+                anchorCaptured = true;
             }
         }
 
         closeQuotesDownTo(0);
 
         contentHeightPx = std::max(static_cast<float>(viewHeightPx), y + padBottom);
+        partialVisualsActive = !printMode && (exactStart > 0u || exactEnd < preparedBlocks.size());
+        if (partialVisualsActive && exactEnd > exactStart) {
+            exactWindowTopY = (exactStart == 0u) ? 0.0f : preparedBlocks[exactStart].cachedBlockTopY;
+            exactWindowBotY = (exactEnd >= preparedBlocks.size())
+                ? contentHeightPx
+                : (preparedBlocks[exactEnd - 1u].cachedBlockTopY + preparedBlocks[exactEnd - 1u].cachedBlockHeight);
+        } else {
+            exactWindowTopY = 0.0f;
+            exactWindowBotY = contentHeightPx;
+        }
+
         if (!printMode) {
             const double contentScrollEndY = std::max(
                 0.0, static_cast<double>(contentHeightPx) - static_cast<double>(padTop));
@@ -5731,6 +6631,8 @@ struct MarkdownPreview::Impl {
         if (savedScrollRatio >= 0.0) {
             scrollYPx = std::clamp(static_cast<float>(savedScrollRatio * static_cast<double>(maxS)), 0.0f, maxS);
             savedScrollRatio = -1.0;
+        } else if (preserveAnchor && anchorCaptured) {
+            scrollYPx = resolveAnchoredScrollY(activeAnchor, anchorNewTopY, anchorNewHeight, maxS);
         } else {
             scrollYPx = std::clamp(scrollYPx, 0.0f, maxS);
         }
@@ -5738,8 +6640,216 @@ struct MarkdownPreview::Impl {
             smoothCurrentY = std::clamp(smoothCurrentY, 0.0, static_cast<double>(maxS));
             smoothTargetY = std::clamp(smoothTargetY, 0.0, static_cast<double>(maxS));
         }
+        rebuildSpatialBins();
+        invalidateAllTiles();
         shrinkVectorIfOversized(visuals);
         shrinkVectorIfOversized(copyButtons);
+        if (!printMode && qpcFreq.QuadPart > 0) {
+            LARGE_INTEGER rfEnd{};
+            QueryPerformanceCounter(&rfEnd);
+            if (rfEnd.QuadPart >= rfStart.QuadPart) {
+                accumulatedReflowMs += static_cast<double>(rfEnd.QuadPart - rfStart.QuadPart) * 1000.0 /
+                                       static_cast<double>(qpcFreq.QuadPart);
+            }
+        }
+        inReflow = false;
+    }
+
+    void ensureViewportVisualsReady() {
+        if (!partialVisualsActive || printMode || blocksDirty || reflowDirty || inReflow) return;
+        const float visTop = std::max(0.0f, scrollYPx);
+        const float visBot = visTop + static_cast<float>(viewHeightPx);
+        if (visTop < exactWindowTopY - 2.0f || visBot > exactWindowBotY + 2.0f) {
+            resizeAnchor = captureCurrentResizeAnchor();
+            reflowForWidthImpl(layoutWidthPx, viewHeightPx, true, resizeAnchor.valid);
+        }
+    }
+
+    void stepBackfill(double budgetMs) {
+        if (!backfillPending || interactiveResize || printMode) return;
+        if (blocksDirty || reflowDirty || layoutWidthPx != backfillWidthPx || viewHeightPx != backfillHeightPx) {
+            backfillPending = false;
+            backfillNextBlock = 0;
+            if (hwnd && IsWindow(hwnd)) {
+                KillTimer(hwnd, kBackfillTimerId);
+            }
+            return;
+        }
+        if (preparedBlocks.empty()) {
+            backfillPending = false;
+            partialVisualsActive = false;
+            return;
+        }
+
+        LARGE_INTEGER bfStart{};
+        QueryPerformanceCounter(&bfStart);
+        const double invFreqMs = (qpcFreq.QuadPart > 0) ? (1000.0 / static_cast<double>(qpcFreq.QuadPart)) : 0.0;
+
+        const int dpi = currentDpi();
+        const float s = dpi / 96.0f;
+        const float baseFontPx = std::clamp(baseFontPt, 9, 22) * (dpi / 72.0f);
+        const float bodyLineSpacing = std::ceil(baseFontPx * 1.72f);
+        const float containerRadius = std::round(apple::kPreviewCardRadiusDp * s);
+        const float padX = std::round(14.0f * s);
+        const bool largeDoc = preparedBlocks.size() > 250u;
+        const float vh = static_cast<float>(std::max(1, viewHeightPx));
+        const float keepTop = scrollYPx - 6.0f * vh;
+        const float keepBot = scrollYPx + 8.0f * vh;
+
+        auto maybeEvictBox = [&](LaidOutTextBox& tb, float topY, float botY) {
+            if (!largeDoc || !tb.canEvict || !tb.layout || !tb.hasMeasuredOnce) return;
+            if (botY < keepTop || topY > keepBot) {
+                tb.layout.reset();
+                for (auto& ia : tb.inlineObjects) {
+                    if (!ia.obj) continue;
+                    ComPtr<CodePillInlineObject> pill;
+                    if (SUCCEEDED(ia.obj->QueryInterface(IID_MoyingCodePill, reinterpret_cast<void**>(pill.put()))) && pill) {
+                        pill->releaseCachedGeometries();
+                    }
+                }
+            }
+        };
+
+        while (backfillNextBlock < preparedBlocks.size()) {
+            auto& b = preparedBlocks[backfillNextBlock];
+            if (b.reflowStale) {
+                const float blockW = std::max(60.0f * s, b.cachedTargetWidth);
+                switch (b.kind) {
+                case BlockKind::Heading:
+                case BlockKind::Paragraph: {
+                    auto& tb = textBoxes[b.textBoxIndex];
+                    if (!tb.layout && tb.canEvict && tb.needsReflow(blockW)) {
+                        ensureTextBoxLayout(tb);
+                    }
+                    tb.reflowWidth(blockW);
+                    b.lastExactWidth = blockW;
+                    b.lastExactContentH = tb.height;
+                    b.lastExactMinH = tb.minLineHeight;
+                    b.didWrapAtExactWidth = tb.didSoftWrap;
+                    b.unwrappedBlockWidth = tb.unwrappedWidth;
+                    b.reflowStale = false;
+                    maybeEvictBox(tb, b.cachedBlockTopY, b.cachedBlockTopY + b.cachedBlockHeight);
+                    break;
+                }
+                case BlockKind::CodeBlock: {
+                    auto& tb = textBoxes[b.textBoxIndex];
+                    const float codeInnerW = std::max(50.0f * s, blockW - padX * 2.0f);
+                    if (!tb.layout && tb.canEvict && tb.needsReflow(codeInnerW)) {
+                        ensureTextBoxLayout(tb);
+                    }
+                    tb.reflowWidth(codeInnerW);
+                    b.lastExactWidth = codeInnerW;
+                    b.lastExactContentH = tb.height;
+                    b.lastExactMinH = tb.minLineHeight;
+                    b.didWrapAtExactWidth = tb.didSoftWrap;
+                    b.unwrappedBlockWidth = tb.unwrappedWidth;
+                    b.reflowStale = false;
+                    maybeEvictBox(tb, b.cachedBlockTopY, b.cachedBlockTopY + b.cachedBlockHeight);
+                    break;
+                }
+                case BlockKind::Table: {
+                    solveAndLayoutTableBlock(
+                        backfillNextBlock, b, 0.0f, blockW, b.cachedBlockTopY, s,
+                        bodyLineSpacing, containerRadius, false, false, 0.0f, nullptr, 0.0f);
+                    for (const auto& row : b.tableRows) {
+                        for (const size_t tbIdx : row.cellBoxIndices) {
+                            maybeEvictBox(textBoxes[tbIdx], b.cachedBlockTopY, b.cachedBlockTopY + b.cachedBlockHeight);
+                        }
+                    }
+                    break;
+                }
+                default:
+                    b.reflowStale = false;
+                    break;
+                }
+            }
+            ++backfillNextBlock;
+            if (invFreqMs > 0.0) {
+                LARGE_INTEGER bfNow{};
+                QueryPerformanceCounter(&bfNow);
+                const double elapsedMs = static_cast<double>(bfNow.QuadPart - bfStart.QuadPart) * invFreqMs;
+                if (elapsedMs >= budgetMs) {
+                    break;
+                }
+            }
+        }
+
+        if (!printMode && qpcFreq.QuadPart > 0) {
+            LARGE_INTEGER bfEnd{};
+            QueryPerformanceCounter(&bfEnd);
+            if (bfEnd.QuadPart >= bfStart.QuadPart) {
+                accumulatedReflowMs += static_cast<double>(bfEnd.QuadPart - bfStart.QuadPart) * invFreqMs;
+            }
+        }
+
+        if (backfillNextBlock >= preparedBlocks.size()) {
+            backfillPending = false;
+            backfillNextBlock = 0;
+            if (hwnd && IsWindow(hwnd)) {
+                KillTimer(hwnd, kBackfillTimerId);
+            }
+            const ResizeAnchor settleAnchor = captureCurrentResizeAnchor();
+            resizeAnchor = settleAnchor;
+            reflowForWidthImpl(layoutWidthPx, viewHeightPx, false, settleAnchor.valid);
+            resizeAnchor = {};
+            updateScrollBar(false);
+            if (hwnd && IsWindow(hwnd)) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (!frameWakeCallback && hwnd && IsWindow(hwnd)) {
+            SetTimer(hwnd, kBackfillTimerId, 1, nullptr);
+        }
+    }
+
+    void rebuildSpatialBins() {
+        if (printMode) {
+            visualBins.clear();
+            textBoxBins.clear();
+            return;
+        }
+        const int numBins = std::max(1, static_cast<int>(std::ceil(contentHeightPx / kSpatialBinH)) + 1);
+        visualBins.assign(static_cast<size_t>(numBins), {});
+        textBoxBins.assign(static_cast<size_t>(numBins), {});
+        drawStampGen = 0;
+
+        constexpr float kBinPad = 4.0f;
+        for (size_t i = 0; i < visuals.size(); ++i) {
+            auto& item = visuals[i];
+            item.lastDrawStamp = 0;
+            const float top = std::min(item.rect.top, item.rect.bottom);
+            const float bot = std::max(item.rect.top, item.rect.bottom);
+            const int b0 = std::clamp(static_cast<int>(std::floor((top - kBinPad) / kSpatialBinH)), 0, numBins - 1);
+            const int b1 = std::clamp(static_cast<int>(std::floor((bot + kBinPad) / kSpatialBinH)), b0, numBins - 1);
+            for (int b = b0; b <= b1; ++b) {
+                visualBins[static_cast<size_t>(b)].push_back(static_cast<uint32_t>(i));
+            }
+        }
+        if (partialVisualsActive) {
+            for (const auto& item : visuals) {
+                if ((item.kind == VisualItem::Kind::TextBoxRef || item.kind == VisualItem::Kind::MathBlockCard) &&
+                    item.textBoxIndex < textBoxes.size()) {
+                    const auto& tb = textBoxes[item.textBoxIndex];
+                    const float top = tb.hasHitRect ? std::min(tb.hitRect.top, tb.hitRect.bottom) : tb.y;
+                    const float bot = tb.hasHitRect ? std::max(tb.hitRect.top, tb.hitRect.bottom) : (tb.y + tb.height);
+                    const int b0 = std::clamp(static_cast<int>(std::floor((top - kBinPad) / kSpatialBinH)), 0, numBins - 1);
+                    const int b1 = std::clamp(static_cast<int>(std::floor((bot + kBinPad) / kSpatialBinH)), b0, numBins - 1);
+                    for (int b = b0; b <= b1; ++b) {
+                        textBoxBins[static_cast<size_t>(b)].push_back(static_cast<uint32_t>(item.textBoxIndex));
+                    }
+                }
+            }
+        } else {
+            for (size_t i = 0; i < textBoxes.size(); ++i) {
+                const auto& tb = textBoxes[i];
+                const float top = tb.hasHitRect ? std::min(tb.hitRect.top, tb.hitRect.bottom) : tb.y;
+                const float bot = tb.hasHitRect ? std::max(tb.hitRect.top, tb.hitRect.bottom) : (tb.y + tb.height);
+                const int b0 = std::clamp(static_cast<int>(std::floor((top - kBinPad) / kSpatialBinH)), 0, numBins - 1);
+                const int b1 = std::clamp(static_cast<int>(std::floor((bot + kBinPad) / kSpatialBinH)), b0, numBins - 1);
+                for (int b = b0; b <= b1; ++b) {
+                    textBoxBins[static_cast<size_t>(b)].push_back(static_cast<uint32_t>(i));
+                }
+            }
+        }
     }
 
     // ----------------------------------------------------------------------------
@@ -5790,14 +6900,18 @@ struct MarkdownPreview::Impl {
         const int prevPixel = static_cast<int>(std::lround(scrollYPx));
         const int nextPixel = static_cast<int>(std::lround(clamped));
         scrollYPx = clamped;
+        ensureViewportVisualsReady();
         if (nextPixel == prevPixel) return;
+        scrollDir = (nextPixel > prevPixel) ? 1 : -1;
         backbufferValid = false;
         updateScrollBar(notify && !suppressScrollCb);
         if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
         if (notify && !suppressScrollCb && scrollCallback) {
             scrollCallback();
         }
-        scheduleLayoutEviction();
+        if (!smoothActive) {
+            scheduleLayoutEviction();
+        }
     }
 
     float wheelStepPx() const {
@@ -5837,12 +6951,36 @@ struct MarkdownPreview::Impl {
         if (std::abs(smoothTargetY - smoothCurrentY) < 0.5) {
             cancelSmoothScroll();
             setScrollYPx(static_cast<float>(clamped), notify);
+            if (frameWakeCallback) {
+                frameWakeCallback();
+            }
             return;
         }
         if (!smoothActive) {
             smoothActive = true;
-            QueryPerformanceCounter(&smoothLastTick);
-            SetTimer(hwnd, kSmoothTimerId, frameIntervalMs(), nullptr);
+            if (frameWakeCallback) {
+                const double framePeriod = 1.0 / std::clamp(monitorRefreshHz(), 30.0, 500.0);
+                LARGE_INTEGER nowQpc{};
+                QueryPerformanceCounter(&nowQpc);
+                double sinceStepSec = framePeriod;
+                if (qpcFreq.QuadPart > 0 && smoothLastStepQpc > 0 && nowQpc.QuadPart >= smoothLastStepQpc) {
+                    sinceStepSec = static_cast<double>(nowQpc.QuadPart - smoothLastStepQpc) /
+                                   static_cast<double>(qpcFreq.QuadPart);
+                }
+                if (sinceStepSec > 0.5 * framePeriod && qpcFreq.QuadPart > 0) {
+                    const double initDt = std::clamp(sinceStepSec, 0.002, framePeriod);
+                    const LONGLONG deltaTicks = std::max<LONGLONG>(
+                        1, static_cast<LONGLONG>(std::llround(initDt * static_cast<double>(qpcFreq.QuadPart))));
+                    smoothLastTick.QuadPart = nowQpc.QuadPart - deltaTicks;
+                    stepSmoothScrollAt(nowQpc.QuadPart, false);
+                } else {
+                    smoothLastTick = nowQpc;
+                }
+                frameWakeCallback();
+            } else {
+                QueryPerformanceCounter(&smoothLastTick);
+                SetTimer(hwnd, kSmoothTimerId, frameIntervalMs(), nullptr);
+            }
         }
     }
 
@@ -5861,16 +6999,20 @@ struct MarkdownPreview::Impl {
     }
 
     // Advances smooth scroll with QPC frame-rate-independent exponential decay (faster lambda for touchpad).
-    void stepSmoothScroll() {
+    void stepSmoothScrollAt(LONGLONG nowQpcVal, bool allowUpdateWindow) {
         if (!smoothActive) {
-            if (hwnd) KillTimer(hwnd, kSmoothTimerId);
+            if (hwnd && !frameWakeCallback) KillTimer(hwnd, kSmoothTimerId);
             return;
         }
         const double maxS = static_cast<double>(maxScrollPx());
         smoothTargetY = std::clamp(smoothTargetY, 0.0, maxS);
 
         LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
+        if (nowQpcVal > 0) {
+            now.QuadPart = nowQpcVal;
+        } else {
+            QueryPerformanceCounter(&now);
+        }
         double dt = 0.016;
         if (qpcFreq.QuadPart > 0 && smoothLastTick.QuadPart > 0) {
             dt = static_cast<double>(now.QuadPart - smoothLastTick.QuadPart) /
@@ -5878,6 +7020,7 @@ struct MarkdownPreview::Impl {
             dt = std::clamp(dt, 0.001, 0.050);
         }
         smoothLastTick = now;
+        smoothLastStepQpc = now.QuadPart;
 
         const double diff = smoothTargetY - smoothCurrentY;
         const bool notify = smoothNotify;
@@ -5885,9 +7028,10 @@ struct MarkdownPreview::Impl {
             smoothCurrentY = smoothTargetY;
             smoothActive = false;
             smoothFast = false;
-            if (hwnd) KillTimer(hwnd, kSmoothTimerId);
+            if (hwnd && !frameWakeCallback) KillTimer(hwnd, kSmoothTimerId);
             setScrollYPx(static_cast<float>(smoothTargetY), notify);
-            if (hwnd) UpdateWindow(hwnd);
+            scheduleLayoutEviction();
+            if (allowUpdateWindow && hwnd) UpdateWindow(hwnd);
             return;
         }
 
@@ -5904,12 +7048,51 @@ struct MarkdownPreview::Impl {
             smoothCurrentY = smoothTargetY;
             smoothActive = false;
             smoothFast = false;
-            if (hwnd) KillTimer(hwnd, kSmoothTimerId);
+            if (hwnd && !frameWakeCallback) KillTimer(hwnd, kSmoothTimerId);
             setScrollYPx(static_cast<float>(smoothTargetY), notify);
+            scheduleLayoutEviction();
         } else {
             setScrollYPx(static_cast<float>(smoothCurrentY), notify);
         }
-        if (hwnd) UpdateWindow(hwnd);
+        if (allowUpdateWindow && hwnd) UpdateWindow(hwnd);
+    }
+
+    void stepSelectionEdgeScrollAt(LONGLONG nowQpcVal, bool allowUpdateWindow) {
+        if (!selecting || std::abs(selectionEdgeVelocityPxPerSec) <= 0.5f) {
+            selectionEdgeVelocityPxPerSec = 0.0f;
+            selectionEdgeLastQpc = 0;
+            if (hwnd && !frameWakeCallback) KillTimer(hwnd, kSelectionScrollTimerId);
+            return;
+        }
+        LARGE_INTEGER now{};
+        if (nowQpcVal > 0) {
+            now.QuadPart = nowQpcVal;
+        } else {
+            QueryPerformanceCounter(&now);
+        }
+        double dt = 0.016;
+        if (qpcFreq.QuadPart > 0 && selectionEdgeLastQpc > 0 && now.QuadPart >= selectionEdgeLastQpc) {
+            dt = static_cast<double>(now.QuadPart - selectionEdgeLastQpc) /
+                 static_cast<double>(qpcFreq.QuadPart);
+            dt = std::clamp(dt, 0.001, 0.050);
+        }
+        selectionEdgeLastQpc = now.QuadPart;
+
+        const float prevY = scrollYPx;
+        const float nextY = static_cast<float>(scrollYPx + static_cast<double>(selectionEdgeVelocityPxPerSec) * dt);
+        setScrollYPx(nextY, true);
+        if (std::abs(scrollYPx - prevY) > 0.05f || movedDuringPress) {
+            selFocus = hitTestDoc(
+                static_cast<float>(lastSelectClientPt.x),
+                static_cast<float>(lastSelectClientPt.y) + scrollYPx);
+            backbufferValid = false;
+            if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (allowUpdateWindow && hwnd) UpdateWindow(hwnd);
+    }
+
+    void stepSmoothScroll() {
+        stepSmoothScrollAt(0, !static_cast<bool>(frameWakeCallback));
     }
 
     // ----------------------------------------------------------------------------
@@ -5934,36 +7117,90 @@ struct MarkdownPreview::Impl {
         return {selFocus, selAnchor};
     }
 
-    // Maps document-space (xPx, yPx) to a TextPos (and optional link href), preferring explicit hitRects
-    // and otherwise selecting the nearest box with heavy vertical distance weighting (dy * 1000 + dx).
+    // Maps document-space (xPx, yPx) to a TextPos (and optional link href) using 512px spatial
+    // bins, preferring explicit hitRects and falling back to nearest box by (dy * 1000 + dx).
     TextPos hitTestDoc(float xPx, float yPx, std::wstring* outHref = nullptr) {
         if (outHref) outHref->clear();
         if (textBoxes.empty()) return {};
 
         int bestIdx = -1;
-        for (size_t i = 0; i < textBoxes.size(); ++i) {
-            const auto& tb = textBoxes[i];
-            if (tb.hasHitRect && ptInRectF(tb.hitRect, xPx, yPx)) {
-                bestIdx = static_cast<int>(i);
-                break;
+        if (!textBoxBins.empty()) {
+            const int numBins = static_cast<int>(textBoxBins.size());
+            const int centerBin = std::clamp(static_cast<int>(std::floor(yPx / kSpatialBinH)), 0, numBins - 1);
+            for (const uint32_t idx : textBoxBins[static_cast<size_t>(centerBin)]) {
+                const auto& tb = textBoxes[idx];
+                if (tb.hasHitRect && ptInRectF(tb.hitRect, xPx, yPx)) {
+                    bestIdx = static_cast<int>(idx);
+                    break;
+                }
             }
-        }
-
-        if (bestIdx < 0) {
-            float bestDist = std::numeric_limits<float>::max();
+            if (bestIdx < 0) {
+                float bestDist = std::numeric_limits<float>::max();
+                auto considerBin = [&](int binIdx) {
+                    for (const uint32_t idx : textBoxBins[static_cast<size_t>(binIdx)]) {
+                        const auto& tb = textBoxes[idx];
+                        if (!tb.layout && !tb.canEvict && !tb.isMathBlock) continue;
+                        const D2D1_RECT_F r = tb.hasHitRect
+                            ? tb.hitRect
+                            : makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height);
+                        const float dx = (xPx < r.left) ? (r.left - xPx) : (xPx > r.right ? xPx - r.right : 0.0f);
+                        const float dy = (yPx < r.top) ? (r.top - yPx) : (yPx > r.bottom ? yPx - r.bottom : 0.0f);
+                        const float dist = dy * 1000.0f + dx;
+                        if (dist < bestDist) {
+                            bestDist = dist;
+                            bestIdx = static_cast<int>(idx);
+                        }
+                    }
+                };
+                for (int d = 0; d < numBins; ++d) {
+                    const int lo = centerBin - d;
+                    const int hi = centerBin + d;
+                    bool anyInRange = false;
+                    if (lo >= 0) {
+                        const float binBot = static_cast<float>(lo + 1) * kSpatialBinH;
+                        const float minPossibleDy = std::max(0.0f, yPx - binBot);
+                        if (bestIdx < 0 || d <= 1 || minPossibleDy * 1000.0f <= bestDist + 4000.0f) {
+                            considerBin(lo);
+                            anyInRange = true;
+                        }
+                    }
+                    if (hi != lo && hi < numBins) {
+                        const float binTop = static_cast<float>(hi) * kSpatialBinH;
+                        const float minPossibleDy = std::max(0.0f, binTop - yPx);
+                        if (bestIdx < 0 || d <= 1 || minPossibleDy * 1000.0f <= bestDist + 4000.0f) {
+                            considerBin(hi);
+                            anyInRange = true;
+                        }
+                    }
+                    if (bestIdx >= 0 && bestDist == 0.0f) break;
+                    if (!anyInRange) break;
+                }
+            }
+        } else {
             for (size_t i = 0; i < textBoxes.size(); ++i) {
                 const auto& tb = textBoxes[i];
-                if (!tb.layout && !tb.canEvict && !tb.isMathBlock) continue;
-                const D2D1_RECT_F r = tb.hasHitRect
-                    ? tb.hitRect
-                    : makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height);
-                const float dx = (xPx < r.left) ? (r.left - xPx) : (xPx > r.right ? xPx - r.right : 0.0f);
-                const float dy = (yPx < r.top) ? (r.top - yPx) : (yPx > r.bottom ? yPx - r.bottom : 0.0f);
-                const float dist = dy * 1000.0f + dx;
-                if (dist < bestDist) {
-                    bestDist = dist;
+                if (tb.hasHitRect && ptInRectF(tb.hitRect, xPx, yPx)) {
                     bestIdx = static_cast<int>(i);
-                    if (dist == 0.0f) break;
+                    break;
+                }
+            }
+
+            if (bestIdx < 0) {
+                float bestDist = std::numeric_limits<float>::max();
+                for (size_t i = 0; i < textBoxes.size(); ++i) {
+                    const auto& tb = textBoxes[i];
+                    if (!tb.layout && !tb.canEvict && !tb.isMathBlock) continue;
+                    const D2D1_RECT_F r = tb.hasHitRect
+                        ? tb.hitRect
+                        : makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height);
+                    const float dx = (xPx < r.left) ? (r.left - xPx) : (xPx > r.right ? xPx - r.right : 0.0f);
+                    const float dy = (yPx < r.top) ? (r.top - yPx) : (yPx > r.bottom ? yPx - r.bottom : 0.0f);
+                    const float dist = dy * 1000.0f + dx;
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        bestIdx = static_cast<int>(i);
+                        if (dist == 0.0f) break;
+                    }
                 }
             }
         }
@@ -6022,8 +7259,9 @@ struct MarkdownPreview::Impl {
         copyTextToClipboard(hwnd, result);
     }
 
-    void drawSelectionForBox(size_t boxIdx, const LaidOutTextBox& tb, float s) {
-        if (!hasSelection() || !tb.layout) return;
+    void drawSelectionForBox(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
+                             size_t boxIdx, const LaidOutTextBox& tb, float s, bool overlayOverText = false) {
+        if (!hasSelection() || !tb.layout || !rt || !br) return;
         const auto [start, end] = orderedSelection();
         const int idx = static_cast<int>(boxIdx);
         if (idx < start.box || idx > end.box) return;
@@ -6036,20 +7274,25 @@ struct MarkdownPreview::Impl {
         UINT32 count = 0;
         tb.layout->HitTestTextRange(from, to - from, tb.x, tb.y, nullptr, 0, &count);
         if (count == 0) return;
-        std::vector<DWRITE_HIT_TEST_METRICS> metrics(count);
-        if (FAILED(tb.layout->HitTestTextRange(from, to - from, tb.x, tb.y, metrics.data(), count, &count))) return;
+        if (hitMetricsScratch.size() < count) hitMetricsScratch.resize(count);
+        if (FAILED(tb.layout->HitTestTextRange(from, to - from, tb.x, tb.y, hitMetricsScratch.data(), count, &count))) return;
 
-        brush->SetColor(toD2dColor(palette.selectionBg, 0.92f));
+        if (overlayOverText) {
+            br->SetColor(toD2dColor(palette.primary, palette.dark ? 0.30f : 0.22f));
+        } else {
+            br->SetColor(toD2dColor(palette.selectionBg, 0.92f));
+        }
         for (UINT32 k = 0; k < count; ++k) {
-            const auto& m = metrics[k];
+            const auto& m = hitMetricsScratch[k];
             const D2D1_ROUNDED_RECT rr = makeRoundedRect(
                 m.left, m.top + s, m.left + m.width, m.top + m.height - s, 3.5f * s);
-            dcTarget->FillRoundedRectangle(&rr, brush.get());
+            rt->FillRoundedRectangle(&rr, br);
         }
     }
 
-    void drawSelectionPillOverlay(size_t boxIdx, const LaidOutTextBox& tb) {
-        if (!hasSelection() || !tb.layout || tb.inlineReplacements.empty()) return;
+    void drawSelectionPillOverlay(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
+                                  size_t boxIdx, const LaidOutTextBox& tb) {
+        if (!hasSelection() || !tb.layout || tb.inlineReplacements.empty() || !rt || !br) return;
         const auto [start, end] = orderedSelection();
         const int idx = static_cast<int>(boxIdx);
         if (idx < start.box || idx > end.box) return;
@@ -6059,19 +7302,19 @@ struct MarkdownPreview::Impl {
         const uint32_t to = std::min((idx == end.box) ? end.pos : maxLen, maxLen);
         if (to <= from) return;
 
-        brush->SetColor(toD2dColor(palette.primary, palette.dark ? 0.30f : 0.24f));
+        br->SetColor(toD2dColor(palette.primary, palette.dark ? 0.30f : 0.24f));
         for (const auto& rep : tb.inlineReplacements) {
             if (rep.pos < from || rep.pos >= to) continue;
             UINT32 count = 0;
             tb.layout->HitTestTextRange(rep.pos, 1, tb.x, tb.y, nullptr, 0, &count);
             if (count == 0) continue;
-            std::vector<DWRITE_HIT_TEST_METRICS> metrics(count);
-            if (FAILED(tb.layout->HitTestTextRange(rep.pos, 1, tb.x, tb.y, metrics.data(), count, &count))) continue;
+            if (hitMetricsScratch.size() < count) hitMetricsScratch.resize(count);
+            if (FAILED(tb.layout->HitTestTextRange(rep.pos, 1, tb.x, tb.y, hitMetricsScratch.data(), count, &count))) continue;
             for (UINT32 k = 0; k < count; ++k) {
-                const auto& m = metrics[k];
+                const auto& m = hitMetricsScratch[k];
                 const D2D1_ROUNDED_RECT rr = makeRoundedRect(
                     m.left + rep.marginX, m.top, m.left + m.width - rep.marginX, m.top + m.height, rep.radius);
-                dcTarget->FillRoundedRectangle(&rr, brush.get());
+                rt->FillRoundedRectangle(&rr, br);
             }
         }
     }
@@ -6080,66 +7323,103 @@ struct MarkdownPreview::Impl {
     // [SECTION:SPAN_AND_MINDMAP_PAINTING] Wrapped span backdrops, dot-grid brush, mindmap card painting
     // ----------------------------------------------------------------------------
 
-    void drawWrappedHighlightSpans(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const LaidOutTextBox& tb, float s) {
-        if (tb.wrappedHighlightSpans.empty() || !tb.layout || !rt || !br) return;
-        const D2D1_COLOR_F hlBg = palette.dark
-            ? toD2dColor(RGB(0x6B, 0x56, 0x16), 0.72f)
-            : toD2dColor(RGB(0xFF, 0xEB, 0x3B), 0.55f);
-        br->SetColor(hlBg);
+    void ensureCachedSpanRects(LaidOutTextBox& tb, float s) {
+        if (!tb.layout) return;
+        if (!tb.spanRectsDirty && std::abs(tb.cachedSpanRectsWidth - tb.width) <= 0.5f) return;
+
+        tb.cachedHighlightRects.clear();
+        tb.cachedCodePillRects.clear();
+
         for (const auto& sp : tb.wrappedHighlightSpans) {
             UINT32 count = 0;
-            tb.layout->HitTestTextRange(sp.start, sp.length, tb.x, tb.y, nullptr, 0, &count);
+            tb.layout->HitTestTextRange(sp.start, sp.length, 0.0f, 0.0f, nullptr, 0, &count);
             if (count == 0) continue;
-            std::vector<DWRITE_HIT_TEST_METRICS> metrics(count);
-            if (FAILED(tb.layout->HitTestTextRange(sp.start, sp.length, tb.x, tb.y, metrics.data(), count, &count))) continue;
+            if (hitMetricsScratch.size() < count) hitMetricsScratch.resize(count);
+            if (FAILED(tb.layout->HitTestTextRange(sp.start, sp.length, 0.0f, 0.0f,
+                    hitMetricsScratch.data(), count, &count))) {
+                continue;
+            }
             for (UINT32 k = 0; k < count; ++k) {
-                const auto& m = metrics[k];
+                const auto& m = hitMetricsScratch[k];
                 const float left = std::round(m.left - 1.5f * s);
                 const float right = std::round(m.left + m.width + 1.5f * s);
                 const float top = std::round(m.top + 1.0f * s);
                 const float bot = std::round(m.top + m.height - 1.0f * s);
                 if (right > left && bot > top) {
-                    const D2D1_ROUNDED_RECT rr{makeRectF(left, top, right, bot), sp.radius, sp.radius};
-                    rt->FillRoundedRectangle(&rr, br);
+                    tb.cachedHighlightRects.push_back({makeRectF(left, top, right, bot), sp.radius});
                 }
             }
         }
-    }
-
-    void drawWrappedCodeSpans(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const LaidOutTextBox& tb, float s) {
-        if (tb.wrappedCodeSpans.empty() || !tb.layout || !rt || !br) return;
-        const D2D1_COLOR_F pillBg = toD2dColor(palette.codeSurface);
-        const D2D1_COLOR_F pillBorder = toD2dColor(palette.outlineVariant, palette.dark ? 0.45f : 0.58f);
-        const float borderW = std::max(1.0f, std::round(0.85f * s));
-        const float half = borderW * 0.5f;
 
         for (const auto& sp : tb.wrappedCodeSpans) {
             UINT32 count = 0;
-            tb.layout->HitTestTextRange(sp.start, sp.length, tb.x, tb.y, nullptr, 0, &count);
+            tb.layout->HitTestTextRange(sp.start, sp.length, 0.0f, 0.0f, nullptr, 0, &count);
             if (count == 0) continue;
-            std::vector<DWRITE_HIT_TEST_METRICS> metrics(count);
-            if (FAILED(tb.layout->HitTestTextRange(sp.start, sp.length, tb.x, tb.y, metrics.data(), count, &count))) continue;
-
+            if (hitMetricsScratch.size() < count) hitMetricsScratch.resize(count);
+            if (FAILED(tb.layout->HitTestTextRange(sp.start, sp.length, 0.0f, 0.0f,
+                    hitMetricsScratch.data(), count, &count))) {
+                continue;
+            }
             for (UINT32 k = 0; k < count; ++k) {
-                const auto& m = metrics[k];
+                const auto& m = hitMetricsScratch[k];
                 const float midY = m.top + m.height * 0.5f;
                 const float top = std::round(midY - sp.pillHeight * 0.5f);
                 const float bot = std::round(midY + sp.pillHeight * 0.5f);
                 const float left = std::round(m.left - 2.5f * s);
                 const float right = std::round(m.left + m.width + 2.5f * s);
-                const D2D1_ROUNDED_RECT bgRr = makeRoundedRect(left, top, right, bot, sp.pillRadius);
-                br->SetColor(pillBg);
-                rt->FillRoundedRectangle(&bgRr, br);
-                const D2D1_ROUNDED_RECT bdRr = makeRoundedRect(
-                    left + half, top + half, right - half, bot - half, std::max(0.5f, sp.pillRadius - half));
-                br->SetColor(pillBorder);
-                rt->DrawRoundedRectangle(&bdRr, br, borderW);
+                if (right > left && bot > top) {
+                    tb.cachedCodePillRects.push_back({makeRectF(left, top, right, bot), sp.pillRadius});
+                }
             }
+        }
+
+        tb.cachedSpanRectsWidth = tb.width;
+        tb.spanRectsDirty = false;
+    }
+
+    void drawWrappedHighlightSpans(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, LaidOutTextBox& tb, float s) {
+        if (tb.wrappedHighlightSpans.empty() || !tb.layout || !rt || !br) return;
+        ensureCachedSpanRects(tb, s);
+        if (tb.cachedHighlightRects.empty()) return;
+        const D2D1_COLOR_F hlBg = palette.dark
+            ? toD2dColor(RGB(0x6B, 0x56, 0x16), 0.72f)
+            : toD2dColor(RGB(0xFF, 0xEB, 0x3B), 0.55f);
+        br->SetColor(hlBg);
+        for (const auto& sr : tb.cachedHighlightRects) {
+            const D2D1_ROUNDED_RECT rr{
+                makeRectF(tb.x + sr.relRect.left, tb.y + sr.relRect.top,
+                          tb.x + sr.relRect.right, tb.y + sr.relRect.bottom),
+                sr.radius, sr.radius};
+            rt->FillRoundedRectangle(&rr, br);
         }
     }
 
-    // Perf: caches a wrapped premultiplied BGRA tile ID2D1BitmapBrush on screen; falls back to
-    // vector FillEllipse calls when rendering forPrint.
+    void drawWrappedCodeSpans(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, LaidOutTextBox& tb, float s) {
+        if (tb.wrappedCodeSpans.empty() || !tb.layout || !rt || !br) return;
+        ensureCachedSpanRects(tb, s);
+        if (tb.cachedCodePillRects.empty()) return;
+        const D2D1_COLOR_F pillBg = toD2dColor(palette.codeSurface);
+        const D2D1_COLOR_F pillBorder = toD2dColor(palette.outlineVariant, palette.dark ? 0.45f : 0.58f);
+        const float borderW = std::max(1.0f, std::round(0.85f * s));
+        const float half = borderW * 0.5f;
+
+        for (const auto& sr : tb.cachedCodePillRects) {
+            const float left = tb.x + sr.relRect.left;
+            const float top = tb.y + sr.relRect.top;
+            const float right = tb.x + sr.relRect.right;
+            const float bot = tb.y + sr.relRect.bottom;
+            const D2D1_ROUNDED_RECT bgRr = makeRoundedRect(left, top, right, bot, sr.radius);
+            br->SetColor(pillBg);
+            rt->FillRoundedRectangle(&bgRr, br);
+            const D2D1_ROUNDED_RECT bdRr = makeRoundedRect(
+                left + half, top + half, right - half, bot - half, std::max(0.5f, sr.radius - half));
+            br->SetColor(pillBorder);
+            rt->DrawRoundedRectangle(&bdRr, br, borderW);
+        }
+    }
+
+    // Perf: caches a fixed 64x64 wrapped premultiplied BGRA tile ID2D1BitmapBrush per theme/DPI
+    // and updates only its GPU transform matrix during arbitrary diagram zoom/pan.
     void drawDotGrid(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
                      const D2D1_RECT_F& canvasRect, float panX, float panY, float zoom, float s, bool forPrint) {
         float worldStep = 28.0f * s;
@@ -6154,36 +7434,45 @@ struct MarkdownPreview::Impl {
         const float dotR = std::clamp(1.05f * s, 0.9f, 1.8f);
         const float dotAlphaF = palette.dark ? 0.12f : 0.14f;
 
-        if (!forPrint && rt == dcTarget.get()) {
-            const int stepPx = std::clamp(static_cast<int>(std::lround(screenStep)), 10, 128);
+        if (!forPrint && ((d2dCtx && rt == d2dCtx.get()) || (dcTarget && rt == dcTarget.get()))) {
+            if (dotGridOwnerRt != rt) {
+                dotGridBrush.reset();
+                cachedDotBaseScale = 0.0f;
+                dotGridOwnerRt = rt;
+            }
+            constexpr int kDotTilePx = 64;
             const BYTE alphaByte = static_cast<BYTE>(std::lround(dotAlphaF * 255.0f));
-            if (!dotGridBrush || cachedDotStepPx != stepPx || std::abs(cachedDotRadius - dotR) > 0.05f ||
+            if (!dotGridBrush || std::abs(cachedDotBaseScale - s) > 0.01f ||
+                std::abs(cachedDotRadius - dotR) > 0.05f ||
                 cachedDotColor != palette.onSurfaceVariant || cachedDotAlpha != alphaByte) {
                 dotGridBrush.reset();
-                std::vector<uint32_t> pixels(static_cast<size_t>(stepPx) * static_cast<size_t>(stepPx), 0u);
+                std::vector<uint32_t> pixels(static_cast<size_t>(kDotTilePx) * static_cast<size_t>(kDotTilePx), 0u);
                 const float rCol = GetRValue(palette.onSurfaceVariant) / 255.0f;
                 const float gCol = GetGValue(palette.onSurfaceVariant) / 255.0f;
                 const float bCol = GetBValue(palette.onSurfaceVariant) / 255.0f;
-                const float cx = stepPx * 0.5f;
-                const float cy = stepPx * 0.5f;
-                const int pad = static_cast<int>(std::ceil(dotR + 1.5f));
+                const float cx = kDotTilePx * 0.5f;
+                const float cy = kDotTilePx * 0.5f;
+                const float tileDotR = std::clamp(
+                    dotR * (static_cast<float>(kDotTilePx) / std::max(1.0f, 28.0f * s)),
+                    1.5f, 6.0f);
+                const int pad = static_cast<int>(std::ceil(tileDotR + 1.5f));
                 const int y0 = std::max(0, static_cast<int>(std::floor(cy - pad)));
-                const int y1 = std::min(stepPx - 1, static_cast<int>(std::ceil(cy + pad)));
+                const int y1 = std::min(kDotTilePx - 1, static_cast<int>(std::ceil(cy + pad)));
                 const int x0 = std::max(0, static_cast<int>(std::floor(cx - pad)));
-                const int x1 = std::min(stepPx - 1, static_cast<int>(std::ceil(cx + pad)));
+                const int x1 = std::min(kDotTilePx - 1, static_cast<int>(std::ceil(cx + pad)));
                 for (int py = y0; py <= y1; ++py) {
                     const float dy = (py + 0.5f) - cy;
                     for (int px = x0; px <= x1; ++px) {
                         const float dx = (px + 0.5f) - cx;
                         const float dist = std::sqrt(dx * dx + dy * dy);
-                        const float cov = std::clamp(dotR + 0.5f - dist, 0.0f, 1.0f);
+                        const float cov = std::clamp(tileDotR + 0.5f - dist, 0.0f, 1.0f);
                         if (cov <= 0.0f) continue;
                         const float a = dotAlphaF * cov;
                         const uint32_t ua = static_cast<uint32_t>(std::lround(a * 255.0f));
                         const uint32_t ur = static_cast<uint32_t>(std::lround(rCol * a * 255.0f));
                         const uint32_t ug = static_cast<uint32_t>(std::lround(gCol * a * 255.0f));
                         const uint32_t ub = static_cast<uint32_t>(std::lround(bCol * a * 255.0f));
-                        pixels[static_cast<size_t>(py) * static_cast<size_t>(stepPx) + static_cast<size_t>(px)] =
+                        pixels[static_cast<size_t>(py) * static_cast<size_t>(kDotTilePx) + static_cast<size_t>(px)] =
                             (ua << 24) | (ur << 16) | (ug << 8) | ub;
                     }
                 }
@@ -6192,14 +7481,14 @@ struct MarkdownPreview::Impl {
                 bmpProps.dpiX = 96.0f;
                 bmpProps.dpiY = 96.0f;
                 ComPtr<ID2D1Bitmap> tileBmp;
-                if (SUCCEEDED(rt->CreateBitmap(D2D1_SIZE_U{static_cast<UINT32>(stepPx), static_cast<UINT32>(stepPx)},
-                        pixels.data(), static_cast<UINT32>(stepPx * 4), &bmpProps, tileBmp.put())) && tileBmp) {
+                if (SUCCEEDED(rt->CreateBitmap(D2D1_SIZE_U{static_cast<UINT32>(kDotTilePx), static_cast<UINT32>(kDotTilePx)},
+                        pixels.data(), static_cast<UINT32>(kDotTilePx * 4), &bmpProps, tileBmp.put())) && tileBmp) {
                     D2D1_BITMAP_BRUSH_PROPERTIES brushProps{};
                     brushProps.extendModeX = D2D1_EXTEND_MODE_WRAP;
                     brushProps.extendModeY = D2D1_EXTEND_MODE_WRAP;
                     brushProps.interpolationMode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
                     if (SUCCEEDED(rt->CreateBitmapBrush(tileBmp.get(), &brushProps, nullptr, dotGridBrush.put()))) {
-                        cachedDotStepPx = stepPx;
+                        cachedDotBaseScale = s;
                         cachedDotRadius = dotR;
                         cachedDotColor = palette.onSurfaceVariant;
                         cachedDotAlpha = alphaByte;
@@ -6207,7 +7496,7 @@ struct MarkdownPreview::Impl {
                 }
             }
             if (dotGridBrush) {
-                const float tileScale = screenStep / static_cast<float>(stepPx);
+                const float tileScale = screenStep / static_cast<float>(kDotTilePx);
                 D2D1_MATRIX_3X2_F m = identityMatrix();
                 m._11 = tileScale;
                 m._22 = tileScale;
@@ -6229,7 +7518,8 @@ struct MarkdownPreview::Impl {
     }
 
     void drawMindmapCard(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
-                         const VisualItem& item, float s, DrawContext& drawCtx, bool forPrint) {
+                         const VisualItem& item, float s, DrawContext& drawCtx, bool forPrint,
+                         bool suppressInteractive = false) {
         if (item.mindmapIndex >= mindmapStates.size() || item.blockIndex >= preparedBlocks.size() || !rt || !br) return;
         auto& st = mindmapStates[item.mindmapIndex];
         const auto& pb = preparedBlocks[item.blockIndex];
@@ -6237,8 +7527,8 @@ struct MarkdownPreview::Impl {
 
         ensureMindmapLayout(pb, st, s);
         ensureMindmapGeoms(st, s);
-        const bool isActive = !forPrint && (activeMindmapBlock == static_cast<int>(item.blockIndex));
-        const bool isCardHovered = !forPrint && (hoveredMindmapIdx == static_cast<int>(item.mindmapIndex));
+        const bool isActive = !forPrint && !suppressInteractive && (activeMindmapBlock == static_cast<int>(item.blockIndex));
+        const bool isCardHovered = !forPrint && !suppressInteractive && (hoveredMindmapIdx == static_cast<int>(item.mindmapIndex));
 
         const COLORREF canvasBg = blendColor(palette.cardBg, palette.surfaceContainer, palette.dark ? 0.36f : 0.42f);
         const COLORREF headerBg = blendColor(palette.cardBg, palette.codeSurface, palette.dark ? 0.64f : 0.72f);
@@ -6283,7 +7573,7 @@ struct MarkdownPreview::Impl {
         if (!forPrint && copyBtnFmt) {
             auto drawHdrBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, int btnId, bool highlighted) {
                 if (r.right <= r.left) return;
-                const bool hov = (st.hoveredBtn == btnId);
+                const bool hov = !suppressInteractive && (st.hoveredBtn == btnId);
                 const D2D1_ROUNDED_RECT rr = makeRoundedRect(r.left, r.top, r.right, r.bottom, st.btnRadius);
                 if (highlighted) {
                     br->SetColor(toD2dColor(palette.primaryContainer, hov ? 1.0f : 0.86f));
@@ -6348,7 +7638,7 @@ struct MarkdownPreview::Impl {
                 const COLORREF bCol = mindmapBranchColor(n.branchIndex, palette.dark, palette.primary);
                 const bool isRoot = (n.depth == 0);
                 const bool isPrimary = (n.depth == 1);
-                const bool isHovered = !forPrint && (n.id == st.hoveredNodeId);
+                const bool isHovered = !forPrint && !suppressInteractive && (n.id == st.hoveredNodeId);
                 const bool isSelectedNode = !forPrint && (n.id == st.activeNodeId);
 
                 COLORREF fillCol = canvasBg;
@@ -6484,8 +7774,8 @@ struct MarkdownPreview::Impl {
                 if (!n.hasToggle) continue;
                 if (forPrint && !n.collapsed) continue;
                 const COLORREF bCol = mindmapBranchColor(n.branchIndex, palette.dark, palette.primary);
-                const bool hovToggle = !forPrint && (n.id == st.hoveredToggleNodeId);
-                const bool hovParent = !forPrint && (n.id == st.hoveredNodeId);
+                const bool hovToggle = !forPrint && !suppressInteractive && (n.id == st.hoveredToggleNodeId);
+                const bool hovParent = !forPrint && !suppressInteractive && (n.id == st.hoveredNodeId);
 
                 const float stemStartX = (n.side >= 0) ? (n.x + n.width) : n.x;
                 const float stemSw = (n.depth == 0 ? 2.4f : (n.depth == 1 ? 1.8f : 1.4f)) * s;
@@ -6575,7 +7865,8 @@ struct MarkdownPreview::Impl {
     // ----------------------------------------------------------------------------
 
     void drawFlowchartCard(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
-                           const VisualItem& item, float s, DrawContext& drawCtx, bool forPrint) {
+                           const VisualItem& item, float s, DrawContext& drawCtx, bool forPrint,
+                           bool suppressInteractive = false) {
         if (item.flowchartIndex >= flowchartStates.size() || item.blockIndex >= preparedBlocks.size() || !rt || !br) return;
         auto& st = flowchartStates[item.flowchartIndex];
         const auto& pb = preparedBlocks[item.blockIndex];
@@ -6583,8 +7874,8 @@ struct MarkdownPreview::Impl {
 
         ensureFlowchartLayout(pb, st, s);
         ensureFlowchartGeoms(st, s);
-        const bool isActive = !forPrint && (activeMindmapBlock == static_cast<int>(item.blockIndex));
-        const bool isCardHovered = !forPrint && (hoveredFlowchartIdx == static_cast<int>(item.flowchartIndex));
+        const bool isActive = !forPrint && !suppressInteractive && (activeMindmapBlock == static_cast<int>(item.blockIndex));
+        const bool isCardHovered = !forPrint && !suppressInteractive && (hoveredFlowchartIdx == static_cast<int>(item.flowchartIndex));
 
         const COLORREF canvasBg = blendColor(palette.cardBg, palette.surfaceContainer, palette.dark ? 0.36f : 0.42f);
         const COLORREF headerBg = blendColor(palette.cardBg, palette.codeSurface, palette.dark ? 0.64f : 0.72f);
@@ -6632,7 +7923,7 @@ struct MarkdownPreview::Impl {
         if (!forPrint && copyBtnFmt) {
             auto drawHdrBtn = [&](const D2D1_RECT_F& r, const wchar_t* label, int btnId) {
                 if (r.right <= r.left) return;
-                const bool hov = (st.hoveredBtn == btnId);
+                const bool hov = !suppressInteractive && (st.hoveredBtn == btnId);
                 const D2D1_ROUNDED_RECT rr = makeRoundedRect(r.left, r.top, r.right, r.bottom, st.btnRadius);
                 br->SetColor(toD2dColor(palette.onSurface, hov ? (palette.dark ? 0.13f : 0.09f) : (palette.dark ? 0.05f : 0.04f)));
                 rt->FillRoundedRectangle(&rr, br);
@@ -6731,7 +8022,7 @@ struct MarkdownPreview::Impl {
             for (size_t ni = 0; ni < st.layout.nodes.size(); ++ni) {
                 const auto& n = st.layout.nodes[ni];
                 ID2D1PathGeometry* cachedGeom = (ni < st.nodeGeoms.size()) ? st.nodeGeoms[ni].get() : nullptr;
-                const bool isHovered = !forPrint && (static_cast<int>(n.index) == st.hoveredNodeIdx);
+                const bool isHovered = !forPrint && !suppressInteractive && (static_cast<int>(n.index) == st.hoveredNodeIdx);
                 const bool isSelectedNode = !forPrint && (static_cast<int>(n.index) == st.activeNodeIdx);
 
                 COLORREF accent = processCol;
@@ -6872,13 +8163,407 @@ struct MarkdownPreview::Impl {
     }
 
     // ----------------------------------------------------------------------------
-    // [SECTION:VISUAL_RENDER_AND_BACKBUFFER_PAINT] Visible visual dispatch, device recovery, paintToDc
+    // [SECTION:VISUAL_RENDER_AND_BACKBUFFER_PAINT] Tile cache, hardware Present1, device recovery, paintToDc
     // ----------------------------------------------------------------------------
 
-    // Draws all VisualItems intersecting [visTop, visBot] into rt; omits interactive hover/selection/buttons
-    // when forPrint is true and materializes evicted TextLayouts on demand.
+    bool isMindmapDynamic(size_t mmIdx, size_t blockIdx) const {
+        if (activeMindmapBlock == static_cast<int>(blockIdx)) return true;
+        if (hoveredMindmapIdx == static_cast<int>(mmIdx)) return true;
+        if (panningMindmap && !panningIsFlowchart && panMindmapIdx == mmIdx) return true;
+        if (mmIdx < mindmapStates.size() && mindmapStates[mmIdx].diagramTileStale) return true;
+        return false;
+    }
+
+    bool isFlowchartDynamic(size_t fcIdx, size_t blockIdx) const {
+        if (activeMindmapBlock == static_cast<int>(blockIdx)) return true;
+        if (hoveredFlowchartIdx == static_cast<int>(fcIdx)) return true;
+        if (panningMindmap && panningIsFlowchart && panMindmapIdx == fcIdx) return true;
+        if (fcIdx < flowchartStates.size() && flowchartStates[fcIdx].diagramTileStale) return true;
+        return false;
+    }
+
+    void flushStaleDiagramTilesIfSettled() {
+        for (size_t i = 0; i < mindmapStates.size(); ++i) {
+            auto& st = mindmapStates[i];
+            if (!st.diagramTileStale) continue;
+            const bool activeOrHov =
+                (activeMindmapBlock == static_cast<int>(st.blockIndex)) ||
+                (hoveredMindmapIdx == static_cast<int>(i)) ||
+                (panningMindmap && !panningIsFlowchart && panMindmapIdx == i);
+            if (!activeOrHov) {
+                invalidateTilesForRect(st.cardRect);
+                st.diagramTileStale = false;
+            }
+        }
+        for (size_t i = 0; i < flowchartStates.size(); ++i) {
+            auto& st = flowchartStates[i];
+            if (!st.diagramTileStale) continue;
+            const bool activeOrHov =
+                (activeMindmapBlock == static_cast<int>(st.blockIndex)) ||
+                (hoveredFlowchartIdx == static_cast<int>(i)) ||
+                (panningMindmap && panningIsFlowchart && panMindmapIdx == i);
+            if (!activeOrHov) {
+                invalidateTilesForRect(st.cardRect);
+                st.diagramTileStale = false;
+            }
+        }
+    }
+
+    void drawCodeCopyButton(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
+                            const VisualItem& item, const VsCodePalette& vsPal) {
+        if (!copyBtnFmt || item.copyBtnRect.right <= item.copyBtnRect.left) return;
+        const bool isCopied = (copiedBlock == static_cast<int>(item.blockIndex));
+        const bool isHov = (hoveredCopyBlock == static_cast<int>(item.blockIndex));
+        const float btnR = item.copyBtnRadius;
+        const D2D1_ROUNDED_RECT btnRr = makeRoundedRect(
+            item.copyBtnRect.left, item.copyBtnRect.top,
+            item.copyBtnRect.right, item.copyBtnRect.bottom, btnR);
+        if (isCopied) {
+            br->SetColor(toD2dColor(palette.primaryContainer));
+            rt->FillRoundedRectangle(&btnRr, br);
+        } else if (isHov) {
+            br->SetColor(toD2dColor(palette.onSurface, palette.dark ? 0.12f : 0.08f));
+            rt->FillRoundedRectangle(&btnRr, br);
+        }
+        const wchar_t* lbl = isCopied
+            ? (englishUi ? L"Copied" : L"\u5DF2\u590D\u5236")
+            : (englishUi ? L"Copy" : L"\u590D\u5236");
+        br->SetColor(toD2dColor(isCopied ? palette.onPrimaryContainer : vsPal.headerText));
+        rt->DrawText(lbl, static_cast<UINT32>(wcslen(lbl)), copyBtnFmt.get(), &item.copyBtnRect, br);
+    }
+
+    void drawVisualItem(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
+                        const VisualItem& item, float s, DrawContext& drawCtx,
+                        const VsCodePalette& vsPal, bool forPrint, RenderLayer layer) {
+        if (layer == RenderLayer::DynamicOverlay) {
+            if (forPrint) return;
+            switch (item.kind) {
+            case VisualItem::Kind::CodeBlockCard:
+                drawCodeCopyButton(rt, br, item, vsPal);
+                break;
+            case VisualItem::Kind::MathBlockCard:
+                if (hasSelection()) {
+                    const auto [selS, selE] = orderedSelection();
+                    const int bIdx = static_cast<int>(item.textBoxIndex);
+                    const bool isSelected =
+                        (bIdx > selS.box && bIdx < selE.box) ||
+                        (bIdx == selS.box && (selE.box > bIdx || selE.pos > selS.pos)) ||
+                        (bIdx == selE.box && selE.box > selS.box && selE.pos > 0);
+                    if (isSelected) {
+                        br->SetColor(toD2dColor(palette.primary, palette.dark ? 0.30f : 0.22f));
+                        fillContinuousRectCached(rt, br,
+                            item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
+                    }
+                }
+                break;
+            case VisualItem::Kind::MindmapCard:
+                if (isMindmapDynamic(item.mindmapIndex, item.blockIndex)) {
+                    br->SetColor(toD2dColor(palette.cardBg));
+                    rt->FillRectangle(&item.rect, br);
+                    drawMindmapCard(rt, br, item, s, drawCtx, false, false);
+                }
+                break;
+            case VisualItem::Kind::FlowchartCard:
+                if (isFlowchartDynamic(item.flowchartIndex, item.blockIndex)) {
+                    br->SetColor(toD2dColor(palette.cardBg));
+                    rt->FillRectangle(&item.rect, br);
+                    drawFlowchartCard(rt, br, item, s, drawCtx, false, false);
+                }
+                break;
+            case VisualItem::Kind::TextBoxRef:
+                if (hasSelection() && item.textBoxIndex < textBoxes.size()) {
+                    const auto [selS, selE] = orderedSelection();
+                    const int bIdx = static_cast<int>(item.textBoxIndex);
+                    if (bIdx >= selS.box && bIdx <= selE.box) {
+                        auto& tb = textBoxes[item.textBoxIndex];
+                        if (!tb.layout && tb.canEvict) {
+                            ensureTextBoxLayout(tb);
+                        }
+                        if (tb.layout) {
+                            if (tb.hasClipRect) {
+                                rt->PushAxisAlignedClip(&tb.clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
+                            }
+                            drawSelectionForBox(rt, br, item.textBoxIndex, tb, s, true);
+                            drawSelectionPillOverlay(rt, br, item.textBoxIndex, tb);
+                            if (tb.hasClipRect) {
+                                rt->PopAxisAlignedClip();
+                            }
+                        }
+                    }
+                }
+                break;
+            default:
+                break;
+            }
+            return;
+        }
+
+        switch (item.kind) {
+        case VisualItem::Kind::HeadingRule: {
+            br->SetColor(toD2dColor(palette.outlineVariant, 0.55f));
+            const D2D1_ROUNDED_RECT rr = makeRoundedRect(item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
+            rt->FillRoundedRectangle(&rr, br);
+            break;
+        }
+        case VisualItem::Kind::HrLine: {
+            br->SetColor(toD2dColor(palette.outlineVariant, 0.65f));
+            const D2D1_ROUNDED_RECT rr = makeRoundedRect(item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
+            rt->FillRoundedRectangle(&rr, br);
+            break;
+        }
+        case VisualItem::Kind::ListBullet: {
+            br->SetColor(toD2dColor(palette.primary));
+            const float cx = (item.rect.left + item.rect.right) * 0.5f;
+            const float cy = (item.rect.top + item.rect.bottom) * 0.5f;
+            const float r = (item.rect.right - item.rect.left) * 0.5f;
+            if (item.listDepth <= 1) {
+                const D2D1_ELLIPSE el{makePointF(cx, cy), r, r};
+                rt->FillEllipse(&el, br);
+            } else if (item.listDepth == 2) {
+                const D2D1_ELLIPSE el{makePointF(cx, cy), r, r};
+                rt->DrawEllipse(&el, br, 1.35f * s);
+            } else {
+                const D2D1_ROUNDED_RECT rr = makeRoundedRect(
+                    item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, 1.5f * s);
+                rt->FillRoundedRectangle(&rr, br);
+            }
+            break;
+        }
+        case VisualItem::Kind::ListNumber: {
+            if (listNumFmt && !item.label.empty()) {
+                br->SetColor(toD2dColor(palette.primary));
+                rt->DrawText(item.label.c_str(), static_cast<UINT32>(item.label.size()),
+                    listNumFmt.get(), &item.rect, br);
+            }
+            break;
+        }
+        case VisualItem::Kind::TaskBox: {
+            if (item.checked) {
+                const D2D1_ROUNDED_RECT rr = makeRoundedRect(
+                    item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
+                br->SetColor(toD2dColor(palette.primary));
+                rt->FillRoundedRectangle(&rr, br);
+                br->SetColor(toD2dColor(palette.onPrimary));
+                const float w = item.rect.right - item.rect.left;
+                const float h = item.rect.bottom - item.rect.top;
+                const D2D1_POINT_2F p1 = makePointF(item.rect.left + w * 0.24f, item.rect.top + h * 0.52f);
+                const D2D1_POINT_2F p2 = makePointF(item.rect.left + w * 0.44f, item.rect.top + h * 0.72f);
+                const D2D1_POINT_2F p3 = makePointF(item.rect.left + w * 0.78f, item.rect.top + h * 0.30f);
+                rt->DrawLine(p1, p2, br, 1.8f * s);
+                rt->DrawLine(p2, p3, br, 1.8f * s);
+            } else {
+                const float sw = 1.35f * s;
+                const float half = sw * 0.5f;
+                const D2D1_ROUNDED_RECT rr = makeRoundedRect(
+                    item.rect.left + half, item.rect.top + half,
+                    item.rect.right - half, item.rect.bottom - half,
+                    std::max(0.5f, item.radius - half));
+                br->SetColor(toD2dColor(palette.outline));
+                rt->DrawRoundedRectangle(&rr, br, sw);
+            }
+            break;
+        }
+        case VisualItem::Kind::QuoteCard: {
+            const auto cs = calloutStyle(item.callout, palette.dark, palette.primary);
+            const COLORREF accentColor = (item.callout != CalloutKind::None)
+                ? cs.accent
+                : (item.quoteDepth <= 1 ? palette.primary : blendColor(palette.primary, palette.tertiary, 0.45f));
+
+            const float barW = 3.5f * s;
+            const float barLeft = item.rect.left + std::round(1.0f * s);
+            const float barPadY = std::round(2.0f * s);
+            const float barTop = item.rect.top + barPadY;
+            const float barBot = std::max(barTop + barW, item.rect.bottom - barPadY);
+            const D2D1_ROUNDED_RECT barRr = makeRoundedRect(
+                barLeft, barTop, barLeft + barW, barBot, barW * 0.5f);
+            br->SetColor(toD2dColor(accentColor));
+            rt->FillRoundedRectangle(&barRr, br);
+            break;
+        }
+        case VisualItem::Kind::CalloutHeader: {
+            const auto cs = calloutStyle(item.callout, palette.dark, palette.primary);
+            const float cy = (item.rect.top + item.rect.bottom) * 0.5f;
+            const float dotR = 4.0f * s;
+            br->SetColor(toD2dColor(cs.accent));
+            const D2D1_ELLIPSE el{makePointF(item.rect.left + dotR, cy), dotR, dotR};
+            rt->FillEllipse(&el, br);
+            if (calloutTitleFmt && cs.title && cs.title[0] != L'\0') {
+                const D2D1_RECT_F tr = makeRectF(item.rect.left + dotR * 2.0f + 7.0f * s, item.rect.top, item.rect.right, item.rect.bottom);
+                rt->DrawText(cs.title, static_cast<UINT32>(wcslen(cs.title)),
+                    calloutTitleFmt.get(), &tr, br);
+            }
+            break;
+        }
+        case VisualItem::Kind::CodeBlockCard: {
+            br->SetColor(toD2dColor(vsPal.bg));
+            fillContinuousRectCached(rt, br,
+                item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
+
+            if (item.headerBottomY > item.rect.top) {
+                br->SetColor(toD2dColor(vsPal.headerBg));
+                fillContinuousRectCached(rt, br,
+                    item.rect.left, item.rect.top, item.rect.right, item.headerBottomY,
+                    item.radius, true, true, false, false);
+                const float divY = std::floor(item.headerBottomY) + 0.5f;
+                br->SetColor(toD2dColor(vsPal.border));
+                rt->DrawLine(makePointF(item.rect.left, divY), makePointF(item.rect.right, divY),
+                    br, std::max(1.0f, std::round(1.0f * s)));
+            }
+
+            const float strokeW = std::max(1.0f, std::round(1.0f * s));
+            const float half = strokeW * 0.5f;
+            br->SetColor(toD2dColor(vsPal.border));
+            drawContinuousRectCached(rt, br,
+                item.rect.left + half, item.rect.top + half,
+                item.rect.right - half, item.rect.bottom - half,
+                std::max(0.5f, item.radius - half), strokeW);
+
+            if (!item.label.empty() && codeLangFmt) {
+                const float langRight = forPrint
+                    ? (item.rect.right - 12.0f * s)
+                    : std::max(item.rect.left + 40.0f * s, item.copyBtnRect.left - 8.0f * s);
+                const D2D1_RECT_F langR = makeRectF(
+                    item.rect.left + 12.0f * s, item.rect.top, langRight, item.headerBottomY);
+                br->SetColor(toD2dColor(vsPal.headerText));
+                rt->DrawText(item.label.c_str(), static_cast<UINT32>(item.label.size()),
+                    codeLangFmt.get(), &langR, br);
+            }
+
+            if (layer == RenderLayer::Full && !forPrint) {
+                drawCodeCopyButton(rt, br, item, vsPal);
+            }
+            break;
+        }
+        case VisualItem::Kind::MathBlockCard: {
+            if (layer == RenderLayer::Full && !forPrint && hasSelection()) {
+                const auto [selS, selE] = orderedSelection();
+                const int bIdx = static_cast<int>(item.textBoxIndex);
+                const bool isSelected =
+                    (bIdx > selS.box && bIdx < selE.box) ||
+                    (bIdx == selS.box && (selE.box > bIdx || selE.pos > selS.pos)) ||
+                    (bIdx == selE.box && selE.box > selS.box && selE.pos > 0);
+                if (isSelected) {
+                    br->SetColor(toD2dColor(palette.selectionBg, 0.55f));
+                    fillContinuousRectCached(rt, br,
+                        item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
+                }
+            }
+
+            if (item.mathBox) {
+                const D2D1_COLOR_F fg = toD2dColor(palette.onSurface);
+                rt->PushAxisAlignedClip(item.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                if (std::abs(item.mathScale - 1.0f) > 0.01f) {
+                    D2D1_MATRIX_3X2_F saved{};
+                    rt->GetTransform(&saved);
+                    D2D1_MATRIX_3X2_F m{};
+                    m._11 = item.mathScale * saved._11;
+                    m._12 = item.mathScale * saved._12;
+                    m._21 = item.mathScale * saved._21;
+                    m._22 = item.mathScale * saved._22;
+                    m._31 = item.mathOriginX * saved._11 + item.mathBaselineY * saved._21 + saved._31;
+                    m._32 = item.mathOriginX * saved._12 + item.mathBaselineY * saved._22 + saved._32;
+                    rt->SetTransform(m);
+                    item.mathBox->draw(rt, br, 0.0f, 0.0f, fg);
+                    rt->SetTransform(saved);
+                } else {
+                    item.mathBox->draw(rt, br, item.mathOriginX, item.mathBaselineY, fg);
+                }
+                rt->PopAxisAlignedClip();
+            }
+            break;
+        }
+        case VisualItem::Kind::MindmapCard: {
+            drawMindmapCard(rt, br, item, s, drawCtx, forPrint, layer == RenderLayer::StaticTile);
+            break;
+        }
+        case VisualItem::Kind::FlowchartCard: {
+            drawFlowchartCard(rt, br, item, s, drawCtx, forPrint, layer == RenderLayer::StaticTile);
+            break;
+        }
+        case VisualItem::Kind::TableFrame: {
+            const bool hasBodyRows = item.rowYs.size() > 2;
+            if (item.headerBottomY > item.rect.top) {
+                const COLORREF hdrFill = blendColor(palette.cardBg, palette.codeSurface, palette.dark ? 0.78f : 0.75f);
+                br->SetColor(toD2dColor(hdrFill));
+                fillContinuousRectCached(rt, br,
+                    item.rect.left, item.rect.top, item.rect.right, item.headerBottomY,
+                    item.radius, true, true, !hasBodyRows, !hasBodyRows);
+            }
+
+            if (hasBodyRows) {
+                const COLORREF zebraFill = blendColor(palette.cardBg, palette.surfaceContainer, palette.dark ? 0.34f : 0.38f);
+                br->SetColor(toD2dColor(zebraFill));
+                for (size_t r = 1; r + 1 < item.rowYs.size(); ++r) {
+                    if (r % 2 == 0) {
+                        const float y0 = item.rowYs[r];
+                        const float y1 = item.rowYs[r + 1];
+                        const bool isLastRow = (r + 2 == item.rowYs.size());
+                        if (isLastRow) {
+                            fillContinuousRectCached(rt, br,
+                                item.rect.left, y0, item.rect.right, y1,
+                                item.radius, false, false, true, true);
+                        } else {
+                            const D2D1_RECT_F band = makeRectF(item.rect.left, y0, item.rect.right, y1);
+                            rt->FillRectangle(&band, br);
+                        }
+                    }
+                }
+            }
+
+            const float lineW = std::max(1.0f, std::round(1.0f * s));
+            for (size_t r = 1; r + 1 < item.rowYs.size(); ++r) {
+                const bool isHdrSep = (std::abs(item.rowYs[r] - item.headerBottomY) < 1.5f);
+                const float ry = std::floor(item.rowYs[r]) + 0.5f;
+                br->SetColor(toD2dColor(palette.outlineVariant, isHdrSep ? 0.80f : 0.45f));
+                rt->DrawLine(makePointF(item.rect.left, ry), makePointF(item.rect.right, ry),
+                    br, isHdrSep ? std::max(1.5f, lineW * 1.4f) : lineW);
+            }
+            br->SetColor(toD2dColor(palette.outlineVariant, 0.45f));
+            for (size_t c = 1; c + 1 < item.colXs.size(); ++c) {
+                const float cx = std::floor(item.colXs[c]) + 0.5f;
+                rt->DrawLine(makePointF(cx, item.rect.top), makePointF(cx, item.rect.bottom), br, lineW);
+            }
+
+            const float half = lineW * 0.5f;
+            br->SetColor(toD2dColor(palette.outlineVariant, 0.68f));
+            drawContinuousRectCached(rt, br,
+                item.rect.left + half, item.rect.top + half,
+                item.rect.right - half, item.rect.bottom - half,
+                std::max(0.5f, item.radius - half), lineW);
+            break;
+        }
+        case VisualItem::Kind::TextBoxRef: {
+            if (item.textBoxIndex >= textBoxes.size()) break;
+            auto& tb = textBoxes[item.textBoxIndex];
+            if (!tb.layout && tb.canEvict) {
+                ensureTextBoxLayout(tb);
+            }
+            if (!tb.layout) break;
+            if (tb.hasClipRect) {
+                rt->PushAxisAlignedClip(&tb.clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            drawWrappedHighlightSpans(rt, br, tb, s);
+            drawWrappedCodeSpans(rt, br, tb, s);
+            if (layer == RenderLayer::Full && !forPrint) {
+                drawSelectionForBox(rt, br, item.textBoxIndex, tb, s, false);
+            }
+            drawCtx.defaultColor = tb.defaultColor;
+            tb.layout->Draw(&drawCtx, textRenderer.get(), tb.x, tb.y);
+            if (layer == RenderLayer::Full && !forPrint) {
+                drawSelectionPillOverlay(rt, br, item.textBoxIndex, tb);
+            }
+            if (tb.hasClipRect) {
+                rt->PopAxisAlignedClip();
+            }
+            break;
+        }
+        }
+    }
+
+    // Draws all VisualItems intersecting [visTop, visBot] into rt using 512px spatial bins when available.
     void drawVisualsToTarget(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
-                             float s, float visTop, float visBot, bool forPrint) {
+                             float s, float visTop, float visBot, bool forPrint,
+                             RenderLayer layer = RenderLayer::Full) {
         if (!rt || !br) return;
         const VsCodePalette vsPal = vscodeCodePalette(palette.dark);
 
@@ -6888,287 +8573,375 @@ struct MarkdownPreview::Impl {
         drawCtx.brush = br;
         drawCtx.strokeScale = s;
 
+        if (!printMode && !forPrint && !visualBins.empty()) {
+            const int numBins = static_cast<int>(visualBins.size());
+            const int b0 = std::clamp(static_cast<int>(std::floor(visTop / kSpatialBinH)), 0, numBins - 1);
+            const int b1 = std::clamp(static_cast<int>(std::floor(visBot / kSpatialBinH)), b0, numBins - 1);
+            if (b0 == b1) {
+                for (const uint32_t idx : visualBins[static_cast<size_t>(b0)]) {
+                    const auto& item = visuals[idx];
+                    if (item.rect.bottom < visTop || item.rect.top > visBot) continue;
+                    drawVisualItem(rt, br, item, s, drawCtx, vsPal, false, layer);
+                }
+            } else {
+                if (drawStampGen == 0xFFFFFFFFu) {
+                    for (auto& v : visuals) v.lastDrawStamp = 0;
+                    drawStampGen = 1;
+                } else {
+                    ++drawStampGen;
+                }
+                const uint32_t stamp = drawStampGen;
+                frameVisIndices.clear();
+                for (int b = b0; b <= b1; ++b) {
+                    for (const uint32_t idx : visualBins[static_cast<size_t>(b)]) {
+                        auto& item = visuals[idx];
+                        if (item.lastDrawStamp == stamp) continue;
+                        item.lastDrawStamp = stamp;
+                        if (item.rect.bottom < visTop || item.rect.top > visBot) continue;
+                        frameVisIndices.push_back(idx);
+                    }
+                }
+                std::sort(frameVisIndices.begin(), frameVisIndices.end());
+                for (const uint32_t idx : frameVisIndices) {
+                    drawVisualItem(rt, br, visuals[idx], s, drawCtx, vsPal, false, layer);
+                }
+            }
+            return;
+        }
+
         for (const auto& item : visuals) {
             if (item.rect.bottom < visTop || item.rect.top > visBot) continue;
+            drawVisualItem(rt, br, item, s, drawCtx, vsPal, forPrint, layer);
+        }
+    }
 
-            switch (item.kind) {
-            case VisualItem::Kind::HeadingRule: {
-                br->SetColor(toD2dColor(palette.outlineVariant, 0.55f));
-                const D2D1_ROUNDED_RECT rr = makeRoundedRect(item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
-                rt->FillRoundedRectangle(&rr, br);
-                break;
-            }
-            case VisualItem::Kind::HrLine: {
-                br->SetColor(toD2dColor(palette.outlineVariant, 0.65f));
-                const D2D1_ROUNDED_RECT rr = makeRoundedRect(item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
-                rt->FillRoundedRectangle(&rr, br);
-                break;
-            }
-            case VisualItem::Kind::ListBullet: {
-                br->SetColor(toD2dColor(palette.primary));
-                const float cx = (item.rect.left + item.rect.right) * 0.5f;
-                const float cy = (item.rect.top + item.rect.bottom) * 0.5f;
-                const float r = (item.rect.right - item.rect.left) * 0.5f;
-                if (item.listDepth <= 1) {
-                    const D2D1_ELLIPSE el{makePointF(cx, cy), r, r};
-                    rt->FillEllipse(&el, br);
-                } else if (item.listDepth == 2) {
-                    const D2D1_ELLIPSE el{makePointF(cx, cy), r, r};
-                    rt->DrawEllipse(&el, br, 1.35f * s);
-                } else {
-                    const D2D1_ROUNDED_RECT rr = makeRoundedRect(
-                        item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, 1.5f * s);
-                    rt->FillRoundedRectangle(&rr, br);
-                }
-                break;
-            }
-            case VisualItem::Kind::ListNumber: {
-                if (listNumFmt && !item.label.empty()) {
-                    br->SetColor(toD2dColor(palette.primary));
-                    rt->DrawText(item.label.c_str(), static_cast<UINT32>(item.label.size()),
-                        listNumFmt.get(), &item.rect, br);
-                }
-                break;
-            }
-            case VisualItem::Kind::TaskBox: {
-                if (item.checked) {
-                    const D2D1_ROUNDED_RECT rr = makeRoundedRect(
-                        item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
-                    br->SetColor(toD2dColor(palette.primary));
-                    rt->FillRoundedRectangle(&rr, br);
-                    br->SetColor(toD2dColor(palette.onPrimary));
-                    const float w = item.rect.right - item.rect.left;
-                    const float h = item.rect.bottom - item.rect.top;
-                    const D2D1_POINT_2F p1 = makePointF(item.rect.left + w * 0.24f, item.rect.top + h * 0.52f);
-                    const D2D1_POINT_2F p2 = makePointF(item.rect.left + w * 0.44f, item.rect.top + h * 0.72f);
-                    const D2D1_POINT_2F p3 = makePointF(item.rect.left + w * 0.78f, item.rect.top + h * 0.30f);
-                    rt->DrawLine(p1, p2, br, 1.8f * s);
-                    rt->DrawLine(p2, p3, br, 1.8f * s);
-                } else {
-                    const float sw = 1.35f * s;
-                    const float half = sw * 0.5f;
-                    const D2D1_ROUNDED_RECT rr = makeRoundedRect(
-                        item.rect.left + half, item.rect.top + half,
-                        item.rect.right - half, item.rect.bottom - half,
-                        std::max(0.5f, item.radius - half));
-                    br->SetColor(toD2dColor(palette.outline));
-                    rt->DrawRoundedRectangle(&rr, br, sw);
-                }
-                break;
-            }
-            case VisualItem::Kind::QuoteCard: {
-                const auto cs = calloutStyle(item.callout, palette.dark, palette.primary);
-                const COLORREF accentColor = (item.callout != CalloutKind::None)
-                    ? cs.accent
-                    : (item.quoteDepth <= 1 ? palette.primary : blendColor(palette.primary, palette.tertiary, 0.45f));
-
-                const float barW = 3.5f * s;
-                const float barLeft = item.rect.left + std::round(1.0f * s);
-                const float barPadY = std::round(2.0f * s);
-                const float barTop = item.rect.top + barPadY;
-                const float barBot = std::max(barTop + barW, item.rect.bottom - barPadY);
-                const D2D1_ROUNDED_RECT barRr = makeRoundedRect(
-                    barLeft, barTop, barLeft + barW, barBot, barW * 0.5f);
-                br->SetColor(toD2dColor(accentColor));
-                rt->FillRoundedRectangle(&barRr, br);
-                break;
-            }
-            case VisualItem::Kind::CalloutHeader: {
-                const auto cs = calloutStyle(item.callout, palette.dark, palette.primary);
-                const float cy = (item.rect.top + item.rect.bottom) * 0.5f;
-                const float dotR = 4.0f * s;
-                br->SetColor(toD2dColor(cs.accent));
-                const D2D1_ELLIPSE el{makePointF(item.rect.left + dotR, cy), dotR, dotR};
-                rt->FillEllipse(&el, br);
-                if (calloutTitleFmt && cs.title && cs.title[0] != L'\0') {
-                    const D2D1_RECT_F tr = makeRectF(item.rect.left + dotR * 2.0f + 7.0f * s, item.rect.top, item.rect.right, item.rect.bottom);
-                    rt->DrawText(cs.title, static_cast<UINT32>(wcslen(cs.title)),
-                        calloutTitleFmt.get(), &tr, br);
-                }
-                break;
-            }
-            case VisualItem::Kind::CodeBlockCard: {
-                br->SetColor(toD2dColor(vsPal.bg));
-                fillContinuousRectCached(rt, br,
-                    item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
-
-                if (item.headerBottomY > item.rect.top) {
-                    br->SetColor(toD2dColor(vsPal.headerBg));
-                    fillContinuousRectCached(rt, br,
-                        item.rect.left, item.rect.top, item.rect.right, item.headerBottomY,
-                        item.radius, true, true, false, false);
-                    const float divY = std::floor(item.headerBottomY) + 0.5f;
-                    br->SetColor(toD2dColor(vsPal.border));
-                    rt->DrawLine(makePointF(item.rect.left, divY), makePointF(item.rect.right, divY),
-                        br, std::max(1.0f, std::round(1.0f * s)));
-                }
-
-                const float strokeW = std::max(1.0f, std::round(1.0f * s));
-                const float half = strokeW * 0.5f;
-                br->SetColor(toD2dColor(vsPal.border));
-                drawContinuousRectCached(rt, br,
-                    item.rect.left + half, item.rect.top + half,
-                    item.rect.right - half, item.rect.bottom - half,
-                    std::max(0.5f, item.radius - half), strokeW);
-
-                if (!item.label.empty() && codeLangFmt) {
-                    const float langRight = forPrint
-                        ? (item.rect.right - 12.0f * s)
-                        : std::max(item.rect.left + 40.0f * s, item.copyBtnRect.left - 8.0f * s);
-                    const D2D1_RECT_F langR = makeRectF(
-                        item.rect.left + 12.0f * s, item.rect.top, langRight, item.headerBottomY);
-                    br->SetColor(toD2dColor(vsPal.headerText));
-                    rt->DrawText(item.label.c_str(), static_cast<UINT32>(item.label.size()),
-                        codeLangFmt.get(), &langR, br);
-                }
-
-                if (!forPrint && copyBtnFmt && item.copyBtnRect.right > item.copyBtnRect.left) {
-                    const bool isCopied = (copiedBlock == static_cast<int>(item.blockIndex));
-                    const bool isHov = (hoveredCopyBlock == static_cast<int>(item.blockIndex));
-                    const float btnR = item.copyBtnRadius;
-                    const D2D1_ROUNDED_RECT btnRr = makeRoundedRect(
-                        item.copyBtnRect.left, item.copyBtnRect.top,
-                        item.copyBtnRect.right, item.copyBtnRect.bottom, btnR);
-                    if (isCopied) {
-                        br->SetColor(toD2dColor(palette.primaryContainer));
-                        rt->FillRoundedRectangle(&btnRr, br);
-                    } else if (isHov) {
-                        br->SetColor(toD2dColor(palette.onSurface, palette.dark ? 0.12f : 0.08f));
-                        rt->FillRoundedRectangle(&btnRr, br);
-                    }
-                    const wchar_t* lbl = isCopied
-                        ? (englishUi ? L"Copied" : L"\u5DF2\u590D\u5236")
-                        : (englishUi ? L"Copy" : L"\u590D\u5236");
-                    br->SetColor(toD2dColor(isCopied ? palette.onPrimaryContainer : vsPal.headerText));
-                    rt->DrawText(lbl, static_cast<UINT32>(wcslen(lbl)), copyBtnFmt.get(), &item.copyBtnRect, br);
-                }
-                break;
-            }
-            case VisualItem::Kind::MathBlockCard: {
-                if (!forPrint && hasSelection()) {
-                    const auto [selS, selE] = orderedSelection();
-                    const int bIdx = static_cast<int>(item.textBoxIndex);
-                    const bool isSelected =
-                        (bIdx > selS.box && bIdx < selE.box) ||
-                        (bIdx == selS.box && (selE.box > bIdx || selE.pos > selS.pos)) ||
-                        (bIdx == selE.box && selE.box > selS.box && selE.pos > 0);
-                    if (isSelected) {
-                        br->SetColor(toD2dColor(palette.selectionBg, 0.55f));
-                        fillContinuousRectCached(rt, br,
-                            item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
-                    }
-                }
-
-                if (item.mathBox) {
-                    const D2D1_COLOR_F fg = toD2dColor(palette.onSurface);
-                    rt->PushAxisAlignedClip(item.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    if (std::abs(item.mathScale - 1.0f) > 0.01f) {
-                        D2D1_MATRIX_3X2_F saved{};
-                        rt->GetTransform(&saved);
-                        D2D1_MATRIX_3X2_F m{};
-                        m._11 = item.mathScale * saved._11;
-                        m._12 = item.mathScale * saved._12;
-                        m._21 = item.mathScale * saved._21;
-                        m._22 = item.mathScale * saved._22;
-                        m._31 = item.mathOriginX * saved._11 + item.mathBaselineY * saved._21 + saved._31;
-                        m._32 = item.mathOriginX * saved._12 + item.mathBaselineY * saved._22 + saved._32;
-                        rt->SetTransform(m);
-                        item.mathBox->draw(rt, br, 0.0f, 0.0f, fg);
-                        rt->SetTransform(saved);
-                    } else {
-                        item.mathBox->draw(rt, br, item.mathOriginX, item.mathBaselineY, fg);
-                    }
-                    rt->PopAxisAlignedClip();
-                }
-                break;
-            }
-            case VisualItem::Kind::MindmapCard: {
-                drawMindmapCard(rt, br, item, s, drawCtx, forPrint);
-                break;
-            }
-            case VisualItem::Kind::FlowchartCard: {
-                drawFlowchartCard(rt, br, item, s, drawCtx, forPrint);
-                break;
-            }
-            case VisualItem::Kind::TableFrame: {
-                const bool hasBodyRows = item.rowYs.size() > 2;
-                if (item.headerBottomY > item.rect.top) {
-                    const COLORREF hdrFill = blendColor(palette.cardBg, palette.codeSurface, palette.dark ? 0.78f : 0.75f);
-                    br->SetColor(toD2dColor(hdrFill));
-                    fillContinuousRectCached(rt, br,
-                        item.rect.left, item.rect.top, item.rect.right, item.headerBottomY,
-                        item.radius, true, true, !hasBodyRows, !hasBodyRows);
-                }
-
-                if (hasBodyRows) {
-                    const COLORREF zebraFill = blendColor(palette.cardBg, palette.surfaceContainer, palette.dark ? 0.34f : 0.38f);
-                    br->SetColor(toD2dColor(zebraFill));
-                    for (size_t r = 1; r + 1 < item.rowYs.size(); ++r) {
-                        if (r % 2 == 0) {
-                            const float y0 = item.rowYs[r];
-                            const float y1 = item.rowYs[r + 1];
-                            const bool isLastRow = (r + 2 == item.rowYs.size());
-                            if (isLastRow) {
-                                fillContinuousRectCached(rt, br,
-                                    item.rect.left, y0, item.rect.right, y1,
-                                    item.radius, false, false, true, true);
-                            } else {
-                                const D2D1_RECT_F band = makeRectF(item.rect.left, y0, item.rect.right, y1);
-                                rt->FillRectangle(&band, br);
-                            }
-                        }
-                    }
-                }
-
-                const float lineW = std::max(1.0f, std::round(1.0f * s));
-                for (size_t r = 1; r + 1 < item.rowYs.size(); ++r) {
-                    const bool isHdrSep = (std::abs(item.rowYs[r] - item.headerBottomY) < 1.5f);
-                    const float ry = std::floor(item.rowYs[r]) + 0.5f;
-                    br->SetColor(toD2dColor(palette.outlineVariant, isHdrSep ? 0.80f : 0.45f));
-                    rt->DrawLine(makePointF(item.rect.left, ry), makePointF(item.rect.right, ry),
-                        br, isHdrSep ? std::max(1.5f, lineW * 1.4f) : lineW);
-                }
-                br->SetColor(toD2dColor(palette.outlineVariant, 0.45f));
-                for (size_t c = 1; c + 1 < item.colXs.size(); ++c) {
-                    const float cx = std::floor(item.colXs[c]) + 0.5f;
-                    rt->DrawLine(makePointF(cx, item.rect.top), makePointF(cx, item.rect.bottom), br, lineW);
-                }
-
-                const float half = lineW * 0.5f;
-                br->SetColor(toD2dColor(palette.outlineVariant, 0.68f));
-                drawContinuousRectCached(rt, br,
-                    item.rect.left + half, item.rect.top + half,
-                    item.rect.right - half, item.rect.bottom - half,
-                    std::max(0.5f, item.radius - half), lineW);
-                break;
-            }
-            case VisualItem::Kind::TextBoxRef: {
-                if (item.textBoxIndex >= textBoxes.size()) break;
-                auto& tb = textBoxes[item.textBoxIndex];
-                if (!tb.layout && tb.canEvict) {
-                    ensureTextBoxLayout(tb);
-                }
-                if (!tb.layout) break;
-                if (tb.hasClipRect) {
-                    rt->PushAxisAlignedClip(&tb.clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
-                }
-                drawWrappedHighlightSpans(rt, br, tb, s);
-                drawWrappedCodeSpans(rt, br, tb, s);
-                if (!forPrint) {
-                    drawSelectionForBox(item.textBoxIndex, tb, s);
-                }
-                drawCtx.defaultColor = tb.defaultColor;
-                tb.layout->Draw(&drawCtx, textRenderer.get(), tb.x, tb.y);
-                if (!forPrint) {
-                    drawSelectionPillOverlay(item.textBoxIndex, tb);
-                }
-                if (tb.hasClipRect) {
-                    rt->PopAxisAlignedClip();
-                }
-                break;
-            }
+    const PreviewTile* findValidTile(int tileIdx, int curW) const {
+        for (const auto& tile : tilePool) {
+            if (tile.tileIndex == tileIdx && tile.widthPx == curW &&
+                tile.contentGen == tileContentGen && !tile.dirty && tile.bitmap) {
+                return &tile;
             }
         }
+        return nullptr;
+    }
+
+    PreviewTile* acquireOrRenderTile(int tileIdx, int curW, float s, bool& outRasterized, HRESULT& outErrHr) {
+        outRasterized = false;
+        outErrHr = S_OK;
+        if (!d2dCtx || !gpuBrush || tileIdx < 0 || curW <= 0) return nullptr;
+
+        for (auto& tile : tilePool) {
+            if (tile.tileIndex == tileIdx && tile.widthPx == curW &&
+                tile.contentGen == tileContentGen && !tile.dirty && tile.bitmap) {
+                tile.lastUsedTick = ++tileLruTick;
+                return &tile;
+            }
+        }
+
+        PreviewTile* slot = nullptr;
+        for (auto& tile : tilePool) {
+            if (tile.tileIndex == tileIdx && tile.widthPx == curW) {
+                slot = &tile;
+                break;
+            }
+        }
+        if (!slot && tilePool.size() < kMaxPreviewTiles) {
+            tilePool.emplace_back();
+            slot = &tilePool.back();
+        }
+        if (!slot) {
+            auto oldest = std::min_element(tilePool.begin(), tilePool.end(),
+                [](const PreviewTile& a, const PreviewTile& b) { return a.lastUsedTick < b.lastUsedTick; });
+            slot = &(*oldest);
+        }
+
+        if (!slot->bitmap || slot->widthPx != curW) {
+            slot->bitmap.reset();
+            D2D1_BITMAP_PROPERTIES1 props{};
+            props.pixelFormat = D2D1_PIXEL_FORMAT{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
+            props.dpiX = 96.0f;
+            props.dpiY = 96.0f;
+            props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+            const D2D1_SIZE_U sz{static_cast<UINT32>(curW), static_cast<UINT32>(kTileH)};
+            const HRESULT chr = d2dCtx->CreateBitmap(sz, nullptr, 0, &props, slot->bitmap.put());
+            if (FAILED(chr) || !slot->bitmap) {
+                outErrHr = chr;
+                slot->widthPx = 0;
+                slot->dirty = true;
+                return nullptr;
+            }
+            slot->widthPx = curW;
+        }
+
+        const VsCodePalette vsPal = vscodeCodePalette(palette.dark);
+        DrawContext drawCtx{};
+        drawCtx.d2dFactory = d2dFactory.get();
+        drawCtx.rt = d2dCtx.get();
+        drawCtx.brush = gpuBrush.get();
+        drawCtx.strokeScale = s;
+
+        d2dCtx->SetTarget(slot->bitmap.get());
+        d2dCtx->BeginDraw();
+        d2dCtx->SetTransform(identityMatrix());
+        d2dCtx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        d2dCtx->Clear(toD2dColor(palette.cardBg));
+
+        D2D1_MATRIX_3X2_F tileMat = identityMatrix();
+        tileMat._32 = -static_cast<float>(tileIdx * kTileH);
+        d2dCtx->SetTransform(tileMat);
+
+        if (static_cast<size_t>(tileIdx) < visualBins.size()) {
+            const float tileTop = static_cast<float>(tileIdx * kTileH) - 4.0f;
+            const float tileBot = static_cast<float>((tileIdx + 1) * kTileH) + 4.0f;
+            for (const uint32_t idx : visualBins[static_cast<size_t>(tileIdx)]) {
+                const auto& item = visuals[idx];
+                if (item.rect.bottom < tileTop || item.rect.top > tileBot) continue;
+                drawVisualItem(d2dCtx.get(), gpuBrush.get(), item, s, drawCtx, vsPal, false, RenderLayer::StaticTile);
+            }
+        }
+
+        const HRESULT endHr = d2dCtx->EndDraw();
+        d2dCtx->SetTarget(nullptr);
+        if (FAILED(endHr)) {
+            outErrHr = endHr;
+            slot->dirty = true;
+            return nullptr;
+        }
+
+        slot->tileIndex = tileIdx;
+        slot->widthPx = curW;
+        slot->contentGen = tileContentGen;
+        slot->dirty = false;
+        slot->lastUsedTick = ++tileLruTick;
+        outRasterized = true;
+        return slot;
+    }
+
+    bool renderHardwareSceneToTarget(ID2D1Bitmap1* targetBmp, int curW, int curH, HRESULT& outErrHr) {
+        outErrHr = S_OK;
+        if (!d2dCtx || !gpuBrush || !targetBmp || curW <= 0 || curH <= 0) return false;
+
+        ensureViewportVisualsReady();
+
+        if (loadingPlaceholder || visuals.empty()) {
+            d2dCtx->SetTarget(targetBmp);
+            d2dCtx->BeginDraw();
+            d2dCtx->SetTransform(identityMatrix());
+            d2dCtx->Clear(toD2dColor(palette.cardBg));
+            const HRESULT endHr = d2dCtx->EndDraw();
+            d2dCtx->SetTarget(nullptr);
+            if (FAILED(endHr)) {
+                outErrHr = endHr;
+                return false;
+            }
+            return true;
+        }
+
+        const float s = currentDpi() / 96.0f;
+        const int scrollInt = static_cast<int>(std::lround(scrollYPx));
+
+        // During continuous interactive resize, bypass the tile cache (widths change every frame)
+        // and draw only the visible viewport directly to the target bitmap.
+        if (interactiveResize) {
+            d2dCtx->SetTarget(targetBmp);
+            d2dCtx->BeginDraw();
+            d2dCtx->SetTransform(identityMatrix());
+            d2dCtx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            d2dCtx->Clear(toD2dColor(palette.cardBg));
+
+            D2D1_MATRIX_3X2_F scrollMat = identityMatrix();
+            scrollMat._32 = -static_cast<float>(scrollInt);
+            d2dCtx->SetTransform(scrollMat);
+            const float visTop = static_cast<float>(scrollInt) - 40.0f * s;
+            const float visBot = static_cast<float>(scrollInt + curH) + 40.0f * s;
+            drawVisualsToTarget(d2dCtx.get(), gpuBrush.get(), s, visTop, visBot, false, RenderLayer::Full);
+
+            const HRESULT endHr = d2dCtx->EndDraw();
+            d2dCtx->SetTarget(nullptr);
+            if (FAILED(endHr)) {
+                outErrHr = endHr;
+                return false;
+            }
+            return true;
+        }
+
+        flushStaleDiagramTilesIfSettled();
+
+        const int maxTileIdx = std::max(0, static_cast<int>(visualBins.size()) - 1);
+        const int firstTile = std::clamp(scrollInt / kTileH, 0, maxTileIdx);
+        const int lastTile = std::clamp((scrollInt + curH - 1) / kTileH, firstTile, maxTileIdx);
+
+        int rasterizedCount = 0;
+        for (int ti = firstTile; ti <= lastTile; ++ti) {
+            bool didRast = false;
+            if (!acquireOrRenderTile(ti, curW, s, didRast, outErrHr)) {
+                return false;
+            }
+            if (didRast) ++rasterizedCount;
+        }
+
+        // Pre-rasterize one adjacent tile ahead of scroll direction when approaching a tile boundary.
+        if (rasterizedCount == 0 && scrollDir != 0) {
+            if (scrollDir > 0 && lastTile < maxTileIdx &&
+                (scrollInt + curH) > (lastTile + 1) * kTileH - 160 &&
+                (lastTile + 1) * kTileH < static_cast<int>(std::ceil(contentHeightPx))) {
+                bool dummy = false;
+                HRESULT preErr = S_OK;
+                acquireOrRenderTile(lastTile + 1, curW, s, dummy, preErr);
+            } else if (scrollDir < 0 && firstTile > 0 &&
+                       scrollInt < firstTile * kTileH + 160) {
+                bool dummy = false;
+                HRESULT preErr = S_OK;
+                acquireOrRenderTile(firstTile - 1, curW, s, dummy, preErr);
+            }
+        }
+
+        d2dCtx->SetTarget(targetBmp);
+        d2dCtx->BeginDraw();
+        d2dCtx->SetTransform(identityMatrix());
+        d2dCtx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        d2dCtx->Clear(toD2dColor(palette.cardBg));
+
+        for (int ti = firstTile; ti <= lastTile; ++ti) {
+            const PreviewTile* tile = findValidTile(ti, curW);
+            if (!tile || !tile->bitmap) continue;
+            const float dstTop = static_cast<float>(ti * kTileH - scrollInt);
+            const D2D1_RECT_F dstR{0.0f, dstTop, static_cast<float>(curW), dstTop + static_cast<float>(kTileH)};
+            const D2D1_RECT_F srcR{0.0f, 0.0f, static_cast<float>(curW), static_cast<float>(kTileH)};
+            d2dCtx->DrawBitmap(tile->bitmap.get(), &dstR, 1.0f,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &srcR);
+        }
+
+        D2D1_MATRIX_3X2_F scrollMat = identityMatrix();
+        scrollMat._32 = -static_cast<float>(scrollInt);
+        d2dCtx->SetTransform(scrollMat);
+        const float visTop = static_cast<float>(scrollInt) - 40.0f * s;
+        const float visBot = static_cast<float>(scrollInt + curH) + 40.0f * s;
+        drawVisualsToTarget(d2dCtx.get(), gpuBrush.get(), s, visTop, visBot, false, RenderLayer::DynamicOverlay);
+
+        const HRESULT endHr = d2dCtx->EndDraw();
+        d2dCtx->SetTarget(nullptr);
+        if (FAILED(endHr)) {
+            outErrHr = endHr;
+            return false;
+        }
+        return true;
+    }
+
+    bool renderHardwareAndPresent(int curW, int curH, bool forWindowPaint) {
+        if (printMode || !hwnd || curW <= 0 || curH <= 0 || hardwareBackendDisabled) return false;
+        if (blocksDirty || reflowDirty || curW != layoutWidthPx || curH != viewHeightPx) {
+            reflowForWidth(curW, curH);
+        } else {
+            ensureViewportVisualsReady();
+        }
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensureHardwareResources(curW, curH)) {
+                if (hardwareBackendDisabled) return false;
+                if (attempt == 0) {
+                    discardHardwareResources();
+                    continue;
+                }
+                if (++hwConsecutiveFailures >= 3) hardwareBackendDisabled = true;
+                return false;
+            }
+
+            HRESULT errHr = S_OK;
+            if (!renderHardwareSceneToTarget(swapBackBitmap.get(), curW, curH, errHr)) {
+                const bool canRetry = (attempt == 0) && (isDeviceLostHr(errHr) || shouldDiscardDeviceResourcesForHr(errHr));
+                if (shouldDiscardDeviceResourcesForHr(errHr)) {
+                    discardHardwareResources();
+                }
+                if (canRetry) continue;
+                if (++hwConsecutiveFailures >= 3) hardwareBackendDisabled = true;
+                return false;
+            }
+
+            DXGI_PRESENT_PARAMETERS presentParams{};
+            const UINT syncInterval = frameWakeCallback ? 0u : 1u;
+            const HRESULT presentHr = swapChain->Present1(syncInterval, 0, &presentParams);
+            if (FAILED(presentHr)) {
+                const bool lost = isDeviceLostHr(presentHr);
+                if (lost || shouldDiscardDeviceResourcesForHr(presentHr)) {
+                    discardHardwareResources();
+                }
+                if (lost && attempt == 0) continue;
+                if (++hwConsecutiveFailures >= 3) hardwareBackendDisabled = true;
+                return false;
+            }
+
+            hwConsecutiveFailures = 0;
+            if (forWindowPaint) {
+                resetPaintRetry();
+                lastPaintCommitted = true;
+                lastPaintFallback = false;
+                lastPaintedW = curW;
+                lastPaintedH = curH;
+                ++committedPaintSeq;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool renderHardwareToMemoryDc(HDC targetDc, int destX, int destY, int curW, int curH, bool ensureOpaqueAlpha) {
+        if (printMode || !hwnd || !targetDc || curW <= 0 || curH <= 0 || hardwareBackendDisabled) return false;
+        if (blocksDirty || reflowDirty || curW != layoutWidthPx || curH != viewHeightPx) {
+            reflowForWidth(curW, curH);
+        } else {
+            ensureViewportVisualsReady();
+        }
+        if (!ensureHardwareResources(curW, curH) || !ensureReadbackBitmaps(curW, curH)) {
+            return false;
+        }
+        HRESULT errHr = S_OK;
+        if (!renderHardwareSceneToTarget(readbackTargetBitmap.get(), curW, curH, errHr)) {
+            if (shouldDiscardDeviceResourcesForHr(errHr)) {
+                discardHardwareResources();
+            }
+            return false;
+        }
+
+        const D2D1_POINT_2U dstPt{0, 0};
+        const D2D1_RECT_U srcU{0, 0, static_cast<UINT32>(curW), static_cast<UINT32>(curH)};
+        if (FAILED(cpuReadStagingBitmap->CopyFromBitmap(&dstPt, readbackTargetBitmap.get(), &srcU))) {
+            releaseReadbackBitmaps();
+            return false;
+        }
+        D2D1_MAPPED_RECT mapped{};
+        if (FAILED(cpuReadStagingBitmap->Map(D2D1_MAP_OPTIONS_READ, &mapped)) || !mapped.bits) {
+            releaseReadbackBitmaps();
+            return false;
+        }
+
+        HDC memDc = backbuffer.ensure(targetDc, curW, curH);
+        if (!memDc || !backbuffer.bits()) {
+            cpuReadStagingBitmap->Unmap();
+            return false;
+        }
+        const size_t rowBytes = static_cast<size_t>(curW) * 4u;
+        const auto* srcBytes = static_cast<const uint8_t*>(mapped.bits);
+        auto* dstBytes = static_cast<uint8_t*>(backbuffer.bits());
+        const size_t dstStride = static_cast<size_t>(backbuffer.strideBytes());
+        for (int y = 0; y < curH; ++y) {
+            std::memcpy(dstBytes + static_cast<size_t>(y) * dstStride,
+                srcBytes + static_cast<size_t>(y) * static_cast<size_t>(mapped.pitch), rowBytes);
+        }
+        cpuReadStagingBitmap->Unmap();
+
+        if (ensureOpaqueAlpha) {
+            backbuffer.makeOpaque(curW, curH);
+        }
+        if (BitBlt(targetDc, destX, destY, curW, curH, memDc, 0, 0, SRCCOPY) == FALSE) {
+            return false;
+        }
+        backbufferValid = true;
+        backbufferOpaque = ensureOpaqueAlpha;
+        backbufferW = curW;
+        backbufferH = curH;
+        backbufferScrollY = scrollYPx;
+        return true;
     }
 
     static bool isDeviceLostHr(HRESULT hr) {
@@ -7222,6 +8995,8 @@ struct MarkdownPreview::Impl {
 
         if (blocksDirty || reflowDirty || curW != layoutWidthPx || curH != viewHeightPx) {
             reflowForWidth(curW, curH);
+        } else {
+            ensureViewportVisualsReady();
         }
 
         auto commitThemeFallback = [&](HDC fallbackMemDc) {
@@ -7350,7 +9125,6 @@ struct MarkdownPreview::Impl {
                     lastPaintedW = curW;
                     lastPaintedH = curH;
                     ++committedPaintSeq;
-                    scheduleLayoutEviction();
                 }
             } else {
                 commitThemeFallback(nullptr);
@@ -7390,6 +9164,9 @@ struct MarkdownPreview::Impl {
 
         case WM_DISPLAYCHANGE:
             cachedFrameIntervalMs = 0;
+            cachedRefreshHz = 0.0;
+            hardwareBackendDisabled = false;
+            hwConsecutiveFailures = 0;
             return 0;
 
         case WM_PAINT: {
@@ -7399,6 +9176,12 @@ struct MarkdownPreview::Impl {
             GetClientRect(wnd, &rc);
             const int curW = static_cast<int>(rc.right - rc.left);
             const int curH = static_cast<int>(rc.bottom - rc.top);
+            if (paintDc && curW > 0 && curH > 0 && !hardwareBackendDisabled) {
+                if (renderHardwareAndPresent(curW, curH, true)) {
+                    EndPaint(wnd, &ps);
+                    return 0;
+                }
+            }
             // Perf: fast-path partial BitBlt of ps.rcPaint from valid DIB backbuffer when scroll, size,
             // and opaque-alpha state all match without re-running Direct2D.
             if (paintDc && curW > 0 && curH > 0 &&
@@ -7434,7 +9217,13 @@ struct MarkdownPreview::Impl {
         case WM_PRINTCLIENT: {
             RECT rc{};
             GetClientRect(wnd, &rc);
-            paintToDc(reinterpret_cast<HDC>(wParam), rc.right - rc.left, rc.bottom - rc.top, true, false);
+            const int curW = static_cast<int>(rc.right - rc.left);
+            const int curH = static_cast<int>(rc.bottom - rc.top);
+            HDC targetDc = reinterpret_cast<HDC>(wParam);
+            if (!hardwareBackendDisabled && renderHardwareToMemoryDc(targetDc, 0, 0, curW, curH, true)) {
+                return 0;
+            }
+            paintToDc(targetDc, curW, curH, true, false);
             return 0;
         }
 
@@ -7454,6 +9243,11 @@ struct MarkdownPreview::Impl {
             } else if (wParam == kLayoutEvictTimerId) {
                 KillTimer(wnd, kLayoutEvictTimerId);
                 evictOffscreenLayouts();
+            } else if (wParam == kBackfillTimerId) {
+                KillTimer(wnd, kBackfillTimerId);
+                stepBackfill(2.0);
+            } else if (wParam == kSelectionScrollTimerId) {
+                stepSelectionEdgeScrollAt(0, !static_cast<bool>(frameWakeCallback));
             }
             return 0;
 
@@ -7474,27 +9268,31 @@ struct MarkdownPreview::Impl {
                 // or the document itself has no vertical scroll range.
                 const int mmIdx = findMindmapAtDocPoint(docX, docY, true);
                 if (mmIdx >= 0) {
-                    const auto& st = mindmapStates[static_cast<size_t>(mmIdx)];
+                    auto& st = mindmapStates[static_cast<size_t>(mmIdx)];
                     const bool ctrlHeld = (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0;
                     const bool isActive = (activeMindmapBlock == static_cast<int>(st.blockIndex));
                     if (ctrlHeld || isActive || maxScrollPx() <= 1.0f) {
                         const float factor = std::pow(1.12f, static_cast<float>(rawDelta) / static_cast<float>(WHEEL_DELTA));
                         zoomMindmapAt(static_cast<size_t>(mmIdx), docX, docY, factor);
+                        st.diagramTileStale = true;
                         backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
+                        if (frameWakeCallback) frameWakeCallback();
                         return 0;
                     }
                 }
                 const int fcIdx = findFlowchartAtDocPoint(docX, docY, true);
                 if (fcIdx >= 0) {
-                    const auto& st = flowchartStates[static_cast<size_t>(fcIdx)];
+                    auto& st = flowchartStates[static_cast<size_t>(fcIdx)];
                     const bool ctrlHeld = (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0;
                     const bool isActive = (activeMindmapBlock == static_cast<int>(st.blockIndex));
                     if (ctrlHeld || isActive || maxScrollPx() <= 1.0f) {
                         const float factor = std::pow(1.12f, static_cast<float>(rawDelta) / static_cast<float>(WHEEL_DELTA));
                         zoomFlowchartAt(static_cast<size_t>(fcIdx), docX, docY, factor);
+                        st.diagramTileStale = true;
                         backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
+                        if (frameWakeCallback) frameWakeCallback();
                         return 0;
                     }
                 }
@@ -7536,7 +9334,11 @@ struct MarkdownPreview::Impl {
                 if (GetScrollInfo(wnd, SB_VERT, &si)) {
                     cancelSmoothScroll();
                     setScrollYPx(static_cast<float>(si.nTrackPos), true);
-                    UpdateWindow(wnd);
+                    if (frameWakeCallback) {
+                        frameWakeCallback();
+                    } else {
+                        UpdateWindow(wnd);
+                    }
                 }
                 break;
             }
@@ -7615,6 +9417,7 @@ struct MarkdownPreview::Impl {
                         st.userModifiedView = false;
                         fitMindmapToCanvas(static_cast<size_t>(mmIdx), s);
                     }
+                    st.diagramTileStale = true;
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                     return 0;
@@ -7626,6 +9429,7 @@ struct MarkdownPreview::Impl {
                     hitTestMindmapCanvas(static_cast<size_t>(mmIdx), xPx, yPx, toggleId, nodeId, srcLine);
                     if (toggleId != 0) {
                         toggleMindmapNodeCollapse(static_cast<size_t>(mmIdx), toggleId);
+                        st.diagramTileStale = true;
                         backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
                         return 0;
@@ -7665,6 +9469,7 @@ struct MarkdownPreview::Impl {
                         st.userModifiedView = false;
                         fitFlowchartToCanvas(static_cast<size_t>(fcIdx), s);
                     }
+                    st.diagramTileStale = true;
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                     return 0;
@@ -7701,10 +9506,14 @@ struct MarkdownPreview::Impl {
             selecting = true;
             movedDuringPress = false;
             pressClientPt = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            lastSelectClientPt = pressClientPt;
+            selectionEdgeVelocityPxPerSec = 0.0f;
+            selectionEdgeLastQpc = 0;
             selAnchor = hitTestDoc(xPx, yPx);
             selFocus = selAnchor;
             backbufferValid = false;
             InvalidateRect(wnd, nullptr, FALSE);
+            if (frameWakeCallback) frameWakeCallback();
             return 0;
         }
 
@@ -7727,6 +9536,7 @@ struct MarkdownPreview::Impl {
                     st.userModifiedView = false;
                     fitMindmapToCanvas(static_cast<size_t>(mmIdx), currentDpi() / 96.0f);
                 }
+                mindmapStates[static_cast<size_t>(mmIdx)].diagramTileStale = true;
                 backbufferValid = false;
                 InvalidateRect(wnd, nullptr, FALSE);
                 return 0;
@@ -7736,6 +9546,7 @@ struct MarkdownPreview::Impl {
                 auto& st = flowchartStates[static_cast<size_t>(fcIdx)];
                 st.userModifiedView = false;
                 fitFlowchartToCanvas(static_cast<size_t>(fcIdx), currentDpi() / 96.0f);
+                st.diagramTileStale = true;
                 backbufferValid = false;
                 InvalidateRect(wnd, nullptr, FALSE);
                 return 0;
@@ -7772,6 +9583,12 @@ struct MarkdownPreview::Impl {
         }
 
         case WM_MOUSEMOVE: {
+            if (panningMindmap || selecting) {
+                MSG nextMsg{};
+                while (PeekMessageW(&nextMsg, wnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
+                    lParam = nextMsg.lParam;
+                }
+            }
             const int mx = GET_X_LPARAM(lParam);
             const int my = GET_Y_LPARAM(lParam);
             const float xPx = static_cast<float>(mx);
@@ -7789,15 +9606,18 @@ struct MarkdownPreview::Impl {
                         st.panX = panStartX + static_cast<float>(dx);
                         st.panY = panStartY + static_cast<float>(dy);
                         st.userModifiedView = true;
+                        st.diagramTileStale = true;
                     } else if (!panningIsFlowchart && panMindmapIdx < mindmapStates.size()) {
                         auto& st = mindmapStates[panMindmapIdx];
                         st.panX = panStartX + static_cast<float>(dx);
                         st.panY = panStartY + static_cast<float>(dy);
                         st.userModifiedView = true;
+                        st.diagramTileStale = true;
                     }
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
+                    if (frameWakeCallback) frameWakeCallback();
                 }
                 return 0;
             }
@@ -7806,19 +9626,36 @@ struct MarkdownPreview::Impl {
                 if (std::abs(mx - pressClientPt.x) > 3 || std::abs(my - pressClientPt.y) > 3) {
                     movedDuringPress = true;
                 }
+                lastSelectClientPt = POINT{mx, my};
                 RECT rc{};
                 GetClientRect(wnd, &rc);
-                const float autoStep = 24.0f * (currentDpi() / 96.0f);
+                const float s = currentDpi() / 96.0f;
+                const float prevVel = selectionEdgeVelocityPxPerSec;
                 if (my < 0) {
+                    const float over = static_cast<float>(-my);
+                    selectionEdgeVelocityPxPerSec = -std::clamp(120.0f * s + over * 6.0f, 120.0f * s, 1400.0f * s);
                     cancelSmoothScroll();
-                    setScrollYPx(scrollYPx - autoStep, true);
                 } else if (my > rc.bottom) {
+                    const float over = static_cast<float>(my - rc.bottom);
+                    selectionEdgeVelocityPxPerSec = std::clamp(120.0f * s + over * 6.0f, 120.0f * s, 1400.0f * s);
                     cancelSmoothScroll();
-                    setScrollYPx(scrollYPx + autoStep, true);
+                } else {
+                    selectionEdgeVelocityPxPerSec = 0.0f;
+                    selectionEdgeLastQpc = 0;
+                    if (!frameWakeCallback) KillTimer(wnd, kSelectionScrollTimerId);
+                }
+                if (std::abs(selectionEdgeVelocityPxPerSec) > 0.5f && std::abs(prevVel) <= 0.5f) {
+                    LARGE_INTEGER nowQpc{};
+                    QueryPerformanceCounter(&nowQpc);
+                    selectionEdgeLastQpc = nowQpc.QuadPart;
+                    if (!frameWakeCallback) {
+                        SetTimer(wnd, kSelectionScrollTimerId, frameIntervalMs(), nullptr);
+                    }
                 }
                 selFocus = hitTestDoc(xPx, yPx);
                 backbufferValid = false;
                 InvalidateRect(wnd, nullptr, FALSE);
+                if (frameWakeCallback) frameWakeCallback();
                 return 0;
             }
 
@@ -7864,6 +9701,7 @@ struct MarkdownPreview::Impl {
                 if (mmHoverChanged) {
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
+                    if (frameWakeCallback) frameWakeCallback();
                 }
                 return 0;
             }
@@ -7900,6 +9738,7 @@ struct MarkdownPreview::Impl {
                 if (mmHoverChanged) {
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
+                    if (frameWakeCallback) frameWakeCallback();
                 }
                 return 0;
             }
@@ -7922,6 +9761,7 @@ struct MarkdownPreview::Impl {
                 if (mmHoverChanged || copyChanged) {
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
+                    if (frameWakeCallback) frameWakeCallback();
                 }
             }
             return 0;
@@ -7946,6 +9786,7 @@ struct MarkdownPreview::Impl {
                 if (wasClick) {
                     if (isFlow && clickedFlowIdx >= 0 && mmIdx < flowchartStates.size()) {
                         flowchartStates[mmIdx].activeNodeIdx = clickedFlowIdx;
+                        flowchartStates[mmIdx].diagramTileStale = true;
                         backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
                         if (clickedLine >= 0 && sourceLineCallback) {
@@ -7953,6 +9794,7 @@ struct MarkdownPreview::Impl {
                         }
                     } else if (!isFlow && clickedNodeId != 0 && mmIdx < mindmapStates.size()) {
                         mindmapStates[mmIdx].activeNodeId = clickedNodeId;
+                        mindmapStates[mmIdx].diagramTileStale = true;
                         backbufferValid = false;
                         InvalidateRect(wnd, nullptr, FALSE);
                         if (clickedLine >= 0 && sourceLineCallback) {
@@ -7960,13 +9802,19 @@ struct MarkdownPreview::Impl {
                         }
                     }
                 }
+                scheduleLayoutEviction();
                 return 0;
             }
 
             const bool wasSelecting = selecting;
             const bool wasClick = wasSelecting && !movedDuringPress;
             selecting = false;
+            selectionEdgeVelocityPxPerSec = 0.0f;
+            selectionEdgeLastQpc = 0;
+            KillTimer(wnd, kSelectionScrollTimerId);
+            if (frameWakeCallback) frameWakeCallback();
             if (GetCapture() == wnd) ReleaseCapture();
+            scheduleLayoutEviction();
             if (wasClick) {
                 const float xPx = static_cast<float>(GET_X_LPARAM(lParam));
                 const float yPx = static_cast<float>(GET_Y_LPARAM(lParam)) + scrollYPx;
@@ -8001,7 +9849,11 @@ struct MarkdownPreview::Impl {
 
         case WM_CAPTURECHANGED:
             selecting = false;
+            selectionEdgeVelocityPxPerSec = 0.0f;
+            selectionEdgeLastQpc = 0;
+            KillTimer(wnd, kSelectionScrollTimerId);
             panningMindmap = false;
+            if (frameWakeCallback) frameWakeCallback();
             return 0;
 
         case WM_MOUSELEAVE:
@@ -8068,9 +9920,14 @@ struct MarkdownPreview::Impl {
 
         case WM_DESTROY:
             cancelSmoothScroll();
+            interactiveResize = false;
+            backfillPending = false;
+            backfillNextBlock = 0;
             KillTimer(wnd, kCopyFeedbackTimerId);
             KillTimer(wnd, kPaintRetryTimerId);
             KillTimer(wnd, kLayoutEvictTimerId);
+            KillTimer(wnd, kBackfillTimerId);
+            KillTimer(wnd, kSelectionScrollTimerId);
             discardDeviceResources();
             backbuffer.reset();
             return 0;
@@ -8089,6 +9946,9 @@ struct MarkdownPreview::Impl {
         selAnchor = {};
         selFocus = {};
         selecting = false;
+        selectionEdgeVelocityPxPerSec = 0.0f;
+        selectionEdgeLastQpc = 0;
+        if (hwnd) KillTimer(hwnd, kSelectionScrollTimerId);
         movedDuringPress = false;
         panningMindmap = false;
         panningIsFlowchart = false;
@@ -8141,6 +10001,10 @@ struct MarkdownPreview::Impl {
             std::vector<CopyButtonHit>().swap(copyButtons);
             std::vector<MindmapRuntimeState>().swap(mindmapStates);
             std::vector<FlowchartRuntimeState>().swap(flowchartStates);
+            std::vector<std::vector<uint32_t>>().swap(visualBins);
+            std::vector<std::vector<uint32_t>>().swap(textBoxBins);
+            invalidateAllTiles();
+            scrollDir = 0;
         } else {
             bool backedByProvider = false;
             if (sourceProvider) {
@@ -8557,6 +10421,7 @@ void MarkdownPreview::resetScroll() {
 void MarkdownPreview::onDpiChanged() {
     if (!impl_ || !impl_->hwnd) return;
     impl_->cachedFrameIntervalMs = 0;
+    impl_->cachedRefreshHz = 0.0;
     impl_->textFormatPool.clear();
     impl_->roundRectGeomPool.clear();
     impl_->clearSharedEffects();
@@ -8581,10 +10446,19 @@ void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget, bool rel
     impl_->lastPaintedW = 0;
     impl_->lastPaintedH = 0;
     impl_->lastPaintCommitted = false;
+    impl_->releaseReadbackBitmaps();
     if (releaseDeviceTarget) {
         impl_->discardDeviceResources();
     }
     if (releaseDocCaches) {
+        impl_->interactiveResize = false;
+        impl_->backfillPending = false;
+        impl_->backfillNextBlock = 0;
+        impl_->partialVisualsActive = false;
+        impl_->resizeAnchor = {};
+        if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+            KillTimer(impl_->hwnd, Impl::kBackfillTimerId);
+        }
         impl_->resetInteractionState();
         if (impl_->savedScrollRatio < 0.0 && !impl_->blocksDirty && !impl_->reflowDirty && impl_->maxScrollPx() > 0.5f) {
             impl_->savedScrollRatio = std::clamp(
@@ -8600,6 +10474,7 @@ void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget, bool rel
             st.layout = {};
             st.layoutDirty = true;
             st.geomsDirty = true;
+            st.diagramTileStale = false;
         }
         for (auto& st : impl_->flowchartStates) {
             std::vector<ComPtr<ID2D1PathGeometry>>().swap(st.subgraphGeoms);
@@ -8611,15 +10486,23 @@ void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget, bool rel
             st.layout = {};
             st.layoutDirty = true;
             st.geomsDirty = true;
+            st.diagramTileStale = false;
         }
         std::vector<LaidOutTextBox>().swap(impl_->textBoxes);
         std::vector<PreparedBlock>().swap(impl_->preparedBlocks);
         std::vector<VisualItem>().swap(impl_->visuals);
         std::vector<CopyButtonHit>().swap(impl_->copyButtons);
+        std::vector<std::vector<uint32_t>>().swap(impl_->visualBins);
+        std::vector<std::vector<uint32_t>>().swap(impl_->textBoxBins);
+        std::vector<uint32_t>().swap(impl_->frameVisIndices);
+        std::vector<DWRITE_HIT_TEST_METRICS>().swap(impl_->hitMetricsScratch);
+        impl_->invalidateAllTiles();
+        impl_->scrollDir = 0;
         std::vector<BlockAst>().swap(impl_->parsed.blocks);
         impl_->parsed.quoteCallouts.clear();
         impl_->parsed.quoteOuterListDepth.clear();
         impl_->astBlocksLoaded = false;
+        impl_->builtBlocksStyleKey = 0;
         impl_->textFormatPool.clear();
         impl_->roundRectGeomPool.clear();
         impl_->clearSharedEffects();
@@ -8679,6 +10562,10 @@ bool MarkdownPreview::renderToDc(HDC destDc, int destX, int destY, int width, in
             }
         }
     }
+    if (!impl_->hardwareBackendDisabled &&
+        impl_->renderHardwareToMemoryDc(destDc, destX, destY, width, height, ensureOpaqueAlpha)) {
+        return true;
+    }
     impl_->paintToDc(destDc, width, height, ensureOpaqueAlpha, false, destX, destY);
     return true;
 }
@@ -8692,6 +10579,125 @@ bool MarkdownPreview::hasCommittedFrameForSize(int width, int height) const {
     return impl_->lastPaintCommitted &&
            impl_->lastPaintedW == width &&
            impl_->lastPaintedH == height;
+}
+
+void MarkdownPreview::setInteractiveResize(bool active) {
+    if (!impl_) return;
+    if (active) {
+        if (impl_->interactiveResize) return;
+        if (impl_->blocksDirty || impl_->reflowDirty) {
+            impl_->syncLayoutAndScrollBar();
+        }
+        impl_->backfillPending = false;
+        impl_->backfillNextBlock = 0;
+        if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+            KillTimer(impl_->hwnd, Impl::kBackfillTimerId);
+            KillTimer(impl_->hwnd, Impl::kLayoutEvictTimerId);
+        }
+        impl_->resizeAnchor = impl_->captureCurrentResizeAnchor();
+        impl_->interactiveResize = true;
+        return;
+    }
+
+    if (!impl_->interactiveResize) return;
+    impl_->interactiveResize = false;
+    if (impl_->printMode || impl_->loadingPlaceholder || impl_->preparedBlocks.empty()) {
+        impl_->partialVisualsActive = false;
+        impl_->backfillPending = false;
+        impl_->resizeAnchor = {};
+        return;
+    }
+
+    bool anyStale = impl_->partialVisualsActive;
+    if (!anyStale) {
+        for (const auto& pb : impl_->preparedBlocks) {
+            if (pb.reflowStale) {
+                anyStale = true;
+                break;
+            }
+        }
+    }
+    if (!anyStale) {
+        impl_->resizeAnchor = {};
+        impl_->invalidateAllTiles();
+        if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+            InvalidateRect(impl_->hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    if (impl_->preparedBlocks.size() <= 40u) {
+        const ResizeAnchor settleAnchor = impl_->captureCurrentResizeAnchor();
+        impl_->resizeAnchor = settleAnchor;
+        impl_->reflowForWidthImpl(impl_->layoutWidthPx, impl_->viewHeightPx, false, settleAnchor.valid);
+        impl_->resizeAnchor = {};
+        impl_->updateScrollBar(false);
+        if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+            InvalidateRect(impl_->hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    impl_->backfillPending = true;
+    impl_->backfillNextBlock = 0;
+    impl_->backfillWidthPx = impl_->layoutWidthPx;
+    impl_->backfillHeightPx = impl_->viewHeightPx;
+    impl_->invalidateAllTiles();
+    if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+        InvalidateRect(impl_->hwnd, nullptr, FALSE);
+    }
+    if (impl_->frameWakeCallback) {
+        impl_->frameWakeCallback();
+    } else if (impl_->hwnd && IsWindow(impl_->hwnd)) {
+        SetTimer(impl_->hwnd, Impl::kBackfillTimerId, 1, nullptr);
+    }
+}
+
+bool MarkdownPreview::isHardwareActive() const {
+    return impl_ && !impl_->hardwareBackendDisabled && impl_->d2dCtx && impl_->swapChain;
+}
+
+void MarkdownPreview::setFrameWakeCallback(std::function<void()> cb) {
+    if (!impl_) return;
+    impl_->frameWakeCallback = std::move(cb);
+    if (impl_->frameWakeCallback && impl_->hwnd && IsWindow(impl_->hwnd)) {
+        KillTimer(impl_->hwnd, Impl::kSmoothTimerId);
+        KillTimer(impl_->hwnd, Impl::kBackfillTimerId);
+        KillTimer(impl_->hwnd, Impl::kSelectionScrollTimerId);
+    }
+}
+
+bool MarkdownPreview::hasActiveFrameWork() const {
+    return impl_ && (impl_->smoothActive || impl_->backfillPending ||
+        (impl_->selecting && std::abs(impl_->selectionEdgeVelocityPxPerSec) > 0.5f));
+}
+
+bool MarkdownPreview::stepFrame(LONGLONG nowQpc) {
+    if (!impl_) return false;
+    if (impl_->smoothActive) {
+        impl_->stepSmoothScrollAt(nowQpc, false);
+    }
+    if (impl_->selecting && std::abs(impl_->selectionEdgeVelocityPxPerSec) > 0.5f) {
+        impl_->stepSelectionEdgeScrollAt(nowQpc, false);
+    }
+    if (impl_->backfillPending && !impl_->interactiveResize) {
+        impl_->stepBackfill(2.0);
+    }
+    return hasActiveFrameWork();
+}
+
+void MarkdownPreview::presentIfDirty() {
+    if (!impl_ || !impl_->hwnd || !IsWindow(impl_->hwnd) || !IsWindowVisible(impl_->hwnd)) return;
+    if (GetUpdateRect(impl_->hwnd, nullptr, FALSE) != FALSE) {
+        UpdateWindow(impl_->hwnd);
+    }
+}
+
+double MarkdownPreview::consumeReflowMs() {
+    if (!impl_) return 0.0;
+    const double ms = impl_->accumulatedReflowMs;
+    impl_->accumulatedReflowMs = 0.0;
+    return ms;
 }
 
 // ----------------------------------------------------------------------------

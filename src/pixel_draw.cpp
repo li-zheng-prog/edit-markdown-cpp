@@ -670,24 +670,25 @@ void CachedBuffer::reset() {
 }
 
 HDC CachedBuffer::begin(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware,
-    HRGN updateRgn, int originX, int originY) {
-    return beginImpl(targetDc, width, height, dirtyRect, alphaAware, updateRgn, originX, originY, true);
+    HRGN updateRgn, int originX, int originY, bool allowShrink) {
+    return beginImpl(targetDc, width, height, dirtyRect, alphaAware, updateRgn, originX, originY, true, allowShrink);
 }
 
 HDC CachedBuffer::beginOffscreen(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware,
-    HRGN updateRgn, int originX, int originY) {
-    return beginImpl(targetDc, width, height, dirtyRect, alphaAware, updateRgn, originX, originY, false);
+    HRGN updateRgn, int originX, int originY, bool allowShrink) {
+    return beginImpl(targetDc, width, height, dirtyRect, alphaAware, updateRgn, originX, originY, false, allowShrink);
 }
 
 HDC CachedBuffer::beginImpl(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware,
-    HRGN updateRgn, int originX, int originY, bool allowFallback) {
+    HRGN updateRgn, int originX, int originY, bool allowFallback, bool allowShrink) {
     const HDC failDc = allowFallback ? targetDc : nullptr;
     if (!targetDc && !allowFallback) return nullptr;
     const int reqW = std::max(1, width);
     const int reqH = std::max(1, height);
-    // Perf: Quantize 32bpp top-down DIB to 64px multiples and shrink only below 2/3 of >512px capacity to avoid resize thrash.
-    const bool needAlloc = !memDc_ || !bitmap_ || alphaAware != alphaAware_ || reqW > capW_ || reqH > capH_ ||
-        (capW_ > 512 && reqW * 3 < capW_ * 2) || (capH_ > 512 && reqH * 3 < capH_ * 2);
+    // Perf: Quantize 32bpp top-down DIB to 64px multiples and shrink only when allowShrink is true and usage < 2/3 of >512px capacity.
+    const bool needShrink = allowShrink &&
+        ((capW_ > 512 && reqW * 3 < capW_ * 2) || (capH_ > 512 && reqH * 3 < capH_ * 2));
+    const bool needAlloc = !memDc_ || !bitmap_ || alphaAware != alphaAware_ || reqW > capW_ || reqH > capH_ || needShrink;
     if (needAlloc) {
         reset();
         memDc_ = CreateCompatibleDC(targetDc);
@@ -856,6 +857,34 @@ void CachedBuffer::makeRectOpaque(const RECT& r) {
             row[x] |= 0xFF000000u;
         }
     }
+}
+
+bool CachedBuffer::shiftVerticalRows(int dy, int maxX, int height) {
+    if (!memDc_ || !bitmap_ || !bits_ || capW_ <= 0 || capH_ <= 0) return false;
+    const int h = std::min(height, capH_);
+    const int copyW = std::min(maxX, capW_);
+    if (h <= 0 || copyW <= 0 || dy == 0 || std::abs(dy) >= h) return false;
+    GdiFlush();
+    gdiDirty_ = false;
+    auto* pixels = static_cast<uint32_t*>(bits_);
+    const size_t rowBytes = static_cast<size_t>(copyW) * sizeof(uint32_t);
+    if (dy > 0) {
+        for (int y = 0; y < h - dy; ++y) {
+            std::memmove(
+                pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_),
+                pixels + static_cast<size_t>(y + dy) * static_cast<size_t>(capW_),
+                rowBytes);
+        }
+    } else {
+        const int k = -dy;
+        for (int y = h - 1; y >= k; --y) {
+            std::memmove(
+                pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_),
+                pixels + static_cast<size_t>(y - k) * static_cast<size_t>(capW_),
+                rowBytes);
+        }
+    }
+    return true;
 }
 
 void CachedBuffer::finish() {
@@ -1105,8 +1134,8 @@ void CachedBuffer::drawScaledFrom(const CachedBuffer& src, int srcW, int srcH,
     auto* bmp = static_cast<Gdiplus::Bitmap*>(src.gdipBitmap_);
     const auto oldInterp = g->GetInterpolationMode();
     const auto oldOffset = g->GetPixelOffsetMode();
-    g->SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
-    g->SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    g->SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+    g->SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
     g->DrawImage(bmp, Gdiplus::RectF(dstX, dstY, dstW, dstH),
         0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(srcH), Gdiplus::UnitPixel);
     g->SetPixelOffsetMode(oldOffset);
@@ -1267,6 +1296,38 @@ ScopedClip::~ScopedClip() {
     }
     if (dc_ && savedDc_ != 0) {
         RestoreDC(dc_, savedDc_);
+    }
+}
+
+ScopedBufferOrigin::ScopedBufferOrigin(HDC dc, int dx, int dy) : dc_(dc), dx_(dx), dy_(dy) {
+    if (!dc_ || (dx_ == 0 && dy_ == 0)) return;
+    if (dc_ == t_activeDc && t_activeBuffer) {
+        buf_ = t_activeBuffer;
+        buf_->flushGdiIfNeeded();
+        buf_->originX_ += dx_;
+        buf_->originY_ += dy_;
+        SetViewportOrgEx(buf_->memDc_, -buf_->originX_, -buf_->originY_, nullptr);
+        if (auto* g = static_cast<Gdiplus::Graphics*>(buf_->gdipGraphics_)) {
+            g->TranslateTransform(static_cast<Gdiplus::REAL>(-dx_), static_cast<Gdiplus::REAL>(-dy_));
+        }
+    } else {
+        GetViewportOrgEx(dc_, &prevOrg_);
+        SetViewportOrgEx(dc_, prevOrg_.x - dx_, prevOrg_.y - dy_, nullptr);
+        shiftedGdi_ = true;
+    }
+}
+
+ScopedBufferOrigin::~ScopedBufferOrigin() {
+    if (buf_) {
+        buf_->flushGdiIfNeeded();
+        buf_->originX_ -= dx_;
+        buf_->originY_ -= dy_;
+        SetViewportOrgEx(buf_->memDc_, -buf_->originX_, -buf_->originY_, nullptr);
+        if (auto* g = static_cast<Gdiplus::Graphics*>(buf_->gdipGraphics_)) {
+            g->TranslateTransform(static_cast<Gdiplus::REAL>(dx_), static_cast<Gdiplus::REAL>(dy_));
+        }
+    } else if (shiftedGdi_ && dc_) {
+        SetViewportOrgEx(dc_, prevOrg_.x, prevOrg_.y, nullptr);
     }
 }
 

@@ -32,6 +32,7 @@
 #pragma once
 #include <windows.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -50,6 +51,7 @@
 #include "single_instance.h"
 #include "tab_bar.h"
 #include "theme.h"
+#include "vsync_clock.h"
 
 namespace moying {
 
@@ -68,7 +70,8 @@ public:
         HINSTANCE instance,
         bool profileStartup = false,
         LONGLONG entryQpc = 0,
-        LONGLONG argsQpc = 0);
+        LONGLONG argsQpc = 0,
+        bool profileFrames = false);
     // Signals background workers to stop, joins all threads, flushes startup
     // profile logs if pending, and frees GDI fonts/icons and scratch buffers.
     ~Application();
@@ -258,7 +261,20 @@ private:
     HICON iconLarge_ = nullptr;
     HICON iconSmall_ = nullptr;
     UINT loadedIconDpi_ = 0;
-    mutable UINT cachedAnimIntervalMs_ = 0; // Cached display refresh interval in ms (clamped 7..16 ms); 0 = recompute.
+    mutable UINT cachedAnimIntervalMs_ = 0; // Cached display refresh interval in ms (clamped 4..16 ms); 0 = recompute.
+
+    VsyncClock vsyncClock_;
+    HMONITOR lastVsyncMon_ = nullptr;
+    bool inVsyncStep_ = false;
+    bool editorSmoothActive_ = false;
+    bool needSyncEditorFromPreview_ = false;
+    bool needSyncPreviewFromEditor_ = false;
+    bool tabDragDirty_ = false;
+    bool scrollbarDragPending_ = false;
+    int scrollbarDragPaneId_ = -1;
+    double scrollbarDragRatio_ = 0.0;
+    bool settingsScrollDragPending_ = false;
+    int settingsScrollDragTargetY_ = 0;
 
     // ----------------------------------------------------------------------------
     // [SECTION:STATE_TABS_AND_SETTINGS] Tab collection, active settings, palette, and layout flags
@@ -377,6 +393,37 @@ private:
         uint32_t modsAtMsgLoop = 0;
     } startupProfile_;
 
+    // Frame timing telemetry collected when --profile-frames is passed.
+    struct FrameProfileData {
+        bool enabled = false;
+        LONGLONG freq = 0;
+        LONGLONG lastFrameQpc = 0;
+        bool expectIdleGap = true;
+        uint64_t totalFrames = 0;
+        uint64_t continuousFrames = 0;
+        uint64_t droppedFrames = 0;
+        double monitorHzSum = 0.0;
+        double sumDeltaMs = 0.0;
+        double maxDeltaMs = 0.0;
+        double sumStepMs = 0.0;
+        double maxStepMs = 0.0;
+        double sumReflowMs = 0.0;
+        double maxReflowMs = 0.0;
+        double sumPreviewRenderMs = 0.0;
+        double maxPreviewRenderMs = 0.0;
+        double sumEditorRenderMs = 0.0;
+        double maxEditorRenderMs = 0.0;
+        double sumMainChromeMs = 0.0;
+        double maxMainChromeMs = 0.0;
+        std::vector<double> deltasMs;
+        std::vector<double> stepSamplesMs;
+        std::vector<double> reflowSamplesMs;
+        std::vector<double> previewSamplesMs;
+        std::vector<double> editorSamplesMs;
+        std::vector<double> chromeSamplesMs;
+        bool logged = false;
+    } frameProfile_;
+
     // Persistent 32-bpp DIB used to force alpha=0xFF on Scintilla's GDI non-client HScroll bar under Acrylic.
     HDC editorNcMemDc_ = nullptr;
     HBITMAP editorNcDib_ = nullptr;
@@ -401,10 +448,13 @@ private:
     int editorLastPaintH_ = 0;
 
     px::CachedBuffer mainBuffer_;
+    px::CachedBuffer mainLocalDirtyBuf_;
     px::CachedBuffer settingsBuffer_;
     int settingsBufW_ = 0;
     int settingsBufH_ = 0;
+    int settingsBufScrollY_ = 0;
     bool settingsBufClean_ = false;
+    bool settingsBufContentValid_ = false;
 
     RECT lastEditorRect_{};
     RECT lastPreviewRect_{};
@@ -571,6 +621,7 @@ private:
     bool splitDragCompositing_ = false;  // True while child panes are hidden and composited directly on the frame.
     bool splitDragRestoreFocus_ = false;
     bool splitDragPending_ = false;
+    bool windowResizePending_ = false;
     double pendingSplitRatio_ = 0.5;
     int pendingSplitPct_ = 50;
     LONGLONG lastSplitDragQpc_ = 0;
@@ -721,6 +772,7 @@ private:
     double settingsSmoothCurY_ = 0.0;
     double settingsSmoothTargetY_ = 0.0;
     LONGLONG settingsSmoothLastQpc_ = 0;
+    LONGLONG settingsLastStepQpc_ = 0;
     LONGLONG settingsLastWheelQpc_ = 0;
     // Hit target inside the Settings child window (client physical pixels).
     struct SettingsHit {
@@ -853,6 +905,33 @@ private:
     int lastEdMarginLeft_ = -1;
     int lastEdMarginRight_ = -1;
     std::vector<unsigned char> styles_;  // Scratch Scintilla style byte buffer reused across restyles.
+    std::vector<unsigned char> appliedEditorStyles_; // Last style bytes known to match Scintilla's buffer.
+    bool appliedEditorStylesValid_ = false;
+
+    // Single-slot background Markdown parse worker for large live edits.
+    struct PreviewParseJob {
+        uint64_t gen = 0;
+        uint64_t tabId = 0;
+        size_t len = 0;
+        uint64_t hash = 0;
+        bool englishUi = false;
+        std::string utf8;
+    };
+    struct PreviewParseResult {
+        uint64_t gen = 0;
+        uint64_t tabId = 0;
+        size_t len = 0;
+        uint64_t hash = 0;
+        bool englishUi = false;
+        ParsedMarkdownDoc parsed;
+    };
+    std::mutex previewParseMutex_;
+    std::condition_variable previewParseCv_;
+    std::optional<PreviewParseJob> pendingPreviewJob_;
+    std::optional<PreviewParseResult> completedPreviewResult_;
+    std::atomic<uint64_t> previewParseGen_{0};
+    bool previewParseStopping_ = false;
+    std::thread previewParseThread_;
 
     std::vector<std::wstring> pendingExternalFiles_;
     bool pendingExternalActivate_ = false;
@@ -909,8 +988,11 @@ private:
     int topBarTabTopPx(int dpi) const;
     int topBarTabInsetVPx(int dpi, bool ultraCompact) const;
     int topBarHeightPx(int dpi, bool ultraCompact) const;
-    // Returns cached frame timer interval (7..16 ms) derived from DWM composition / monitor refresh rate.
+    // Returns cached frame timer interval (4..16 ms) derived from monitor / DWM refresh rate.
     UINT animationIntervalMs() const;
+    void onVsyncFrame();
+    void stopAllAnimationsForMinimize();
+    void flushFrameProfileLog();
     bool isRailVisuallyExpanded() const { return railExpanded_ || railExpandAnimPos_ > 0.01; }
     void invalidateTopBar();
     void paintWindowBackdrop(HDC dc, const RECT& rect);
@@ -924,6 +1006,7 @@ private:
     void setRailHoverExpanded(bool expanded);
     int hitTestRailOverlay(int x, int y) const;
     void ensureRailAnimTimer();
+    void updateRailCurrentRectForAnim();
     void startRailExpandAnimation(double targetPos);
     void stepRailAnimations();
     void stopRailExpandAnimation(bool snapToTarget = true);
@@ -938,6 +1021,10 @@ private:
     void invalidateSyntaxHeader();
     void layoutWorkspacePanes(bool invalidateOnlyWorkspace = false);
     void flushPendingSplitDrag();
+    void flushPendingWindowResize();
+    bool canUseGpuSplitPresent() const;
+    void beginInteractivePaneResize();
+    void endInteractivePaneResize();
     // Hides child panes and composites them directly into the parent frame during live split-drag.
     void beginSplitDragCompositing();
     void endSplitDragCompositing(bool restoreVisibility = true);
@@ -987,7 +1074,7 @@ private:
     void resetPaneScrollbar(PaneScrollbarState& sb);
     void updatePaneScrollbar(ScrollPane pane, bool wake = false);
     void updateWorkspaceScrollbars(bool wake = false);
-    void applyPaneScrollRatio(ScrollPane pane, double ratio);
+    void applyPaneScrollRatio(ScrollPane pane, double ratio, bool allowUpdateWindow = true);
     void wakePaneScrollbar(ScrollPane pane, bool extendHold);
     void stepWorkspaceScrollAnim();
     void stopWorkspaceScrollAnim();
@@ -1041,7 +1128,8 @@ private:
     // ----------------------------------------------------------------------------
 
     void layoutSettings(const RECT& client);
-    void paintSettings(HDC dc, const RECT& client);
+    void updateSettingsScrollbarGeometry(int width, int height);
+    void paintSettings(HDC dc, const RECT& client, const RECT* clipDirty = nullptr);
     int settingsMaxScroll() const;
     void setSettingsScrollY(int y);
     void cancelSettingsSmoothScroll();
@@ -1054,6 +1142,7 @@ private:
     void invalidateMainItem(int id);
     RECT rectForSettingsId(int id) const;
     void invalidateSettingsId(int id);
+    void invalidateSettingsContentRect(const RECT& contentRect);
     void invalidateSplitHandle();
     void applyDwmAttributes();
     // Enables Win11 TransientWindow Acrylic after first reveal so startup paint stays fast.
@@ -1093,11 +1182,15 @@ private:
     void setEditorHiddenCacheState(bool hidden);
     void trimMemory(TrimLevel level);
     void restyleEditor(const std::vector<unsigned char>* precomputedStyles = nullptr);
+    void invalidateAppliedStyles();
     void updateLineNumberMargin();
     void updateEditorMargins();
     void refreshPreview();
     void schedulePreviewRefresh();
     void flushPendingPreview();
+    void enqueueAsyncPreviewParse(uint64_t tabId, std::string_view mdView, uint64_t mdHash);
+    void handleAsyncPreviewParsed();
+    void stopPreviewParseWorker();
     void updateTitle();
     void updateMetrics();
     void handleCommand(UINT id);

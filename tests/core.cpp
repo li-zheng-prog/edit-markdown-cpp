@@ -39,6 +39,7 @@
 #include "flowchart.h"
 #include "fonts.h"
 #include "hotkeys.h"
+#include "incremental_reflow.h"
 #include "markdown.h"
 #include "math_ast.h"
 #include "mindmap.h"
@@ -47,6 +48,7 @@
 #include "syntax.h"
 #include "tab_bar.h"
 #include "theme.h"
+#include "vsync_clock.h"
 #include "md4c.h"
 #include <algorithm>
 #include <array>
@@ -1452,20 +1454,23 @@ int main() try {
     // [SECTION:TEST_SINGLE_INSTANCE] Launch CLI Parsing, IPC Payload Codec, Mutex, and WM_COPYDATA
     // ----------------------------------------------------------------------------
     {
-        // CLI flag parsing (--new-window, --profile-startup, '--' option terminator) and relative path resolution.
+        // CLI flag parsing (--new-window, --profile-startup, --profile-frames, '--' option terminator) and relative path resolution.
         const auto req1 = parseLaunchArguments(
-            {L"--NEW-WINDOW", L"--profile-startup", L"C:\\docs\\a.md", L"--", L"--new-window", L"--profile-startup"},
+            {L"--NEW-WINDOW", L"--profile-startup", L"--PROFILE-FRAMES", L"C:\\docs\\a.md", L"--", L"--new-window", L"--profile-startup", L"--profile-frames"},
             false);
         REQUIRE(req1.forceNewWindow);
         REQUIRE(req1.profileStartup);
-        REQUIRE(req1.files.size() == 3);
+        REQUIRE(req1.profileFrames);
+        REQUIRE(req1.files.size() == 4);
         REQUIRE(req1.files[0] == L"C:\\docs\\a.md");
         REQUIRE(req1.files[1] == L"--new-window");
         REQUIRE(req1.files[2] == L"--profile-startup");
+        REQUIRE(req1.files[3] == L"--profile-frames");
 
         const auto req2 = parseLaunchArguments({L"", L"note.markdown", L"draft.mkd"}, false);
         REQUIRE(!req2.forceNewWindow);
         REQUIRE(!req2.profileStartup);
+        REQUIRE(!req2.profileFrames);
         REQUIRE(req2.files.size() == 2);
         REQUIRE(req2.files[0] == L"note.markdown");
         REQUIRE(req2.files[1] == L"draft.mkd");
@@ -1618,6 +1623,86 @@ int main() try {
         REQUIRE(seamDraggableGutter.trackLeft == 484);
         REQUIRE(seamDraggableGutter.trackRight - seamDraggableGutter.trackLeft == 11);
         REQUIRE(seamDraggableGutter.contentRightPad == 16);
+    }
+
+    // ----------------------------------------------------------------------------
+    // [SECTION:TEST_VSYNC_CLOCK] VSync Scheduler Bitmask, Refresh Rate, and Frame Delivery
+    // ----------------------------------------------------------------------------
+    {
+        const double defaultHz = VsyncClock::queryMonitorRefreshHz(nullptr);
+        REQUIRE(std::isfinite(defaultHz) && defaultHz >= 30.0 && defaultHz <= 500.0);
+
+        const std::wstring vsyncCls = L"MoyingUnitTestVsync_" + testPid;
+        WNDCLASSEXW vc{sizeof(vc)};
+        vc.lpfnWndProc = DefWindowProcW;
+        vc.hInstance = GetModuleHandleW(nullptr);
+        vc.lpszClassName = vsyncCls.c_str();
+        struct VsyncWndGuard {
+            HINSTANCE hInst = nullptr;
+            std::wstring cls;
+            ATOM atom = 0;
+            HWND hwnd = nullptr;
+            ~VsyncWndGuard() {
+                if (hwnd) DestroyWindow(hwnd);
+                if (atom != 0) UnregisterClassW(cls.c_str(), hInst);
+            }
+        } wg{vc.hInstance, vsyncCls};
+        wg.atom = RegisterClassExW(&vc);
+        REQUIRE(wg.atom != 0);
+        wg.hwnd = CreateWindowExW(0, vsyncCls.c_str(), L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, vc.hInstance, nullptr);
+        REQUIRE(wg.hwnd != nullptr);
+
+        VsyncClock clock;
+        constexpr UINT kTestVsyncMsg = WM_APP + 42;
+        REQUIRE(clock.start(wg.hwnd, kTestVsyncMsg));
+        REQUIRE(!clock.isAnyActive());
+        REQUIRE(clock.activeMask() == 0u);
+
+        clock.requestActive(kVsyncPreviewScroll);
+        clock.requestActive(kVsyncPreviewScroll);
+        clock.requestActive(kVsyncTabAnim);
+        REQUIRE(clock.isAnyActive());
+        REQUIRE(clock.activeMask() == (kVsyncPreviewScroll | kVsyncTabAnim));
+        clock.clearActive(kVsyncPreviewScroll);
+        REQUIRE(clock.activeMask() == kVsyncTabAnim);
+        clock.clearActive(kVsyncTabAnim);
+        REQUIRE(!clock.isAnyActive());
+
+        clock.requestOneShot();
+        int gotFrames = 0;
+        const auto tStart = std::chrono::steady_clock::now();
+        while (gotFrames == 0 &&
+               std::chrono::steady_clock::now() - tStart < std::chrono::milliseconds(1000)) {
+            MSG m{};
+            while (PeekMessageW(&m, wg.hwnd, kTestVsyncMsg, kTestVsyncMsg, PM_REMOVE)) {
+                clock.acknowledgeFrame();
+                ++gotFrames;
+            }
+            if (gotFrames == 0) {
+                Sleep(2);
+            }
+        }
+        REQUIRE(gotFrames >= 1);
+
+        // Active mask drives continuous ticks until cleared.
+        clock.requestActive(kVsyncEditorScroll);
+        int activeFrames = 0;
+        const auto tAct = std::chrono::steady_clock::now();
+        while (activeFrames < 3 &&
+               std::chrono::steady_clock::now() - tAct < std::chrono::milliseconds(1000)) {
+            MSG m{};
+            while (PeekMessageW(&m, wg.hwnd, kTestVsyncMsg, kTestVsyncMsg, PM_REMOVE)) {
+                clock.acknowledgeFrame();
+                ++activeFrames;
+            }
+            if (activeFrames < 3) {
+                Sleep(2);
+            }
+        }
+        REQUIRE(activeFrames >= 3);
+        clock.clearActive(kVsyncEditorScroll);
+        clock.stop();
+        REQUIRE(!clock.isAnyActive());
     }
 
     // ----------------------------------------------------------------------------
@@ -2485,6 +2570,72 @@ int main() try {
             REQUIRE(sourceLineForPreviewY(emptyNorm, 10.0, 0.0, 0.0) == 0.0);
             REQUIRE(previewYForSourceLine({}, 1.0, 10.0, 500.0) == 0.0);
             REQUIRE(sourceLineForPreviewY({}, 100.0, 10.0, 500.0) == 0.0);
+        }
+
+        // 5. incremental_reflow.h reading-anchor locking, O(1) height estimation, and exact window bounds.
+        {
+            const std::vector<ReflowBlockSpan> emptySpans;
+            const auto emptyAnchor = captureResizeAnchor(emptySpans, 120.0f, 8.0f);
+            REQUIRE(!emptyAnchor.valid);
+            REQUIRE(resolveAnchoredScrollY(emptyAnchor, 8.0f, 100.0f, 500.0f) == 0.0f);
+
+            const std::vector<ReflowBlockSpan> spans{
+                {8.0f, 90.0f, false},
+                {108.0f, 120.0f, false},
+                {238.0f, 50.0f, false},
+                {300.0f, 80.0f, false},
+                {390.0f, 140.0f, false},
+            };
+
+            const auto topAnchor = captureResizeAnchor(spans, 0.0f, 8.0f);
+            REQUIRE(topAnchor.valid && topAnchor.pinnedToTop && topAnchor.blockIndex == 0u);
+            REQUIRE(resolveAnchoredScrollY(topAnchor, 8.0f, 180.0f, 1000.0f) == 0.0f);
+
+            const auto padTopAnchor = captureResizeAnchor(spans, 8.0f, 8.0f);
+            REQUIRE(padTopAnchor.valid && padTopAnchor.pinnedToTop);
+            REQUIRE(resolveAnchoredScrollY(padTopAnchor, 8.0f, 180.0f, 1000.0f) == 0.0f);
+
+            const auto midAnchor = captureResizeAnchor(spans, 340.0f, 8.0f);
+            REQUIRE(midAnchor.valid && !midAnchor.pinnedToTop && midAnchor.blockIndex == 3u);
+            REQUIRE(std::abs(midAnchor.frac - 0.5f) < 1e-4f);
+            REQUIRE(std::abs(resolveAnchoredScrollY(midAnchor, 500.0f, 120.0f, 2000.0f) - 560.0f) < 1e-4f);
+            REQUIRE(std::abs(resolveAnchoredScrollY(midAnchor, 500.0f, 120.0f, 520.0f) - 520.0f) < 1e-4f);
+
+            const auto gapAnchor = captureResizeAnchor(spans, 294.0f, 8.0f);
+            REQUIRE(gapAnchor.valid && gapAnchor.blockIndex == 2u && std::abs(gapAnchor.frac - 1.0f) < 1e-4f);
+
+            const auto pastEndAnchor = captureResizeAnchor(spans, 900.0f, 8.0f);
+            REQUIRE(pastEndAnchor.valid && pastEndAnchor.blockIndex == 4u && std::abs(pastEndAnchor.frac - 1.0f) < 1e-4f);
+
+            // Height scaling clamps ratio to [0.5, 2.2] and respects minHeight floor.
+            REQUIRE(std::abs(estimateScaledBlockHeight(800.0f, 100.0f, 400.0f, 24.0f) - 200.0f) < 1e-4f);
+            REQUIRE(std::abs(estimateScaledBlockHeight(800.0f, 100.0f, 100.0f, 24.0f) - 220.0f) < 1e-4f);
+            REQUIRE(std::abs(estimateScaledBlockHeight(400.0f, 100.0f, 1600.0f, 24.0f) - 50.0f) < 1e-4f);
+            REQUIRE(std::abs(estimateScaledBlockHeight(400.0f, 40.0f, 1600.0f, 28.0f) - 28.0f) < 1e-4f);
+            REQUIRE(std::abs(estimateScaledBlockHeight(-1.0f, 100.0f, 500.0f, 24.0f) - 24.0f) < 1e-4f);
+
+            // Exact window selection around anchorIdx.
+            const auto emptyWin = computeExactReflowWindow({}, 0u, 800.0f);
+            REQUIRE(emptyWin.start == 0u && emptyWin.end == 0u);
+
+            const std::vector<float> largeHeights(200u, 80.0f);
+            const auto midWin = computeExactReflowWindow(largeHeights, 100u, 800.0f);
+            REQUIRE(midWin.start <= 100u && midWin.end > 100u && midWin.end <= 200u);
+            REQUIRE(100u - midWin.start >= 6u);
+            REQUIRE(midWin.end - 100u >= 24u);
+            float upSum = 0.0f;
+            for (size_t k = midWin.start; k < 100u; ++k) upSum += largeHeights[k];
+            float downSum = 0.0f;
+            for (size_t k = 100u; k < midWin.end; ++k) downSum += largeHeights[k];
+            REQUIRE(upSum >= 800.0f * 0.75f);
+            REQUIRE(downSum >= 800.0f * 2.25f);
+
+            const std::vector<float> tinyHeights(240u, 20.0f);
+            const auto tinyWin = computeExactReflowWindow(tinyHeights, 120u, 800.0f);
+            REQUIRE(tinyWin.start <= 120u && tinyWin.end > 120u);
+            float tinyDownSum = 0.0f;
+            for (size_t k = 120u; k < tinyWin.end; ++k) tinyDownSum += tinyHeights[k];
+            REQUIRE(tinyDownSum >= 800.0f * 1.5f);
         }
     }
 #undef REQUIRE

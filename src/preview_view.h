@@ -124,6 +124,23 @@ public:
     // Returns true if the last committed WM_PAINT frame matches width x height physical pixels.
     bool hasCommittedFrameForSize(int width, int height) const;
 
+    // Switches between continuous interactive width-resize mode (viewport-priority incremental reflow,
+    // bypassing the tile cache) and settled mode (chunked background backfill of offscreen blocks).
+    void setInteractiveResize(bool active);
+    // Returns true when the D3D11/DXGI hardware SwapChain rendering path is active.
+    bool isHardwareActive() const;
+
+    // Registers an external VSync frame wake callback; disables the internal Win32 SetTimer loop.
+    void setFrameWakeCallback(std::function<void()> cb);
+    // Returns true while smooth scrolling or other per-frame animation work is active.
+    bool hasActiveFrameWork() const;
+    // Advances per-frame smooth scrolling using nowQpc without calling synchronous UpdateWindow().
+    bool stepFrame(LONGLONG nowQpc);
+    // Flushes any pending dirty region to the screen immediately (called during VSync present phase).
+    void presentIfDirty();
+    // Consumes and returns the accumulated reflow duration (ms) since the last query (for --profile-frames).
+    double consumeReflowMs();
+
 private:
     struct Impl;
     friend struct PdfExportHelper;

@@ -143,6 +143,10 @@ LaunchRequest parseLaunchArguments(
                 req.profileStartup = true;
                 continue;
             }
+            if (equalsIgnoreCaseAscii(arg, L"--profile-frames")) {
+                req.profileFrames = true;
+                continue;
+            }
         }
 
         std::wstring path = resolveFullPaths ? resolveLaunchFilePath(arg, expandLongPaths) : arg;

@@ -81,10 +81,12 @@ public:
     // Ensures backing DIB capacity/format (quantized to 64px multiples), installs clip/origin on GDI and GDI+,
     // activates thread-local drawing context, and returns the buffer HDC (falls back to targetDc on alloc failure).
     HDC begin(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware = false,
-        HRGN updateRgn = nullptr, int originX = 0, int originY = 0);
+        HRGN updateRgn = nullptr, int originX = 0, int originY = 0, bool allowShrink = true);
     // Strict offscreen variant that returns nullptr instead of falling back to targetDc on allocation failure.
     HDC beginOffscreen(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware = false,
-        HRGN updateRgn = nullptr, int originX = 0, int originY = 0);
+        HRGN updateRgn = nullptr, int originX = 0, int originY = 0, bool allowShrink = true);
+    // Shifts cached DIB scanlines vertically by -dy rows within [0, maxX) x [0, height) for scroll reuse.
+    bool shiftVerticalRows(int dy, int maxX, int height);
     // Excludes logical-coordinate rect r from both GDI and GDI+ clips and disables direct CPU pixel fast paths.
     void excludeRect(const RECT& r);
     // Forces alpha bytes to 0xFF over logical-coordinate rect r in the 32bpp DIB (useful after GDI draws that zero alpha).
@@ -124,8 +126,9 @@ public:
     void flushGdiIfNeeded();
 
 private:
+    friend class ScopedBufferOrigin;
     HDC beginImpl(HDC targetDc, int width, int height, const RECT& dirtyRect, bool alphaAware,
-        HRGN updateRgn, int originX, int originY, bool allowFallback);
+        HRGN updateRgn, int originX, int originY, bool allowFallback, bool allowShrink);
     void deactivateContext();
 
     HDC memDc_ = nullptr;
@@ -163,6 +166,23 @@ private:
     int savedDc_ = 0;
     void* gdipGraphics_ = nullptr;        // Non-owning active Gdiplus::Graphics* when dc matched t_activeDc.
     unsigned int gdipState_ = 0;
+};
+
+// RAII logical origin shift synchronized across GDI HDC, Gdiplus::Graphics, and CachedBuffer direct DIB writes.
+class ScopedBufferOrigin {
+public:
+    ScopedBufferOrigin(HDC dc, int dx, int dy);
+    ~ScopedBufferOrigin();
+    ScopedBufferOrigin(const ScopedBufferOrigin&) = delete;
+    ScopedBufferOrigin& operator=(const ScopedBufferOrigin&) = delete;
+
+private:
+    HDC dc_ = nullptr;
+    CachedBuffer* buf_ = nullptr;
+    int dx_ = 0;
+    int dy_ = 0;
+    POINT prevOrg_{};
+    bool shiftedGdi_ = false;
 };
 
 // ----------------------------------------------------------------------------

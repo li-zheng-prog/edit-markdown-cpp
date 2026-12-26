@@ -164,32 +164,22 @@ constexpr UINT WM_STARTUP_PREVIEW_READY = WM_APP + 8;
 constexpr UINT WM_HOTKEYS_LOADED = WM_APP + 9;
 constexpr UINT WM_STARTUP_FILES_DONE = WM_APP + 10;
 constexpr UINT WM_UPDATE_EDITOR_MARGINS = WM_APP + 11;
+constexpr UINT WM_APP_VSYNC_FRAME = WM_APP + 20;
+constexpr UINT WM_APP_EDITOR_SCROLL_WAKE = WM_APP + 21;
+constexpr UINT WM_APP_PREVIEW_PARSED = WM_APP + 22;
 constexpr UINT SCI_WIN_SET_OPAQUE_ALPHA = WM_APP + 0x201; // Custom Scintilla Win32 msg: force 0xFF alpha under Acrylic.
 constexpr UINT SCI_WIN_INIT_DRAGDROP = WM_APP + 0x202;    // Custom Scintilla Win32 msg: deferred OLE drag-drop registration.
 constexpr UINT SCI_WIN_TRIM_GRAPHICS = WM_APP + 0x203;    // Custom Scintilla Win32 msg: release D2D/GDI surfaces on idle/hide.
+constexpr UINT SCI_WIN_SET_EXTERNAL_SCROLL_PUMP = WM_APP + 0x204; // Custom Scintilla Win32 msg: drive smooth scroll from VsyncClock.
+constexpr UINT SCI_WIN_STEP_SMOOTH_SCROLL = WM_APP + 0x205;       // Custom Scintilla Win32 msg: advance 1 VSync scroll step without UpdateWindow.
+constexpr UINT SCI_WIN_PRESENT_NOW = WM_APP + 0x206;              // Custom Scintilla Win32 msg: flush dirty client area on VSync present.
+constexpr UINT SCI_WIN_SET_INTERACTIVE_RESIZE = WM_APP + 0x207;   // Custom Scintilla Win32 msg: cap wsVisible wrap time during live resize.
 constexpr UINT_PTR TIMER_TOAST = 101;
-constexpr UINT_PTR TIMER_SETTINGS_SCROLL = 102;
-constexpr UINT_PTR TIMER_NAV_ANIM = 103;
-constexpr UINT_PTR TIMER_VIEW_ANIM = 104;
-constexpr UINT_PTR TIMER_THEME_ANIM = 105;
-constexpr UINT_PTR TIMER_HK_FILTER_ANIM = 106;
-constexpr UINT_PTR TIMER_SUBPAGE_ANIM = 107;
-constexpr UINT_PTR TIMER_SWITCH_ANIM = 108;
-constexpr UINT_PTR TIMER_LANG_ANIM = 109;
-constexpr UINT_PTR TIMER_FONT_CAT_ANIM = 110;
-constexpr UINT_PTR TIMER_PAGE_ANIM = 111;
-constexpr UINT_PTR TIMER_SPLIT_DRAG = 112;
-constexpr UINT_PTR TIMER_WS_SCROLL_ANIM = 113;
+constexpr UINT_PTR TIMER_WS_SCROLL_HOLD = 113;
 constexpr UINT_PTR TIMER_TOOLTIP = 114;
-constexpr UINT_PTR TIMER_TAB_ANIM = 115;
-constexpr UINT_PTR TIMER_DROPDOWN_ANIM = 116;
-constexpr UINT_PTR TIMER_SYNTAX_ANIM = 117;
-constexpr UINT_PTR TIMER_RAIL_ANIM = 118;
 constexpr UINT_PTR TIMER_RAIL_COLLAPSE = 119;
 constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 121;
 constexpr UINT_PTR TIMER_PANE_REVEAL = 123;
-constexpr UINT_PTR TIMER_PREVIEW_POS_ANIM = 124;
-constexpr UINT_PTR TIMER_RAIL_POS_ANIM = 125;
 constexpr UINT_PTR TIMER_RESTYLE_DEBOUNCE = 126;
 constexpr UINT_PTR TIMER_THEME_REFRESH = 127;
 constexpr UINT_PTR TIMER_MAIN_BUF_TRIM = 128;
@@ -540,15 +530,22 @@ LRESULT Application::sciSend(UINT msg, WPARAM wParam, LPARAM lParam) const {
     return editor_ ? SendMessageW(editor_, msg, wParam, lParam) : 0;
 }
 
-Application::Application(HINSTANCE instance, bool profileStartup, LONGLONG entryQpc, LONGLONG argsQpc)
+Application::Application(HINSTANCE instance, bool profileStartup, LONGLONG entryQpc, LONGLONG argsQpc, bool profileFrames)
     : runtime_(instance), instance_(instance) {
-    if (profileStartup) {
+    if (profileStartup || profileFrames) {
         LARGE_INTEGER freq{};
         QueryPerformanceFrequency(&freq);
-        startupProfile_.enabled = true;
-        startupProfile_.freq = freq.QuadPart;
-        startupProfile_.tEntry = entryQpc > 0 ? entryQpc : qpcNow();
-        startupProfile_.tArgs = argsQpc > 0 ? argsQpc : startupProfile_.tEntry;
+        if (profileStartup) {
+            startupProfile_.enabled = true;
+            startupProfile_.freq = freq.QuadPart;
+            startupProfile_.tEntry = entryQpc > 0 ? entryQpc : qpcNow();
+            startupProfile_.tArgs = argsQpc > 0 ? argsQpc : startupProfile_.tEntry;
+        }
+        if (profileFrames) {
+            frameProfile_.enabled = true;
+            frameProfile_.freq = freq.QuadPart;
+            frameProfile_.deltasMs.reserve(2048);
+        }
     }
     settings_ = loadSettings();
     lastEditViewMode_ = (settings_.viewMode == ViewMode::Preview) ? ViewMode::Split : settings_.viewMode;
@@ -630,6 +627,8 @@ void Application::loadAppIcons(UINT dpi) {
 
 Application::~Application() {
     shutdownRequested_.store(true, std::memory_order_release);
+    stopPreviewParseWorker();
+    vsyncClock_.stop();
     if (startupWorkerThread_.joinable()) {
         startupWorkerThread_.join();
     }
@@ -641,6 +640,9 @@ Application::~Application() {
     }
     if (startupProfile_.enabled && !startupProfile_.logged) {
         flushStartupProfileLog();
+    }
+    if (frameProfile_.enabled && !frameProfile_.logged) {
+        flushFrameProfileLog();
     }
     shutdownSystemFontPrewarm();
     releaseEditorNcDib();
@@ -1737,6 +1739,88 @@ void Application::flushStartupProfileLog() {
     }
 }
 
+void Application::flushFrameProfileLog() {
+    if (!frameProfile_.enabled || frameProfile_.logged) return;
+    frameProfile_.logged = true;
+    if (frameProfile_.totalFrames == 0) return;
+
+    auto percentile = [](std::vector<double> vals, double p) -> double {
+        if (vals.empty()) return 0.0;
+        std::sort(vals.begin(), vals.end());
+        const double idx = std::clamp(p, 0.0, 1.0) * static_cast<double>(vals.size() - 1);
+        return vals[static_cast<size_t>(std::llround(idx))];
+    };
+
+    const double avgHz = (frameProfile_.continuousFrames > 0)
+        ? (frameProfile_.monitorHzSum / static_cast<double>(frameProfile_.continuousFrames))
+        : vsyncClock_.monitorRefreshHz();
+    const double avgDeltaMs = (frameProfile_.continuousFrames > 0)
+        ? (frameProfile_.sumDeltaMs / static_cast<double>(frameProfile_.continuousFrames))
+        : 0.0;
+    const double avgFps = (avgDeltaMs > 0.0) ? (1000.0 / avgDeltaMs) : 0.0;
+    const double p99DeltaMs = percentile(frameProfile_.deltasMs, 0.99);
+    const double onePercentLowFps = (p99DeltaMs > 0.0) ? (1000.0 / p99DeltaMs) : 0.0;
+
+    const double nFrames = static_cast<double>(frameProfile_.totalFrames);
+    const double stepAvg = frameProfile_.sumStepMs / nFrames;
+    const double stepP95 = percentile(frameProfile_.stepSamplesMs, 0.95);
+    const double reflowAvg = frameProfile_.sumReflowMs / nFrames;
+    const double reflowP95 = percentile(frameProfile_.reflowSamplesMs, 0.95);
+    const double pvAvg = frameProfile_.sumPreviewRenderMs / nFrames;
+    const double pvP95 = percentile(frameProfile_.previewSamplesMs, 0.95);
+    const double edAvg = frameProfile_.sumEditorRenderMs / nFrames;
+    const double edP95 = percentile(frameProfile_.editorSamplesMs, 0.95);
+    const double chAvg = frameProfile_.sumMainChromeMs / nFrames;
+    const double chP95 = percentile(frameProfile_.chromeSamplesMs, 0.95);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char buf[1536]{};
+    const int len = std::snprintf(
+        buf, sizeof(buf),
+        "[%04u-%02u-%02u %02u:%02u:%02u.%03u] pid=%lu total_frames=%llu continuous_frames=%llu dropped_frames=%llu\r\n"
+        "monitor_hz_avg=%.2f avg_delta_ms=%.3f max_delta_ms=%.3f effective_fps=%.2f one_pct_low_fps=%.2f\r\n"
+        "step_ms: avg=%.3f p95=%.3f max=%.3f\r\n"
+        "reflow_ms: avg=%.3f p95=%.3f max=%.3f\r\n"
+        "preview_render_ms: avg=%.3f p95=%.3f max=%.3f\r\n"
+        "editor_render_ms: avg=%.3f p95=%.3f max=%.3f\r\n"
+        "main_chrome_ms: avg=%.3f p95=%.3f max=%.3f\r\n\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        static_cast<unsigned long long>(frameProfile_.totalFrames),
+        static_cast<unsigned long long>(frameProfile_.continuousFrames),
+        static_cast<unsigned long long>(frameProfile_.droppedFrames),
+        avgHz, avgDeltaMs, frameProfile_.maxDeltaMs, avgFps, onePercentLowFps,
+        stepAvg, stepP95, frameProfile_.maxStepMs,
+        reflowAvg, reflowP95, frameProfile_.maxReflowMs,
+        pvAvg, pvP95, frameProfile_.maxPreviewRenderMs,
+        edAvg, edP95, frameProfile_.maxEditorRenderMs,
+        chAvg, chP95, frameProfile_.maxMainChromeMs);
+    if (len <= 0) return;
+
+    std::wstring wideDebug(static_cast<size_t>(len) + 1, L'\0');
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, buf, len, wideDebug.data(), static_cast<int>(wideDebug.size()));
+    if (wlen > 0) {
+        wideDebug.resize(static_cast<size_t>(wlen));
+        OutputDebugStringW(wideDebug.c_str());
+    }
+
+    wchar_t tempDir[MAX_PATH]{};
+    const DWORD tLen = GetTempPathW(MAX_PATH, tempDir);
+    if (tLen > 0 && tLen < MAX_PATH) {
+        std::wstring logPath(tempDir, tLen);
+        if (!logPath.empty() && logPath.back() != L'\\') logPath.push_back(L'\\');
+        logPath += L"EditMarkdown_frame_profile.log";
+        HANDLE hFile = CreateFileW(logPath.c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(hFile, buf, static_cast<DWORD>(len), &written, nullptr);
+            CloseHandle(hFile);
+        }
+    }
+}
+
 // Win32: Querying SHAppBarMessage synchronously inside WM_NCCALCSIZE can stall on Shell IPC;
 // run it asynchronously and trigger SWP_FRAMECHANGED once the edge mask arrives.
 void Application::requestAutoHideEdgeQueryAsync(HMONITOR mon, const RECT& monRect) {
@@ -1802,6 +1886,8 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return -1;
         }
         applyDwmAttributes();
+        lastVsyncMon_ = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        vsyncClock_.start(hwnd, WM_APP_VSYNC_FRAME);
         return 0;
 
     case WM_NCCALCSIZE: {
@@ -1913,6 +1999,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (settingsPage_) {
                 KillTimer(settingsPage_, TIMER_SETTINGS_BUF_TRIM);
                 settingsBufClean_ = false;
+                settingsBufContentValid_ = false;
                 settingsBuffer_.reset();
             }
             SetTimer(hwnd, TIMER_IDLE_TRIM, 5000, nullptr);
@@ -2048,14 +2135,16 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_ENTERSIZEMOVE:
         inSizeMove_ = true;
+        windowResizePending_ = false;
         if (draggingSplit_ || splitDragCompositing_) {
             flushPendingSplitDrag();
             draggingSplit_ = false;
             splitDragPending_ = false;
-            KillTimer(hwnd, TIMER_SPLIT_DRAG);
+            vsyncClock_.clearActive(kVsyncSplitDrag);
             if (GetCapture() == hwnd) ReleaseCapture();
             endSplitDragCompositing(true);
         }
+        beginInteractivePaneResize();
         hideFontPopover();
         hideTabDropdown(false);
         hideTooltip();
@@ -2063,13 +2152,35 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_EXITSIZEMOVE:
         inSizeMove_ = false;
+        flushPendingWindowResize();
+        if (!draggingSplit_) {
+            endInteractivePaneResize();
+        }
+        if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
+            if (!settingsPageVisible_) {
+                if (preview_ && IsWindowVisible(preview_)) {
+                    previewView_.presentIfDirty();
+                }
+                if (editor_ && IsWindowVisible(editor_)) {
+                    sciSend(SCI_WIN_PRESENT_NOW, 0, 0);
+                }
+            } else if (settingsPage_ && IsWindowVisible(settingsPage_)) {
+                if (GetUpdateRect(settingsPage_, nullptr, FALSE) != FALSE) {
+                    UpdateWindow(settingsPage_);
+                }
+            }
+            if (GetUpdateRect(window_, nullptr, FALSE) != FALSE) {
+                UpdateWindow(window_);
+            }
+            repositionRailOverlay();
+        }
         return 0;
 
     case WM_SIZE:
         if (draggingSplit_ || splitDragCompositing_) {
             draggingSplit_ = false;
             splitDragPending_ = false;
-            KillTimer(hwnd, TIMER_SPLIT_DRAG);
+            vsyncClock_.clearActive(kVsyncSplitDrag);
             if (GetCapture() == hwnd) ReleaseCapture();
             endSplitDragCompositing(false);
         }
@@ -2087,7 +2198,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         hideTooltip();
         if (wParam == SIZE_MINIMIZED) {
+            inSizeMove_ = false;
+            windowResizePending_ = false;
+            vsyncClock_.clearActive(kVsyncWindowResize);
+            endInteractivePaneResize();
             wasMinimized_ = true;
+            stopAllAnimationsForMinimize();
             hideFontPopover();
             hideTabDropdown(false);
             if (toast_ && IsWindowVisible(toast_)) ShowWindow(toast_, SW_HIDE);
@@ -2095,9 +2211,16 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             railOverlayShown_ = false;
             railOverlayRenderKey_.valid = false;
             trimMemory(TrimLevel::Minimized);
+        } else if (inSizeMove_ && !wasMinimized_ && !inStartupShowWindow_ && !paneRevealPending_) {
+            settingsBufClean_ = false;
+            windowResizePending_ = true;
+            vsyncClock_.requestActive(kVsyncWindowResize);
+            vsyncClock_.requestOneShot();
         } else {
             const bool restoredFromMinimize = wasMinimized_;
             wasMinimized_ = false;
+            windowResizePending_ = false;
+            vsyncClock_.clearActive(kVsyncWindowResize);
             if (restoredFromMinimize) {
                 if (!settingsPageVisible_ && settings_.viewMode != ViewMode::Preview) {
                     setEditorHiddenCacheState(false);
@@ -2166,28 +2289,44 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         return 0;
 
-    case WM_MOVE:
+    case WM_MOVE: {
+        HMONITOR curMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (curMon != lastVsyncMon_) {
+            lastVsyncMon_ = curMon;
+            cachedAnimIntervalMs_ = 0;
+            vsyncClock_.refreshMonitorHz();
+        }
         if (toastVisible_) moveToastOnly();
         if (fontPopoverVisible_) repositionFontPopover();
         if (tabDropdownVisible_ || tabDropdownWindowShown_) repositionTabDropdown();
         moveRailOverlayOnly();
         hideTooltip();
         return 0;
+    }
 
     case WM_DISPLAYCHANGE:
         cachedAnimIntervalMs_ = 0;
+        lastVsyncMon_ = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        vsyncClock_.refreshMonitorHz();
         autoHideMon_ = nullptr;
         ++autoHideQueryGen_;
         return DefWindowProcW(hwnd, message, wParam, lParam);
 
     case WM_DPICHANGED: {
         cachedAnimIntervalMs_ = 0;
+        lastVsyncMon_ = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        vsyncClock_.refreshMonitorHz();
+        windowResizePending_ = false;
+        vsyncClock_.clearActive(kVsyncWindowResize);
         if (draggingSplit_ || splitDragCompositing_) {
             draggingSplit_ = false;
             splitDragPending_ = false;
-            KillTimer(hwnd, TIMER_SPLIT_DRAG);
+            vsyncClock_.clearActive(kVsyncSplitDrag);
             if (GetCapture() == hwnd) ReleaseCapture();
             endSplitDragCompositing(false);
+        }
+        if (!inSizeMove_) {
+            endInteractivePaneResize();
         }
         if (pageAnimActive_) {
             stopPageAnimation(true, true);
@@ -2316,8 +2455,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             const int travel = std::max(1, trackH - thumbH);
             const int desiredTop = std::clamp(my - sb.dragOffset - static_cast<int>(sb.trackRect.top), 0, travel);
             const double ratio = std::clamp(static_cast<double>(desiredTop) / static_cast<double>(travel), 0.0, 1.0);
-            applyPaneScrollRatio(draggingPane, ratio);
+            scrollbarDragPending_ = true;
+            scrollbarDragPaneId_ = static_cast<int>(draggingPane);
+            scrollbarDragRatio_ = ratio;
             wakePaneScrollbar(draggingPane, true);
+            vsyncClock_.requestOneShot();
             return 0;
         }
 
@@ -2341,27 +2483,17 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             const double nextRatio = previewRatioFromLeftPaneRatio(settings_.previewPosition, leftPaneRatio);
             const int nextPct = std::clamp(static_cast<int>(std::lround(nextRatio * 100.0)), 20, 80);
-            if (!splitDragCompositing_) {
-                beginSplitDragCompositing();
-            }
-            const UINT paceMs = std::clamp(animationIntervalMs(), 4u, 8u);
-            const double paceSec = static_cast<double>(paceMs) / 1000.0;
-            const LONGLONG nowQpc = qpcNow();
-            if (lastSplitDragQpc_ > 0 && qpcSeconds(lastSplitDragQpc_, nowQpc) < paceSec) {
-                pendingSplitRatio_ = nextRatio;
-                pendingSplitPct_ = nextPct;
-                if (!splitDragPending_) {
-                    splitDragPending_ = true;
-                    SetTimer(hwnd, TIMER_SPLIT_DRAG, paceMs, nullptr);
-                }
+            if (splitDragPending_ && std::abs(nextRatio - pendingSplitRatio_) < 1e-4 && nextPct == pendingSplitPct_) {
                 return 0;
             }
-            splitDragPending_ = false;
-            KillTimer(hwnd, TIMER_SPLIT_DRAG);
-            splitRatio_ = nextRatio;
-            settings_.splitPercent = nextPct;
-            layoutWorkspacePanes(true);
-            lastSplitDragQpc_ = qpcNow();
+            if (!canUseGpuSplitPresent() && !splitDragCompositing_) {
+                beginSplitDragCompositing();
+            }
+            pendingSplitRatio_ = nextRatio;
+            pendingSplitPct_ = nextPct;
+            splitDragPending_ = true;
+            vsyncClock_.requestActive(kVsyncSplitDrag);
+            vsyncClock_.requestOneShot();
             return 0;
         }
 
@@ -2412,8 +2544,8 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     hoveredTabHit_ = {TabHitPart::TabBody, targetIdx};
                     layoutTabBar(false);
                 }
-                invalidateTopBar();
-                UpdateWindow(hwnd);
+                tabDragDirty_ = true;
+                vsyncClock_.requestOneShot();
             }
             return 0;
         }
@@ -2529,7 +2661,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 const double ratio = std::clamp(static_cast<double>(targetTop) / static_cast<double>(travel), 0.0, 1.0);
                 sb.dragging = true;
                 sb.dragOffset = thumbH / 2;
-                applyPaneScrollRatio(pane, ratio);
+                applyPaneScrollRatio(pane, ratio, false);
             }
             SetCapture(hwnd);
             wakePaneScrollbar(pane, true);
@@ -2543,6 +2675,10 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             splitDragPending_ = false;
             lastSplitDragQpc_ = 0;
             SetCapture(hwnd);
+            beginInteractivePaneResize();
+            if (!canUseGpuSplitPresent() && !splitDragCompositing_) {
+                beginSplitDragCompositing();
+            }
             invalidateSplitHandle();
             return 0;
         }
@@ -2569,9 +2705,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         const int y = GET_Y_LPARAM(lParam);
         if (canDragSplit() && ptIn(splitHandleRect_, x, y)) {
             splitDragPending_ = false;
-            KillTimer(hwnd, TIMER_SPLIT_DRAG);
+            vsyncClock_.clearActive(kVsyncSplitDrag);
             if (splitDragCompositing_) {
                 endSplitDragCompositing(true);
+            }
+            if (!inSizeMove_) {
+                endInteractivePaneResize();
             }
             splitRatio_ = 0.5;
             settings_.splitPercent = 50;
@@ -2607,6 +2746,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         const int x = GET_X_LPARAM(lParam);
         const int y = GET_Y_LPARAM(lParam);
         if (wasDraggingScroll != ScrollPane::None) {
+            if (scrollbarDragPending_ && scrollbarDragPaneId_ >= 0) {
+                scrollbarDragPending_ = false;
+                applyPaneScrollRatio(static_cast<ScrollPane>(scrollbarDragPaneId_), scrollbarDragRatio_, false);
+                vsyncClock_.requestOneShot();
+            }
+            scrollbarDragPaneId_ = -1;
             PaneScrollbarState& sb = paneScrollbar(wasDraggingScroll);
             sb.hovered = sb.canScroll && ptIn(sb.trackRect, x, y);
             sb.thumbHovered = sb.hovered && ptIn(sb.thumbRect, x, y);
@@ -2616,14 +2761,23 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (wasDraggingSplit) {
             flushPendingSplitDrag();
             saveSettings(settings_);
+            if (!inSizeMove_) {
+                endInteractivePaneResize();
+            }
             if (splitDragCompositing_) {
                 endSplitDragCompositing(true);
             } else {
                 invalidateSplitHandle();
+                if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
+                    if (preview_ && IsWindowVisible(preview_)) previewView_.presentIfDirty();
+                    if (editor_ && IsWindowVisible(editor_)) sciSend(SCI_WIN_PRESENT_NOW, 0, 0);
+                    if (GetUpdateRect(window_, nullptr, FALSE) != FALSE) UpdateWindow(window_);
+                }
             }
             return 0;
         }
         if (wasDraggingTab || wasTabDragPending) {
+            tabDragDirty_ = false;
             hoveredTabHit_ = hitTestTabBarLayout(tabBarLayout_, x, y);
             ensureActiveTabVisible();
             invalidateTopBar();
@@ -2716,6 +2870,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_CAPTURECHANGED:
+        if (scrollbarDragPending_ && scrollbarDragPaneId_ >= 0) {
+            scrollbarDragPending_ = false;
+            applyPaneScrollRatio(static_cast<ScrollPane>(scrollbarDragPaneId_), scrollbarDragRatio_, false);
+            vsyncClock_.requestOneShot();
+        }
+        scrollbarDragPaneId_ = -1;
         for (ScrollPane pane : {ScrollPane::Editor, ScrollPane::Preview}) {
             PaneScrollbarState& sb = paneScrollbar(pane);
             if (sb.dragging) {
@@ -2727,13 +2887,22 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             draggingSplit_ = false;
             flushPendingSplitDrag();
             saveSettings(settings_);
+            if (!inSizeMove_) {
+                endInteractivePaneResize();
+            }
             if (splitDragCompositing_) {
                 endSplitDragCompositing(true);
             } else {
                 invalidateSplitHandle();
+                if (window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
+                    if (preview_ && IsWindowVisible(preview_)) previewView_.presentIfDirty();
+                    if (editor_ && IsWindowVisible(editor_)) sciSend(SCI_WIN_PRESENT_NOW, 0, 0);
+                    if (GetUpdateRect(window_, nullptr, FALSE) != FALSE) UpdateWindow(window_);
+                }
             }
         }
         if (draggingTab_ || tabDragPending_ || pressedTabHit_.part != TabHitPart::None || middlePressTabIndex_ != -1) {
+            tabDragDirty_ = false;
             draggingTab_ = false;
             tabDragPending_ = false;
             dragTabIndex_ = -1;
@@ -2778,15 +2947,35 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     invalidateTopBar();
                 }
                 updateMetrics();
+                if (appliedEditorStylesValid_) {
+                    const size_t pos = static_cast<size_t>(std::max<Sci_Position>(0, scn->position));
+                    const size_t len = static_cast<size_t>(std::max<Sci_Position>(0, scn->length));
+                    if ((scn->modificationType & SC_MOD_INSERTTEXT) != 0) {
+                        if (pos <= appliedEditorStyles_.size()) {
+                            appliedEditorStyles_.insert(
+                                appliedEditorStyles_.begin() + static_cast<ptrdiff_t>(pos), len, 0xFFu);
+                        } else {
+                            invalidateAppliedStyles();
+                        }
+                    } else if ((scn->modificationType & SC_MOD_DELETETEXT) != 0) {
+                        if (pos + len <= appliedEditorStyles_.size()) {
+                            appliedEditorStyles_.erase(
+                                appliedEditorStyles_.begin() + static_cast<ptrdiff_t>(pos),
+                                appliedEditorStyles_.begin() + static_cast<ptrdiff_t>(pos + len));
+                        } else {
+                            invalidateAppliedStyles();
+                        }
+                    }
+                }
                 const size_t docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
-                if (docLen <= 32768u) {
+                if (docLen <= 8192u) {
                     restylePending_ = false;
                     if (window_) KillTimer(window_, TIMER_RESTYLE_DEBOUNCE);
                     restyleEditor();
                 } else {
                     restylePending_ = true;
                     const UINT delayMs = static_cast<UINT>(std::clamp<size_t>(
-                        16u + (docLen - 32768u) / 4096u, 16u, 48u));
+                        16u + (docLen - 8192u) / 8192u, 16u, 48u));
                     if (window_) {
                         SetTimer(window_, TIMER_RESTYLE_DEBOUNCE, delayMs, nullptr);
                     } else {
@@ -2818,12 +3007,20 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                         lastProgrammaticEditorScrollPx_ = -1;
                     } else {
                         lastProgrammaticEditorScrollPx_ = -1;
-                        if (settings_.syncScroll) {
-                            syncPreviewToEditor();
-                        }
-                        updatePaneScrollbar(ScrollPane::Editor, true);
-                        if (settings_.syncScroll) {
-                            updatePaneScrollbar(ScrollPane::Preview, true);
+                        if (inVsyncStep_) {
+                            if (settings_.syncScroll) {
+                                needSyncPreviewFromEditor_ = true;
+                            }
+                            updatePaneScrollbar(ScrollPane::Editor, true);
+                        } else {
+                            if (settings_.syncScroll) {
+                                syncPreviewToEditor();
+                            }
+                            updatePaneScrollbar(ScrollPane::Editor, true);
+                            if (settings_.syncScroll) {
+                                updatePaneScrollbar(ScrollPane::Preview, true);
+                            }
+                            vsyncClock_.requestOneShot();
                         }
                     }
                 }
@@ -2918,31 +3115,42 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 
+    case WM_APP_VSYNC_FRAME:
+        onVsyncFrame();
+        return 0;
+
+    case WM_APP_EDITOR_SCROLL_WAKE:
+        if (wParam != 0) {
+            editorSmoothActive_ = true;
+            vsyncClock_.requestActive(kVsyncEditorScroll);
+        } else {
+            editorSmoothActive_ = false;
+            vsyncClock_.clearActive(kVsyncEditorScroll);
+        }
+        vsyncClock_.requestOneShot();
+        return 0;
+
+    case WM_APP_PREVIEW_PARSED:
+        handleAsyncPreviewParsed();
+        return 0;
+
     case WM_TIMER:
         if (wParam == TIMER_TOAST) {
             hideToast();
-        } else if (wParam == TIMER_NAV_ANIM || wParam == TIMER_RAIL_ANIM) {
-            stepRailAnimations();
-        } else if (wParam == TIMER_VIEW_ANIM) {
-            stepViewAnimation();
-        } else if (wParam == TIMER_PAGE_ANIM) {
-            stepPageAnimation();
-        } else if (wParam == TIMER_SPLIT_DRAG) {
-            flushPendingSplitDrag();
-        } else if (wParam == TIMER_WS_SCROLL_ANIM) {
-            stepWorkspaceScrollAnim();
+        } else if (wParam == TIMER_WS_SCROLL_HOLD) {
+            KillTimer(hwnd, TIMER_WS_SCROLL_HOLD);
+            if (wsScrollAnimActive_ && wsScrollHoldPending_) {
+                wsScrollHoldPending_ = false;
+                wsScrollAnimLastQpc_ = qpcNow();
+                vsyncClock_.requestActive(kVsyncWsScrollbars);
+                vsyncClock_.requestOneShot();
+            }
         } else if (wParam == TIMER_TOOLTIP) {
             KillTimer(hwnd, TIMER_TOOLTIP);
             if (tooltipPendingId_ != 0 && tooltipPendingId_ == hoveredId_ && pressedId_ == 0) {
                 showTooltipForId(tooltipPendingId_);
             }
             tooltipPendingId_ = 0;
-        } else if (wParam == TIMER_TAB_ANIM) {
-            stepTabBarAnimation();
-        } else if (wParam == TIMER_DROPDOWN_ANIM) {
-            stepTabDropdownAnimation();
-        } else if (wParam == TIMER_SYNTAX_ANIM) {
-            stepSyntaxBarAnimation();
         } else if (wParam == TIMER_RAIL_COLLAPSE) {
             KillTimer(hwnd, TIMER_RAIL_COLLAPSE);
             POINT pt{};
@@ -2960,7 +3168,17 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
         } else if (wParam == TIMER_PREVIEW_DEBOUNCE) {
             KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
-            flushPendingPreview();
+            if (previewPendingSync_ && !settingsPageVisible_ && settings_.viewMode != ViewMode::Editor && preview_) {
+                TabState* tab = activeTabPtr();
+                const std::string_view mdView = activeEditorView();
+                if (tab && mdView.size() > 4096u) {
+                    enqueueAsyncPreviewParse(tab->id, mdView, hashMarkdownUtf8(mdView));
+                } else {
+                    flushPendingPreview();
+                }
+            } else {
+                flushPendingPreview();
+            }
         } else if (wParam == TIMER_RESTYLE_DEBOUNCE) {
             KillTimer(hwnd, TIMER_RESTYLE_DEBOUNCE);
             if (restylePending_) {
@@ -2986,6 +3204,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             KillTimer(hwnd, TIMER_MAIN_BUF_TRIM);
             if (!pageAnimActive_ && !splitDragCompositing_ && !inMainPaint_) {
                 mainBuffer_.reset();
+                mainLocalDirtyBuf_.reset();
             }
         } else if (wParam == TIMER_RAIL_BUF_TRIM) {
             KillTimer(hwnd, TIMER_RAIL_BUF_TRIM);
@@ -3248,16 +3467,19 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_DESTROY:
         windowClosing_ = true;
         shutdownRequested_.store(true, std::memory_order_release);
+        stopPreviewParseWorker();
+        vsyncClock_.stop();
+        if (preview_) {
+            previewView_.setInteractiveResize(false);
+        }
+        if (editor_ && IsWindow(editor_)) {
+            sciSend(SCI_WIN_SET_INTERACTIVE_RESIZE, 0, 0);
+            sciSend(SCI_WIN_SET_EXTERNAL_SCROLL_PUMP, 0, 0);
+        }
+        previewView_.setFrameWakeCallback({});
         KillTimer(hwnd, TIMER_TOAST);
-        KillTimer(hwnd, TIMER_NAV_ANIM);
-        KillTimer(hwnd, TIMER_VIEW_ANIM);
-        KillTimer(hwnd, TIMER_SPLIT_DRAG);
-        KillTimer(hwnd, TIMER_WS_SCROLL_ANIM);
+        KillTimer(hwnd, TIMER_WS_SCROLL_HOLD);
         KillTimer(hwnd, TIMER_TOOLTIP);
-        KillTimer(hwnd, TIMER_TAB_ANIM);
-        KillTimer(hwnd, TIMER_DROPDOWN_ANIM);
-        KillTimer(hwnd, TIMER_SYNTAX_ANIM);
-        KillTimer(hwnd, TIMER_RAIL_ANIM);
         KillTimer(hwnd, TIMER_RAIL_COLLAPSE);
         KillTimer(hwnd, TIMER_MAIN_BUF_TRIM);
         KillTimer(hwnd, TIMER_RAIL_BUF_TRIM);
@@ -3269,6 +3491,8 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         restylePending_ = false;
         marginUpdatePosted_ = false;
         paneRevealPending_ = false;
+        inSizeMove_ = false;
+        windowResizePending_ = false;
         draggingSplit_ = false;
         splitDragPending_ = false;
         splitDragCompositing_ = false;
@@ -3286,6 +3510,8 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         pageEditSnap_.reset();
         pageSettingsSnap_.reset();
         pageChildScratchBuf_.reset();
+        mainBuffer_.reset();
+        mainLocalDirtyBuf_.reset();
         releaseAllTabDocs();
         sciFn_ = nullptr;
         sciPtr_ = 0;
@@ -3334,16 +3560,17 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             const bool useLocalDirtyBuf = !pageAnimActive_ && !splitDragCompositing_ &&
                 rgnType != COMPLEXREGION &&
                 (dirtyW < client.right || dirtyH < client.bottom);
+            px::CachedBuffer& activeMainBuf = useLocalDirtyBuf ? mainLocalDirtyBuf_ : mainBuffer_;
             HDC dc = useLocalDirtyBuf
-                ? mainBuffer_.begin(rawDc, dirtyW, dirtyH, dirty, acrylicBackdrop_, nullptr, dirty.left, dirty.top)
-                : mainBuffer_.begin(rawDc, client.right, client.bottom, dirty, acrylicBackdrop_,
-                    rgnType == COMPLEXREGION ? updateRgn : nullptr);
+                ? activeMainBuf.begin(rawDc, dirtyW, dirtyH, dirty, acrylicBackdrop_, nullptr, dirty.left, dirty.top, false)
+                : activeMainBuf.begin(rawDc, client.right, client.bottom, dirty, acrylicBackdrop_,
+                    rgnType == COMPLEXREGION ? updateRgn : nullptr, 0, 0, true);
             auto excludeChild = [&](HWND child) {
                 if (child && IsWindowVisible(child)) {
                     RECT cr{};
                     GetWindowRect(child, &cr);
                     MapWindowPoints(HWND_DESKTOP, hwnd, reinterpret_cast<POINT*>(&cr), 2);
-                    mainBuffer_.excludeRect(cr);
+                    activeMainBuf.excludeRect(cr);
                 }
             };
             if (!acrylicBackdrop_) {
@@ -3362,9 +3589,9 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             inMainPaint_ = true;
             paintMain(dc, client, dirty);
             inMainPaint_ = false;
-            mainBuffer_.present(rawDc, dirty, !acrylicBackdrop_);
+            activeMainBuf.present(rawDc, dirty, !acrylicBackdrop_);
             if (!pageAnimActive_ && !splitDragCompositing_) {
-                SetTimer(hwnd, TIMER_MAIN_BUF_TRIM, 2500, nullptr);
+                SetTimer(hwnd, TIMER_MAIN_BUF_TRIM, 20000, nullptr);
             }
         }
         if (updateRgn) DeleteObject(updateRgn);
@@ -3540,6 +3767,7 @@ bool Application::createControls() {
         std::memcpy(&sciFn_, &rawFn, sizeof(sciFn_));
     }
     sciPtr_ = static_cast<intptr_t>(SendMessageW(editor_, SCI_GETDIRECTPOINTER, 0, 0));
+    sciSend(SCI_WIN_SET_EXTERNAL_SCROLL_PUMP, 1, reinterpret_cast<LPARAM>(window_));
 
     sciSend(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DEFAULT, 0);
     syncEditorBufferedDraw();
@@ -3626,13 +3854,27 @@ bool Application::createControls() {
         resolvedFonts_, isEnglishUi(), settings_.limitLineWidth);
     preview_ = previewCreated ? previewView_.hwnd() : nullptr;
     if (preview_ && IsWindow(preview_)) {
+        previewView_.setFrameWakeCallback([this]() {
+            if (previewView_.hasActiveFrameWork()) {
+                vsyncClock_.requestActive(kVsyncPreviewScroll);
+            } else {
+                vsyncClock_.clearActive(kVsyncPreviewScroll);
+            }
+            vsyncClock_.requestOneShot();
+        });
         previewView_.setScrollCallback([this]() {
             if (syncingScroll_ || isDraggingAnyScrollbar()) return;
+            if (inVsyncStep_) {
+                if (settings_.syncScroll) needSyncEditorFromPreview_ = true;
+                updatePaneScrollbar(ScrollPane::Preview, true);
+                return;
+            }
             if (settings_.syncScroll) syncEditorToPreview();
             updatePaneScrollbar(ScrollPane::Preview, true);
             if (settings_.syncScroll) {
                 updatePaneScrollbar(ScrollPane::Editor, true);
             }
+            vsyncClock_.requestOneShot();
         });
         previewView_.setScrollMetricsCallback([this](bool userActivity) {
             if (syncingScroll_ || isDraggingAnyScrollbar()) return;
@@ -3714,27 +3956,330 @@ UINT Application::animationIntervalMs() const {
     if (cachedAnimIntervalMs_ != 0) {
         return cachedAnimIntervalMs_;
     }
-    double hz = 60.0;
-    DWM_TIMING_INFO ti{};
-    ti.cbSize = sizeof(ti);
-    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) &&
-        ti.rateRefresh.uiDenominator > 0 && ti.rateRefresh.uiNumerator > 0) {
-        hz = static_cast<double>(ti.rateRefresh.uiNumerator) / static_cast<double>(ti.rateRefresh.uiDenominator);
-    } else if (window_) {
-        HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        DEVMODEW dm{};
-        dm.dmSize = sizeof(dm);
-        if (mon && GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
-            dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360) {
-            hz = static_cast<double>(dm.dmDisplayFrequency);
-        }
-    }
-    hz = std::clamp(hz, 60.0, 144.0);
-    const UINT interval = std::clamp(static_cast<UINT>(std::lround(1000.0 / hz)), 7u, 16u);
+    const double hz = std::clamp(VsyncClock::queryMonitorRefreshHz(window_), 30.0, 240.0);
+    const UINT interval = std::clamp(static_cast<UINT>(std::lround(1000.0 / hz)), 4u, 16u);
     cachedAnimIntervalMs_ = interval;
     return interval;
+}
+
+void Application::stopAllAnimationsForMinimize() {
+    vsyncClock_.clearActive(kVsyncAll);
+    editorSmoothActive_ = false;
+    splitDragPending_ = false;
+    windowResizePending_ = false;
+    inSizeMove_ = false;
+    scrollbarDragPending_ = false;
+    scrollbarDragPaneId_ = -1;
+    settingsScrollDragPending_ = false;
+    tabDragDirty_ = false;
+    needSyncEditorFromPreview_ = false;
+    needSyncPreviewFromEditor_ = false;
+    cancelSettingsSmoothScroll();
+    stopThemeAnimation();
+    stopLangAnimation();
+    stopPreviewPosAnimation();
+    stopRailPosAnimation();
+    stopHkFilterAnimation();
+    stopFontCatAnimation();
+    stopSubPageAnimation(true);
+    stopSwitchAnimations(true);
+    stopViewAnimation();
+    stopTabDropdownAnimation(true);
+    stopWorkspaceScrollAnim();
+    endInteractivePaneResize();
+    if (preview_) {
+        previewView_.resetScroll();
+    }
+    if (editor_) {
+        const LRESULT curY = sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0);
+        sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(curY), 0);
+    }
+}
+
+void Application::onVsyncFrame() {
+    if (!window_ || windowClosing_ || !IsWindow(window_)) {
+        vsyncClock_.acknowledgeFrame();
+        vsyncClock_.clearActive(kVsyncAll);
+        return;
+    }
+
+    const LONGLONG frameStartQpc = qpcNow();
+    double frameDeltaMs = 0.0;
+    bool recordDelta = false;
+    if (frameProfile_.enabled) {
+        ++frameProfile_.totalFrames;
+        if (!frameProfile_.expectIdleGap && frameProfile_.lastFrameQpc > 0 && frameStartQpc >= frameProfile_.lastFrameQpc &&
+            frameProfile_.freq > 0) {
+            frameDeltaMs = static_cast<double>(frameStartQpc - frameProfile_.lastFrameQpc) * 1000.0 /
+                           static_cast<double>(frameProfile_.freq);
+            recordDelta = true;
+        }
+        frameProfile_.lastFrameQpc = frameStartQpc;
+    }
+
+    vsyncClock_.acknowledgeFrame();
+
+    if (IsIconic(window_) || !IsWindowVisible(window_)) {
+        stopAllAnimationsForMinimize();
+        if (frameProfile_.enabled) {
+            frameProfile_.expectIdleGap = true;
+        }
+        return;
+    }
+
+    inVsyncStep_ = true;
+    needSyncEditorFromPreview_ = false;
+    needSyncPreviewFromEditor_ = false;
+    bool needMainWindowUpdate = false;
+    bool needSettingsUpdate = false;
+    bool needTabDropdownRender = false;
+    bool needRailOverlayRender = false;
+
+    const LONGLONG stepStartQpc = qpcNow();
+
+    // 1. Coalesced input consumption
+    if (windowResizePending_) {
+        flushPendingWindowResize();
+        needMainWindowUpdate = true;
+    }
+    if (splitDragPending_) {
+        flushPendingSplitDrag();
+        if (splitDragCompositing_) {
+            needMainWindowUpdate = true;
+        }
+    }
+    if (scrollbarDragPending_ && scrollbarDragPaneId_ >= 0) {
+        scrollbarDragPending_ = false;
+        applyPaneScrollRatio(static_cast<ScrollPane>(scrollbarDragPaneId_), scrollbarDragRatio_, false);
+        needMainWindowUpdate = true;
+    }
+    if (settingsScrollDragPending_) {
+        settingsScrollDragPending_ = false;
+        cancelSettingsSmoothScroll();
+        setSettingsScrollY(settingsScrollDragTargetY_);
+        needSettingsUpdate = true;
+    }
+    if (tabDragDirty_) {
+        tabDragDirty_ = false;
+        invalidateTopBar();
+        needMainWindowUpdate = true;
+    }
+
+    // 2. Smooth scrolling advancement
+    if (preview_ && previewView_.hasActiveFrameWork()) {
+        if (!previewView_.stepFrame(stepStartQpc)) {
+            vsyncClock_.clearActive(kVsyncPreviewScroll);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncPreviewScroll);
+    }
+
+    if (editor_ && editorSmoothActive_) {
+        const LRESULT stillRunning = sciSend(SCI_WIN_STEP_SMOOTH_SCROLL, static_cast<WPARAM>(stepStartQpc), 0);
+        if (stillRunning == 0) {
+            editorSmoothActive_ = false;
+            vsyncClock_.clearActive(kVsyncEditorScroll);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncEditorScroll);
+    }
+
+    if (settingsSmoothActive_) {
+        stepSettingsSmoothScroll();
+        needSettingsUpdate = true;
+        if (!settingsSmoothActive_) {
+            vsyncClock_.clearActive(kVsyncSettingsScroll);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncSettingsScroll);
+    }
+
+    // 3. Single-pass bidirectional scroll sync
+    if (needSyncEditorFromPreview_ && !needSyncPreviewFromEditor_) {
+        syncEditorToPreview();
+        updatePaneScrollbar(ScrollPane::Preview, true);
+        updatePaneScrollbar(ScrollPane::Editor, true);
+        needMainWindowUpdate = true;
+    } else if (needSyncPreviewFromEditor_ && !needSyncEditorFromPreview_) {
+        syncPreviewToEditor(false);
+        updatePaneScrollbar(ScrollPane::Editor, true);
+        updatePaneScrollbar(ScrollPane::Preview, true);
+        needMainWindowUpdate = true;
+    }
+    needSyncEditorFromPreview_ = false;
+    needSyncPreviewFromEditor_ = false;
+
+    // 4. UI spring animations
+    if (wsScrollAnimActive_ && !wsScrollHoldPending_) {
+        stepWorkspaceScrollAnim();
+        needMainWindowUpdate = true;
+        if (!wsScrollAnimActive_ || wsScrollHoldPending_) {
+            vsyncClock_.clearActive(kVsyncWsScrollbars);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncWsScrollbars);
+    }
+
+    if (tabAnimActive_) {
+        stepTabBarAnimation();
+        needMainWindowUpdate = true;
+        if (!tabAnimActive_) {
+            vsyncClock_.clearActive(kVsyncTabAnim);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncTabAnim);
+    }
+
+    if (railExpandAnimActive_ || navAnimActive_) {
+        stepRailAnimations();
+        needRailOverlayRender = true;
+        if (!railExpandAnimActive_ && !navAnimActive_) {
+            vsyncClock_.clearActive(kVsyncRailAnim);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncRailAnim);
+    }
+
+    if (syntaxBarAnimActive_) {
+        stepSyntaxBarAnimation();
+        needMainWindowUpdate = true;
+        if (!syntaxBarAnimActive_) {
+            vsyncClock_.clearActive(kVsyncSyntaxAnim);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncSyntaxAnim);
+    }
+
+    if (viewAnimActive_) {
+        stepViewAnimation();
+        if (tabDropdownWindowShown_) {
+            needTabDropdownRender = true;
+        }
+        if (!viewAnimActive_) {
+            vsyncClock_.clearActive(kVsyncViewAnim);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncViewAnim);
+    }
+
+    if (tabDropdownAnimActive_) {
+        stepTabDropdownAnimation();
+        if (tabDropdownWindowShown_) {
+            needTabDropdownRender = true;
+        }
+        if (!tabDropdownAnimActive_) {
+            vsyncClock_.clearActive(kVsyncDropdownAnim);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncDropdownAnim);
+    }
+
+    if (pageAnimActive_) {
+        stepPageAnimation();
+        needMainWindowUpdate = true;
+        if (!pageAnimActive_) {
+            vsyncClock_.clearActive(kVsyncPageAnim);
+        }
+    } else {
+        vsyncClock_.clearActive(kVsyncPageAnim);
+    }
+
+    auto stepSettingsAnim = [&](bool& activeFlag, uint32_t mask, void (Application::*fn)()) {
+        if (activeFlag) {
+            (this->*fn)();
+            needSettingsUpdate = true;
+            if (!activeFlag) {
+                vsyncClock_.clearActive(mask);
+            }
+        } else {
+            vsyncClock_.clearActive(mask);
+        }
+    };
+    stepSettingsAnim(themeAnimActive_, kVsyncThemeAnim, &Application::stepThemeAnimation);
+    stepSettingsAnim(langAnimActive_, kVsyncLangAnim, &Application::stepLangAnimation);
+    stepSettingsAnim(previewPosAnimActive_, kVsyncPreviewPosAnim, &Application::stepPreviewPosAnimation);
+    stepSettingsAnim(railPosAnimActive_, kVsyncRailPosAnim, &Application::stepRailPosAnimation);
+    stepSettingsAnim(hkFilterAnimActive_, kVsyncHkFilterAnim, &Application::stepHkFilterAnimation);
+    stepSettingsAnim(fontCatAnimActive_, kVsyncFontCatAnim, &Application::stepFontCatAnimation);
+    stepSettingsAnim(subPageAnimActive_, kVsyncSubPageAnim, &Application::stepSubPageAnimation);
+    stepSettingsAnim(switchAnimActive_, kVsyncSwitchAnim, &Application::stepSwitchAnimations);
+
+    inVsyncStep_ = false;
+    const LONGLONG stepEndQpc = qpcNow();
+
+    // 5. Atomic presentation phase
+    const LONGLONG pvStartQpc = stepEndQpc;
+    if (preview_ && IsWindowVisible(preview_)) {
+        previewView_.presentIfDirty();
+    }
+    const LONGLONG pvEndQpc = qpcNow();
+
+    const LONGLONG edStartQpc = pvEndQpc;
+    if (editor_ && IsWindowVisible(editor_)) {
+        sciSend(SCI_WIN_PRESENT_NOW, 0, 0);
+    }
+    const LONGLONG edEndQpc = qpcNow();
+
+    const LONGLONG chromeStartQpc = edEndQpc;
+    if (IsWindowVisible(window_) &&
+        (needMainWindowUpdate || GetUpdateRect(window_, nullptr, FALSE) != FALSE)) {
+        UpdateWindow(window_);
+    }
+    if (settingsPage_ && IsWindowVisible(settingsPage_) &&
+        (needSettingsUpdate || GetUpdateRect(settingsPage_, nullptr, FALSE) != FALSE)) {
+        UpdateWindow(settingsPage_);
+    }
+    if (needRailOverlayRender && railOverlayShown_) {
+        renderRailOverlay();
+    }
+    if (needTabDropdownRender && tabDropdownWindowShown_) {
+        renderTabDropdownFrame();
+    }
+    const LONGLONG chromeEndQpc = qpcNow();
+
+    if (frameProfile_.enabled) {
+        constexpr size_t kMaxSamples = 16384u;
+        const double invFreqMs = (frameProfile_.freq > 0) ? (1000.0 / static_cast<double>(frameProfile_.freq)) : 0.0;
+        const double stepMs = (stepEndQpc >= stepStartQpc) ? static_cast<double>(stepEndQpc - stepStartQpc) * invFreqMs : 0.0;
+        const double reflowMs = preview_ ? previewView_.consumeReflowMs() : 0.0;
+        const double pvMs = (pvEndQpc >= pvStartQpc) ? static_cast<double>(pvEndQpc - pvStartQpc) * invFreqMs : 0.0;
+        const double edMs = (edEndQpc >= edStartQpc) ? static_cast<double>(edEndQpc - edStartQpc) * invFreqMs : 0.0;
+        const double chMs = (chromeEndQpc >= chromeStartQpc) ? static_cast<double>(chromeEndQpc - chromeStartQpc) * invFreqMs : 0.0;
+
+        frameProfile_.sumStepMs += stepMs;
+        frameProfile_.maxStepMs = std::max(frameProfile_.maxStepMs, stepMs);
+        frameProfile_.sumReflowMs += reflowMs;
+        frameProfile_.maxReflowMs = std::max(frameProfile_.maxReflowMs, reflowMs);
+        frameProfile_.sumPreviewRenderMs += pvMs;
+        frameProfile_.maxPreviewRenderMs = std::max(frameProfile_.maxPreviewRenderMs, pvMs);
+        frameProfile_.sumEditorRenderMs += edMs;
+        frameProfile_.maxEditorRenderMs = std::max(frameProfile_.maxEditorRenderMs, edMs);
+        frameProfile_.sumMainChromeMs += chMs;
+        frameProfile_.maxMainChromeMs = std::max(frameProfile_.maxMainChromeMs, chMs);
+
+        auto pushSample = [&](std::vector<double>& vec, double v) {
+            if (vec.size() < kMaxSamples) vec.push_back(v);
+        };
+        pushSample(frameProfile_.stepSamplesMs, stepMs);
+        pushSample(frameProfile_.reflowSamplesMs, reflowMs);
+        pushSample(frameProfile_.previewSamplesMs, pvMs);
+        pushSample(frameProfile_.editorSamplesMs, edMs);
+        pushSample(frameProfile_.chromeSamplesMs, chMs);
+
+        if (recordDelta) {
+            const double hz = std::clamp(vsyncClock_.monitorRefreshHz(), 30.0, 500.0);
+            const double budgetMs = 1000.0 / hz;
+            ++frameProfile_.continuousFrames;
+            frameProfile_.monitorHzSum += hz;
+            frameProfile_.sumDeltaMs += frameDeltaMs;
+            frameProfile_.maxDeltaMs = std::max(frameProfile_.maxDeltaMs, frameDeltaMs);
+            if (frameDeltaMs > 1.35 * budgetMs) {
+                ++frameProfile_.droppedFrames;
+            }
+            pushSample(frameProfile_.deltasMs, frameDeltaMs);
+        }
+        frameProfile_.expectIdleGap = !vsyncClock_.isAnyActive();
+    }
 }
 
 void Application::invalidateTopBar() {
@@ -4301,7 +4846,7 @@ void Application::renderRailOverlay() {
             railOverlayBuf_.reset();
             if (window_) KillTimer(window_, TIMER_RAIL_BUF_TRIM);
         } else if (window_) {
-            SetTimer(window_, TIMER_RAIL_BUF_TRIM, 500, nullptr);
+            SetTimer(window_, TIMER_RAIL_BUF_TRIM, 10000, nullptr);
         }
     } else if (window_) {
         KillTimer(window_, TIMER_RAIL_BUF_TRIM);
@@ -4397,7 +4942,8 @@ LRESULT Application::handleRailOverlay(HWND hwnd, UINT message, WPARAM wParam, L
 
 void Application::ensureRailAnimTimer() {
     if (!window_ || (!railExpandAnimActive_ && !navAnimActive_)) return;
-    SetTimer(window_, TIMER_RAIL_ANIM, animationIntervalMs(), nullptr);
+    vsyncClock_.requestActive(kVsyncRailAnim);
+    vsyncClock_.requestOneShot();
 }
 
 void Application::startRailExpandAnimation(double targetPos) {
@@ -4420,11 +4966,51 @@ void Application::startRailExpandAnimation(double targetPos) {
 void Application::stopRailExpandAnimation(bool snapToTarget) {
     if (railExpandAnimActive_) {
         railExpandAnimActive_ = false;
-        if (window_ && !navAnimActive_) KillTimer(window_, TIMER_RAIL_ANIM);
+        if (!navAnimActive_) vsyncClock_.clearActive(kVsyncRailAnim);
     }
     railExpandAnimVel_ = 0.0;
     if (snapToTarget) {
         railExpandAnimPos_ = railExpandAnimTarget_;
+    }
+}
+
+void Application::updateRailCurrentRectForAnim() {
+    if (railExpandedRect_.right <= railExpandedRect_.left ||
+        railCollapsedRect_.right <= railCollapsedRect_.left) {
+        return;
+    }
+    const int expandedW = static_cast<int>(railExpandedRect_.right - railExpandedRect_.left);
+    const int expandedH = static_cast<int>(railExpandedRect_.bottom - railExpandedRect_.top);
+    const int collapsedW = static_cast<int>(railCollapsedRect_.right - railCollapsedRect_.left);
+    const int collapsedH = static_cast<int>(railCollapsedRect_.bottom - railCollapsedRect_.top);
+    const double animT = std::clamp(railExpandAnimPos_, 0.0, 1.0);
+    const int curW = collapsedW + static_cast<int>(std::lround((expandedW - collapsedW) * animT));
+    const int curH = collapsedH + static_cast<int>(std::lround((expandedH - collapsedH) * animT));
+
+    if (settings_.railPosition == RailPosition::Bottom) {
+        const int curLeft = railExpandedRect_.left + (expandedW - curW) / 2;
+        railCurCardRect_ = RECT{
+            curLeft,
+            railExpandedRect_.bottom - curH,
+            curLeft + curW,
+            railExpandedRect_.bottom
+        };
+    } else if (settings_.railPosition == RailPosition::Left) {
+        const int curTop = railExpandedRect_.top + (expandedH - curH) / 2;
+        railCurCardRect_ = RECT{
+            railExpandedRect_.left,
+            curTop,
+            railExpandedRect_.left + curW,
+            curTop + curH
+        };
+    } else {
+        const int curTop = railExpandedRect_.top + (expandedH - curH) / 2;
+        railCurCardRect_ = RECT{
+            railExpandedRect_.right - curW,
+            curTop,
+            railExpandedRect_.right,
+            curTop + curH
+        };
     }
 }
 
@@ -4485,21 +5071,25 @@ void Application::stepRailAnimations() {
     }
 
     if (!railExpandAnimActive_ && !navAnimActive_) {
-        KillTimer(window_, TIMER_RAIL_ANIM);
-        KillTimer(window_, TIMER_NAV_ANIM);
+        vsyncClock_.clearActive(kVsyncRailAnim);
     }
 
     if (expandStepped) {
-        RECT rc{};
-        GetClientRect(window_, &rc);
-        if (rc.right > 0 && rc.bottom > 0) {
-            const int dpi = px::windowDpi(window_);
-            const int gap = panelGapPx(dpi);
-            const int th = topBarHeightPx(dpi, ultraCompactTopBar_);
-            layoutRail(rc.right, rc.bottom, th, gap, dpi);
+        if (railExpandedRect_.right > railExpandedRect_.left &&
+            railCollapsedRect_.right > railCollapsedRect_.left) {
+            updateRailCurrentRectForAnim();
+        } else {
+            RECT rc{};
+            GetClientRect(window_, &rc);
+            if (rc.right > 0 && rc.bottom > 0) {
+                const int dpi = px::windowDpi(window_);
+                const int gap = panelGapPx(dpi);
+                const int th = topBarHeightPx(dpi, ultraCompactTopBar_);
+                layoutRail(rc.right, rc.bottom, th, gap, dpi);
+            }
         }
     }
-    if ((expandStepped || navStepped) && railOverlayShown_) {
+    if ((expandStepped || navStepped) && railOverlayShown_ && !inVsyncStep_) {
         renderRailOverlay();
     }
 }
@@ -4746,14 +5336,15 @@ void Application::startSyntaxBarAnimation(double targetPos) {
     if (!syntaxBarAnimActive_) {
         syntaxBarAnimActive_ = true;
         syntaxBarAnimLastQpc_ = qpcNow();
-        SetTimer(window_, TIMER_SYNTAX_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncSyntaxAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopSyntaxBarAnimation(bool snapToTarget) {
     if (syntaxBarAnimActive_) {
         syntaxBarAnimActive_ = false;
-        if (window_) KillTimer(window_, TIMER_SYNTAX_ANIM);
+        vsyncClock_.clearActive(kVsyncSyntaxAnim);
     }
     syntaxBarAnimVel_ = 0.0;
     if (snapToTarget) {
@@ -4788,7 +5379,7 @@ void Application::stepSyntaxBarAnimation() {
     }
 
     invalidateSyntaxHeader();
-    if (!pageAnimActive_) {
+    if (!pageAnimActive_ && !inVsyncStep_) {
         UpdateWindow(window_);
     }
 }
@@ -4955,13 +5546,46 @@ void Application::layout() {
 }
 
 void Application::flushPendingSplitDrag() {
-    if (window_) KillTimer(window_, TIMER_SPLIT_DRAG);
+    vsyncClock_.clearActive(kVsyncSplitDrag);
     if (!splitDragPending_) return;
     splitDragPending_ = false;
     splitRatio_ = pendingSplitRatio_;
     settings_.splitPercent = pendingSplitPct_;
     layoutWorkspacePanes(true);
     lastSplitDragQpc_ = qpcNow();
+}
+
+void Application::flushPendingWindowResize() {
+    vsyncClock_.clearActive(kVsyncWindowResize);
+    if (!windowResizePending_) return;
+    windowResizePending_ = false;
+    layout();
+}
+
+bool Application::canUseGpuSplitPresent() const {
+    if (settings_.viewMode != ViewMode::Split) return false;
+    const bool previewOk = preview_ && IsWindow(preview_) && previewView_.isHardwareActive();
+    const bool editorOk = editor_ && IsWindow(editor_) &&
+        (sciSend(SCI_GETTECHNOLOGY, 0, 0) == SC_TECHNOLOGY_DIRECT_WRITE_1);
+    return previewOk && editorOk;
+}
+
+void Application::beginInteractivePaneResize() {
+    if (preview_) {
+        previewView_.setInteractiveResize(true);
+    }
+    if (editor_ && IsWindow(editor_)) {
+        sciSend(SCI_WIN_SET_INTERACTIVE_RESIZE, 1, 0);
+    }
+}
+
+void Application::endInteractivePaneResize() {
+    if (preview_) {
+        previewView_.setInteractiveResize(false);
+    }
+    if (editor_ && IsWindow(editor_)) {
+        sciSend(SCI_WIN_SET_INTERACTIVE_RESIZE, 0, 0);
+    }
 }
 
 // Win32: Live-resizing two sibling child HWNDs (Scintilla + Direct2D preview) during split
@@ -5098,7 +5722,6 @@ void Application::paintCompositedWorkspacePanes(HDC dc, const RECT& dirty) {
             const int pw = static_cast<int>(pr.right - pr.left);
             const int ph = static_cast<int>(pr.bottom - pr.top);
             previewView_.renderToDc(dc, pr.left, pr.top, pw, ph, acrylicBackdrop_);
-            makeClippedOpaque(pr);
             blittedAny = true;
         }
     }
@@ -5196,6 +5819,9 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         return !rectEqual(target, cur);
     };
 
+    const float cardR = px::dpiScaleF(apple::kWorkspaceCardRadiusDp, dpi);
+    const int cornerScrollBottomInset = std::max(px::dpiScale(8, dpi),
+        static_cast<int>(std::ceil(cardR * (1.0f + apple::kCornerSmoothing))) + 2);
     if (showEditor) {
         const bool editorAtLeft = !isSplit || !previewOnLeft;
         const bool editorAtRight = !isSplit || previewOnLeft;
@@ -5210,12 +5836,13 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         const int eh = std::max(40, static_cast<int>(editorCardRect_.bottom - editorCardRect_.top) - hdrH - insetBottom - px::dpiScale(4, dpi));
         nextEditorRect = RECT{ex, ey, ex + ew, ey + eh};
         moveEditor = childNeedsMove(editor_, nextEditorRect, lastEditorRect_);
+        const int edTrackBottomInset = editorAtRight ? cornerScrollBottomInset : px::dpiScale(8, dpi);
         editorScroll_.trackRect = RECT{
             edGutter.trackLeft,
             editorCardRect_.top + hdrH + px::dpiScale(6, dpi),
             edGutter.trackRight,
             std::max(static_cast<int>(editorCardRect_.top + hdrH + px::dpiScale(20, dpi)),
-                     static_cast<int>(editorCardRect_.bottom - px::dpiScale(8, dpi)))
+                     static_cast<int>(editorCardRect_.bottom - edTrackBottomInset))
         };
     }
     if (showPreview) {
@@ -5233,19 +5860,21 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         const int ph = std::max(40, static_cast<int>(previewCardRect_.bottom - insetBottom) - py0);
         nextPreviewRect = RECT{px0, py0, px0 + pw, py0 + ph};
         movePreview = childNeedsMove(preview_, nextPreviewRect, lastPreviewRect_);
+        const int pvTrackBottomInset = previewAtRight ? cornerScrollBottomInset : px::dpiScale(8, dpi);
         previewScroll_.trackRect = RECT{
             pvGutter.trackLeft,
             previewCardRect_.top + hdrH + px::dpiScale(6, dpi),
             pvGutter.trackRight,
             std::max(static_cast<int>(previewCardRect_.top + hdrH + px::dpiScale(20, dpi)),
-                     static_cast<int>(previewCardRect_.bottom - px::dpiScale(8, dpi)))
+                     static_cast<int>(previewCardRect_.bottom - pvTrackBottomInset))
         };
     }
 
     if (moveEditor || movePreview) {
         const bool prevSyncing = syncingScroll_;
         syncingScroll_ = true;
-        const bool suppressChildRedraw = paneRevealPending_ || splitDragCompositing_;
+        const bool suppressChildRedraw = paneRevealPending_ || splitDragCompositing_ ||
+            inVsyncStep_ || draggingSplit_ || inSizeMove_;
         const UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE |
             (suppressChildRedraw ? SWP_NOREDRAW : SWP_NOCOPYBITS);
         bool movedBatch = false;
@@ -5278,6 +5907,14 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
                     nextPreviewRect.right - nextPreviewRect.left, nextPreviewRect.bottom - nextPreviewRect.top,
                     moveFlags)) {
                 lastPreviewRect_ = nextPreviewRect;
+            }
+        }
+        if (suppressChildRedraw && !splitDragCompositing_ && !paneRevealPending_) {
+            if (movePreview && preview_ && IsWindow(preview_)) {
+                InvalidateRect(preview_, nullptr, FALSE);
+            }
+            if (moveEditor && editor_ && IsWindow(editor_)) {
+                InvalidateRect(editor_, nullptr, FALSE);
             }
         }
         syncingScroll_ = prevSyncing;
@@ -5332,7 +5969,9 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
         }
         if (splitDragCompositing_) {
             InvalidateRect(window_, &workspaceCardRect_, FALSE);
-            UpdateWindow(window_);
+            if (!inVsyncStep_) {
+                UpdateWindow(window_);
+            }
         } else if (oldDividerRect.right > oldDividerRect.left && splitDividerRect_.right > splitDividerRect_.left) {
             const int margin = px::dpiScale(20, dpi);
             RECT seam{
@@ -5344,13 +5983,15 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
             RECT hdrStrip{workLeft_, cardsTop_, workRight_, cardsTop_ + hdrH + px::dpiScale(6, dpi)};
             InvalidateRect(window_, &seam, FALSE);
             InvalidateRect(window_, &hdrStrip, FALSE);
-            if (showPreview && preview_) {
-                RedrawWindow(preview_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            if (!inVsyncStep_) {
+                if (showPreview && preview_) {
+                    RedrawWindow(preview_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+                }
+                if (showEditor && editor_) {
+                    RedrawWindow(editor_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+                }
+                UpdateWindow(window_);
             }
-            if (showEditor && editor_) {
-                RedrawWindow(editor_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
-            }
-            UpdateWindow(window_);
         } else {
             RECT ws{workLeft_, cardsTop_, workRight_, bodyBottom_};
             InvalidateRect(window_, &ws, FALSE);
@@ -6126,17 +6767,23 @@ void Application::paintWorkspaceCards(HDC dc, int dpi, const RECT& dirty) {
     const float badgeR = px::dpiScaleF(apple::kChipRadiusDp, dpi);
 
     const int inset = static_cast<int>(std::ceil(cardR * (1.0f + apple::kCornerSmoothing))) + 2;
-    const RECT innerSafe{
-        workspaceCardRect_.left + inset,
-        workspaceCardRect_.top + inset,
-        workspaceCardRect_.right - inset,
-        workspaceCardRect_.bottom - inset
-    };
-    const bool interiorOnly =
-        innerSafe.right > innerSafe.left && innerSafe.bottom > innerSafe.top &&
-        dirty.left >= innerSafe.left && dirty.top >= innerSafe.top &&
-        dirty.right <= innerSafe.right && dirty.bottom <= innerSafe.bottom;
-    if (interiorOnly) {
+    const bool insideBorder =
+        dirty.left >= workspaceCardRect_.left + 1 &&
+        dirty.top >= workspaceCardRect_.top + 1 &&
+        dirty.right <= workspaceCardRect_.right - 1 &&
+        dirty.bottom <= workspaceCardRect_.bottom - 1;
+    const RECT cornerTL{workspaceCardRect_.left, workspaceCardRect_.top,
+        workspaceCardRect_.left + inset, workspaceCardRect_.top + inset};
+    const RECT cornerTR{workspaceCardRect_.right - inset, workspaceCardRect_.top,
+        workspaceCardRect_.right, workspaceCardRect_.top + inset};
+    const RECT cornerBL{workspaceCardRect_.left, workspaceCardRect_.bottom - inset,
+        workspaceCardRect_.left + inset, workspaceCardRect_.bottom};
+    const RECT cornerBR{workspaceCardRect_.right - inset, workspaceCardRect_.bottom - inset,
+        workspaceCardRect_.right, workspaceCardRect_.bottom};
+    const bool touchesCorner =
+        rectsIntersect(dirty, cornerTL) || rectsIntersect(dirty, cornerTR) ||
+        rectsIntersect(dirty, cornerBL) || rectsIntersect(dirty, cornerBR);
+    if (insideBorder && !touchesCorner) {
         px::fillSolid(dc, dirty, palette_.cardBg);
     } else {
         px::drawCard(dc, workspaceCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
@@ -6339,7 +6986,7 @@ void Application::layoutSettings(const RECT& client) {
             : (L"\u5DF2\u81EA\u5B9A\u4E49 " + std::to_wstring(customCount) + L" \u9879");
     };
 
-    int y = -settingsScrollY_;
+    int y = 0;
 
     if (settingsSubPage_ == SettingsSubPage::Root) {
         y += px::dpiScale(38, dpi) + cardGap;
@@ -6441,7 +7088,7 @@ void Application::layoutSettings(const RECT& client) {
         }
         const int card3H = rowInset + rowH + rowInset;
         settingsCard3Rect_ = RECT{colL, card3Top, colR, card3Top + card3H};
-        settingsContentH_ = (card3Top + settingsScrollY_) + card3H + cardGap;
+        settingsContentH_ = card3Top + card3H + cardGap;
 
         if (settingsThemeSegItems_.size() == 3) {
             settingsHits_.push_back({ID_THEME_SYSTEM, settingsThemeSegItems_[0]});
@@ -6525,15 +7172,11 @@ void Application::layoutSettings(const RECT& client) {
 
         const int previewCardH = px::dpiScale(112, dpi);
         settingsPalettePreviewCardRect_ = RECT{colL, y, colR, y + previewCardH};
-        settingsContentH_ = (y + settingsScrollY_) + previewCardH + cardGap;
+        settingsContentH_ = y + previewCardH + cardGap;
 
-        if (settingsSubBackRect_.bottom >= 0 && settingsSubBackRect_.top <= H) {
-            settingsHits_.push_back({ID_SETTINGS_BACK, settingsSubBackRect_});
-        }
+        settingsHits_.push_back({ID_SETTINGS_BACK, settingsSubBackRect_});
         for (size_t i = 0; i < kAccentPresetCount; ++i) {
-            if (settingsSwatchTileRects_[i].bottom >= 0 && settingsSwatchTileRects_[i].top <= H) {
-                settingsHits_.push_back({static_cast<UINT>(ID_ACCENT_BASE + i), settingsSwatchTileRects_[i]});
-            }
+            settingsHits_.push_back({static_cast<UINT>(ID_ACCENT_BASE + i), settingsSwatchTileRects_[i]});
         }
     } else if (settingsSubPage_ == SettingsSubPage::Fonts) {
         const auto catalogPtr = cachedSystemFonts();
@@ -6675,22 +7318,16 @@ void Application::layoutSettings(const RECT& client) {
         const int listCardH = (listY - listCardTop) + rowInset;
         settingsFontListCardRect_ = RECT{colL, listCardTop, colR, listCardTop + listCardH};
         settingsCard3Rect_ = settingsFontListCardRect_;
-        settingsContentH_ = (listCardTop + settingsScrollY_) + listCardH + cardGap;
+        settingsContentH_ = listCardTop + listCardH + cardGap;
 
-        if (settingsSubBackRect_.bottom >= 0 && settingsSubBackRect_.top <= H) {
-            settingsHits_.push_back({ID_SETTINGS_BACK, settingsSubBackRect_});
-        }
-        if (!settings_.fonts.isAllDefault() &&
-            settingsFontsResetAllRect_.bottom >= 0 && settingsFontsResetAllRect_.top <= H) {
+        settingsHits_.push_back({ID_SETTINGS_BACK, settingsSubBackRect_});
+        if (!settings_.fonts.isAllDefault()) {
             settingsHits_.push_back({ID_FONT_RESET_ALL, settingsFontsResetAllRect_});
         }
         for (size_t i = 0; i < fontCatSegItems_.size(); ++i) {
-            if (fontCatSegItems_[i].bottom >= 0 && fontCatSegItems_[i].top <= H) {
-                settingsHits_.push_back({static_cast<UINT>(ID_FONT_CAT_BASE + i), fontCatSegItems_[i]});
-            }
+            settingsHits_.push_back({static_cast<UINT>(ID_FONT_CAT_BASE + i), fontCatSegItems_[i]});
         }
         for (const auto& fr : fontRows_) {
-            if (fr.rowRect.bottom < 0 || fr.rowRect.top > H) continue;
             settingsHits_.push_back({fr.id, fr.rowRect});
         }
     } else {
@@ -6898,21 +7535,16 @@ void Application::layoutSettings(const RECT& client) {
 
         const int card3H = (listY - card3Top) + rowInset;
         settingsCard3Rect_ = RECT{colL, card3Top, colR, card3Top + card3H};
-        settingsContentH_ = (card3Top + settingsScrollY_) + card3H + cardGap;
+        settingsContentH_ = card3Top + card3H + cardGap;
 
-        if (settingsSubBackRect_.bottom >= 0 && settingsSubBackRect_.top <= H) {
-            settingsHits_.push_back({ID_SETTINGS_BACK, settingsSubBackRect_});
-        }
-        if (customCount > 0 && settingsHkResetAllRect_.bottom >= 0 && settingsHkResetAllRect_.top <= H) {
+        settingsHits_.push_back({ID_SETTINGS_BACK, settingsSubBackRect_});
+        if (customCount > 0) {
             settingsHits_.push_back({ID_HK_RESET_ALL, settingsHkResetAllRect_});
         }
         for (const auto& chip : hotkeyFilterChips_) {
-            if (chip.rect.bottom >= 0 && chip.rect.top <= H) {
-                settingsHits_.push_back({chip.id, chip.rect});
-            }
+            settingsHits_.push_back({chip.id, chip.rect});
         }
         for (const auto& row : hotkeyRows_) {
-            if (row.rowRect.bottom < 0 || row.rowRect.top > H) continue;
             const UINT idx = static_cast<UINT>(row.action);
             if (row.resolveRect.right > row.resolveRect.left) {
                 settingsHits_.push_back({ID_HK_RESOLVE_BASE + idx, row.resolveRect});
@@ -6929,31 +7561,37 @@ void Application::layoutSettings(const RECT& client) {
 
     if (dc) ReleaseDC(dcWnd, dc);
 
-    const int maxScroll = std::max(0, settingsContentH_ - H);
-    if (maxScroll > 0 && H > px::dpiScale(48, dpi)) {
+    updateSettingsScrollbarGeometry(W, H);
+    settingsLayoutValid_ = true;
+    settingsBufContentValid_ = false;
+}
+
+void Application::updateSettingsScrollbarGeometry(int width, int height) {
+    const int dpi = px::windowDpi(settingsPage_ ? settingsPage_ : window_);
+    const int maxScroll = std::max(0, settingsContentH_ - height);
+    if (maxScroll > 0 && height > px::dpiScale(48, dpi)) {
         const int trackTop = px::dpiScale(8, dpi);
-        const int trackBot = H - px::dpiScale(8, dpi);
+        const int trackBot = height - px::dpiScale(8, dpi);
         const int trackH = std::max(1, trackBot - trackTop);
         const int thumbH = std::clamp(
-            static_cast<int>(static_cast<long long>(trackH) * H / std::max(1, settingsContentH_)),
+            static_cast<int>(static_cast<long long>(trackH) * height / std::max(1, settingsContentH_)),
             px::dpiScale(32, dpi), trackH);
         const int travel = std::max(0, trackH - thumbH);
-        const int thumbTop = trackTop + (maxScroll > 0 ? static_cast<int>(static_cast<long long>(travel) * settingsScrollY_ / maxScroll) : 0);
+        const int thumbTop = trackTop + static_cast<int>(static_cast<long long>(travel) * settingsScrollY_ / maxScroll);
         const int thumbW = px::dpiScale(6, dpi);
-        const int thumbR = W - px::dpiScale(3, dpi);
-        settingsScrollTrackRect_ = RECT{W - px::dpiScale(14, dpi), trackTop, W, trackBot};
+        const int thumbR = width - px::dpiScale(3, dpi);
+        settingsScrollTrackRect_ = RECT{width - px::dpiScale(14, dpi), trackTop, width, trackBot};
         settingsScrollThumbRect_ = RECT{thumbR - thumbW, thumbTop, thumbR, thumbTop + thumbH};
     } else {
         settingsScrollTrackRect_ = RECT{0, 0, 0, 0};
         settingsScrollThumbRect_ = RECT{0, 0, 0, 0};
     }
-
-    settingsLayoutValid_ = true;
 }
 
 int Application::hitTestSettingsId(int x, int y) const {
+    const int contentY = y + settingsScrollY_;
     for (const auto& h : settingsHits_) {
-        if (ptIn(h.rect, x, y)) return static_cast<int>(h.id);
+        if (ptIn(h.rect, x, contentY)) return static_cast<int>(h.id);
     }
     return 0;
 }
@@ -6963,6 +7601,7 @@ RECT Application::rectForSettingsId(int id) const {
     for (const auto& h : settingsHits_) {
         if (static_cast<int>(h.id) == id) {
             RECT r = h.rect;
+            OffsetRect(&r, 0, -settingsScrollY_);
             InflateRect(&r, 4, 4);
             return r;
         }
@@ -6972,6 +7611,8 @@ RECT Application::rectForSettingsId(int id) const {
 
 void Application::invalidateSettingsId(int id) {
     if (!settingsPage_ || id == 0) return;
+    settingsBufContentValid_ = false;
+    settingsBufClean_ = false;
     const RECT r = rectForSettingsId(id);
     if (r.right > r.left && r.bottom > r.top) {
         InvalidateRect(settingsPage_, &r, FALSE);
@@ -6980,9 +7621,30 @@ void Application::invalidateSettingsId(int id) {
     }
 }
 
-void Application::paintSettings(HDC dc, const RECT& client) {
+void Application::invalidateSettingsContentRect(const RECT& contentRect) {
+    if (!settingsPage_) return;
+    settingsBufContentValid_ = false;
+    settingsBufClean_ = false;
+    if (contentRect.right > contentRect.left && contentRect.bottom > contentRect.top) {
+        RECT r = contentRect;
+        OffsetRect(&r, 0, -settingsScrollY_);
+        InflateRect(&r, 4, 4);
+        InvalidateRect(settingsPage_, &r, FALSE);
+    } else {
+        InvalidateRect(settingsPage_, nullptr, FALSE);
+    }
+}
+
+void Application::paintSettings(HDC dc, const RECT& client, const RECT* clipDirty) {
     const int dpi = px::windowDpi(settingsPage_ ? settingsPage_ : window_);
-    paintWindowBackdrop(dc, client);
+    const RECT dirty = clipDirty ? *clipDirty : client;
+    paintWindowBackdrop(dc, dirty);
+
+    const int visTop = settingsScrollY_ + static_cast<int>(dirty.top);
+    const int visBot = settingsScrollY_ + static_cast<int>(dirty.bottom);
+    auto isVis = [&](const RECT& r) {
+        return r.bottom >= visTop && r.top <= visBot;
+    };
 
     const int W = client.right;
     const int wDp = MulDiv(W, 96, dpi);
@@ -7048,12 +7710,17 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             px::Icon::ChevronLeft, palette_.onSurface, 2.0f);
     };
 
+    {
+        px::ScopedBufferOrigin scrollOrigin(dc, 0, settingsScrollY_);
     if (settingsSubPage_ == SettingsSubPage::Root) {
-        const int titleY = -settingsScrollY_;
-        px::drawText(dc, RECT{colL + px::dpiScale(4, dpi), titleY, colR, titleY + px::dpiScale(36, dpi)},
-            tr(L"\u8BBE\u7F6E", L"Settings"), palette_.onSurface, displayFont_, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        const RECT titleRc{colL + px::dpiScale(4, dpi), 0, colR, px::dpiScale(36, dpi)};
+        if (isVis(titleRc)) {
+            px::drawText(dc, titleRc,
+                tr(L"\u8BBE\u7F6E", L"Settings"), palette_.onSurface, displayFont_, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        }
 
-        px::drawCard(dc, settingsCard1Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
+        if (isVis(settingsCard1Rect_)) {
+            px::drawCard(dc, settingsCard1Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
 
         drawRowLabel(settingsRow1Y_, rowH, settingsThemeSegRect_.left - px::dpiScale(12, dpi),
             tr(L"\u4E3B\u9898", L"Theme"));
@@ -7197,7 +7864,9 @@ void Application::paintSettings(HDC dc, const RECT& client) {
         px::drawText(dc, RECT{settingsFontMinusRect_.right, settingsFontMinusRect_.top,
             settingsFontPlusRect_.left, settingsFontMinusRect_.bottom},
             sizeText, palette_.onSurface, uiMediumFont_, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        }
 
+        if (isVis(settingsCard2Rect_)) {
         px::drawCard(dc, settingsCard2Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
 
         auto drawSwitchRow = [&](const RECT& rowRect, const RECT& swRect, UINT id,
@@ -7225,7 +7894,9 @@ void Application::paintSettings(HDC dc, const RECT& client) {
 
         drawSwitchRow(settingsLineWidthRowRect_, settingsLineWidthSwitchRect_, ID_LINE_WIDTH_TOGGLE,
             tr(L"\u9650\u5236\u884C\u5BBD", L"Limit Line Width"), settings_.limitLineWidth, lineWidthSwitchAnim_);
+        }
 
+        if (isVis(settingsPreviewPosCardRect_)) {
         px::drawCard(dc, settingsPreviewPosCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
         drawRowLabel(settingsPreviewPosRowY_, rowH, settingsPreviewPosSegRect_.left - px::dpiScale(12, dpi),
             tr(L"\u201C\u9884\u89C8\u201D\u6A21\u5757\u4F4D\u7F6E", L"Preview Position"));
@@ -7267,7 +7938,9 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             px::drawSegmentedControl(dc, settingsRailPosSegRect_, railItems, act, hov, pre, palette_, uiCaptionFont_, dpi,
                 -1.0f, -1, static_cast<float>(railPosAnimPos_), railPosAnimFromIndex_);
         }
+        }
 
+        if (isVis(settingsCard3Rect_)) {
         px::drawCard(dc, settingsCard3Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
         {
             const bool hov = settingsHoverId_ == static_cast<int>(ID_SETTINGS_OPEN_HOTKEYS);
@@ -7291,12 +7964,13 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                 settingsHotkeysEntryRowRect_.bottom - settingsHotkeysEntryRowRect_.top,
                 labelRight, tr(L"\u5FEB\u6377\u952E", L"Shortcuts"));
         }
+        }
     } else if (settingsSubPage_ == SettingsSubPage::Palette) {
         const auto& presets = accentPresets();
         const size_t activeIdx = std::min(static_cast<size_t>(std::max(0, settings_.accentIndex)), kAccentPresetCount - 1);
         const std::wstring_view activeName = accentPresetName(presets[activeIdx], uiLanguage());
 
-        if (settingsSubTitleRect_.bottom >= 0 && settingsSubTitleRect_.top <= client.bottom) {
+        if (isVis(settingsSubTitleRect_)) {
             drawSubPageBackButton();
             if (settingsSubTitleRect_.right > settingsSubTitleRect_.left) {
                 px::drawText(dc, settingsSubTitleRect_, tr(L"\u914D\u8272", L"Color"),
@@ -7309,17 +7983,18 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             }
         }
 
+        const float tileR = apple::concentricRadius(cardR, static_cast<float>(rowInset),
+            px::dpiScaleF(apple::kMinNestedRadiusDp, dpi));
+        if (isVis(settingsCard3Rect_)) {
         px::drawCard(dc, settingsCard3Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
         if (!sysAccentPreviewValid_) {
             sysAccentPreview_ = buildMaterialPalette(readSystemAccent(), false);
             sysAccentPreviewValid_ = true;
         }
         const MaterialPalette& sysPreview = sysAccentPreview_;
-        const float tileR = apple::concentricRadius(cardR, static_cast<float>(rowInset),
-            px::dpiScaleF(apple::kMinNestedRadiusDp, dpi));
         for (size_t i = 0; i < kAccentPresetCount; ++i) {
             const RECT& trc = settingsSwatchTileRects_[i];
-            if (trc.bottom < 0 || trc.top > client.bottom) continue;
+            if (!isVis(trc)) continue;
             const bool sel = (settings_.accentIndex == static_cast<int>(i));
             const bool hov = (settingsHoverId_ == static_cast<int>(ID_ACCENT_BASE + i));
             const bool pre = (settingsPressId_ == static_cast<int>(ID_ACCENT_BASE + i)) && hov;
@@ -7355,8 +8030,9 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             px::drawText(dc, cap, accentPresetName(presets[i], uiLanguage()), capFg,
                 sel ? uiSmallBoldFont_ : uiSmallFont_, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
+        }
 
-        if (settingsPalettePreviewCardRect_.bottom >= 0 && settingsPalettePreviewCardRect_.top <= client.bottom) {
+        if (isVis(settingsPalettePreviewCardRect_)) {
             px::drawCard(dc, settingsPalettePreviewCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
             const int innerPad = px::dpiScale(wDp < 540 ? 14 : 20, dpi);
             const int hdrY = settingsPalettePreviewCardRect_.top + px::dpiScale(14, dpi);
@@ -7397,7 +8073,7 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             }
         }
     } else if (settingsSubPage_ == SettingsSubPage::Fonts) {
-        if (settingsSubTitleRect_.bottom >= 0 && settingsSubTitleRect_.top <= client.bottom) {
+        if (isVis(settingsSubTitleRect_)) {
             drawSubPageBackButton();
             if (settingsSubTitleRect_.right > settingsSubTitleRect_.left) {
                 px::drawText(dc, settingsSubTitleRect_, tr(L"\u5B57\u4F53", L"Font"),
@@ -7431,14 +8107,15 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             }
         }
 
-        if (settingsFontPreviewCardRect_.bottom >= 0 && settingsFontPreviewCardRect_.top <= client.bottom) {
+        if (isVis(settingsFontPreviewCardRect_)) {
             px::drawCard(dc, settingsFontPreviewCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
             paintFontLivePreview(dc, settingsFontPreviewCanvasRect_, dpi);
         }
 
+        if (isVis(settingsFontListCardRect_)) {
         px::drawCard(dc, settingsFontListCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
 
-        if (settingsFontCatSegRect_.bottom >= 0 && settingsFontCatSegRect_.top <= client.bottom) {
+        if (isVis(settingsFontCatSegRect_)) {
             std::vector<px::SegmentedItem> catItems;
             catItems.reserve(kFontCategoryCount);
             const int act = static_cast<int>(fontCategory_);
@@ -7456,7 +8133,7 @@ void Application::paintSettings(HDC dc, const RECT& client) {
         }
 
         if (settingsFontMathTipRect_.bottom > settingsFontMathTipRect_.top &&
-            settingsFontMathTipRect_.bottom >= 0 && settingsFontMathTipRect_.top <= client.bottom) {
+            isVis(settingsFontMathTipRect_)) {
             px::drawText(dc, settingsFontMathTipRect_,
                 tr(L"\u63D0\u793A\uFF1A\u5B89\u88C5 Latin Modern Math / STIX Two Math \u7B49\u6570\u5B66\u5B57\u4F53\u540E\u5C06\u81EA\u52A8\u8BC6\u522B\uFF0C\u7F3A\u5931\u7B26\u53F7\u4F1A\u81EA\u52A8\u56DE\u9000\u81F3 Cambria Math",
                    L"Tip: Install Latin Modern Math or STIX Two Math for more math styles; missing symbols auto-fallback to Cambria Math"),
@@ -7467,7 +8144,7 @@ void Application::paintSettings(HDC dc, const RECT& client) {
         const int checkSlot = px::dpiScale(22, dpi);
         for (size_t ri = 0; ri < fontRows_.size(); ++ri) {
             const auto& row = fontRows_[ri];
-            if (row.rowRect.bottom < 0 || row.rowRect.top > client.bottom) continue;
+            if (!isVis(row.rowRect)) continue;
 
             const bool hov = (settingsHoverId_ == static_cast<int>(row.id));
             const bool pre = (settingsPressId_ == static_cast<int>(row.id)) && hov;
@@ -7534,8 +8211,9 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             }
         }
+        }
     } else {
-        if (settingsSubTitleRect_.bottom >= 0 && settingsSubTitleRect_.top <= client.bottom) {
+        if (isVis(settingsSubTitleRect_)) {
             drawSubPageBackButton();
 
             if (settingsSubTitleRect_.right > settingsSubTitleRect_.left) {
@@ -7573,10 +8251,10 @@ void Application::paintSettings(HDC dc, const RECT& client) {
             }
         }
 
+        if (isVis(settingsCard3Rect_)) {
         px::drawCard(dc, settingsCard3Rect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
 
-        if (settingsHkFilterSegRect_.bottom >= 0 && settingsHkFilterSegRect_.top <= client.bottom &&
-            !hotkeyFilterChips_.empty()) {
+        if (isVis(settingsHkFilterSegRect_) && !hotkeyFilterChips_.empty()) {
             std::vector<px::SegmentedItem> filterItems;
             filterItems.reserve(hotkeyFilterChips_.size());
             int act = 0;
@@ -7597,7 +8275,7 @@ void Application::paintSettings(HDC dc, const RECT& client) {
 
         for (size_t gi = 0; gi < hotkeyGroupHeaders_.size(); ++gi) {
             const auto& gh = hotkeyGroupHeaders_[gi];
-            if (gh.rect.bottom < 0 || gh.rect.top > client.bottom) continue;
+            if (!isVis(gh.rect)) continue;
             if (gi > 0) {
                 drawRowDivider(gh.rect.top - px::dpiScale(4, dpi));
             }
@@ -7608,7 +8286,7 @@ void Application::paintSettings(HDC dc, const RECT& client) {
         const int iconDrawSz = px::dpiScale(13, dpi);
         for (size_t ri = 0; ri < hotkeyRows_.size(); ++ri) {
             const auto& row = hotkeyRows_[ri];
-            if (row.rowRect.bottom < 0 || row.rowRect.top > client.bottom) continue;
+            if (!isVis(row.rowRect)) continue;
 
             const HotkeySpec* sp = HotkeyManager::specFor(row.action);
             if (!sp) continue;
@@ -7759,9 +8437,12 @@ void Application::paintSettings(HDC dc, const RECT& client) {
                     DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             }
         }
+        }
+    }
     }
 
-    if (settingsScrollThumbRect_.bottom > settingsScrollThumbRect_.top) {
+    if (settingsScrollThumbRect_.bottom > settingsScrollThumbRect_.top &&
+        rectsIntersect(dirty, settingsScrollThumbRect_)) {
         const float thumbR = static_cast<float>(settingsScrollThumbRect_.right - settingsScrollThumbRect_.left) * 0.5f;
         if (acrylicBackdrop_) {
             px::fillRoundRectAlpha(dc, settingsScrollThumbRect_, thumbR, palette_.onSurface,
@@ -7820,12 +8501,13 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         const int maxScroll = settingsMaxScroll();
         if (settingsScrollY_ > maxScroll) {
             settingsScrollY_ = maxScroll;
-            layoutSettings(rc);
+            updateSettingsScrollbarGeometry(rc.right, rc.bottom);
         }
         if (settingsSmoothActive_) {
             settingsSmoothTargetY_ = std::clamp(settingsSmoothTargetY_, 0.0, static_cast<double>(maxScroll));
             settingsSmoothCurY_ = std::clamp(settingsSmoothCurY_, 0.0, static_cast<double>(maxScroll));
         }
+        settingsBufContentValid_ = false;
         return 0;
     }
     case WM_MOUSEWHEEL: {
@@ -7849,51 +8531,18 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         return 0;
     }
     case WM_TIMER:
-        if (wParam == TIMER_SETTINGS_SCROLL) {
-            stepSettingsSmoothScroll();
-            return 0;
-        }
-        if (wParam == TIMER_THEME_ANIM) {
-            stepThemeAnimation();
-            return 0;
-        }
-        if (wParam == TIMER_LANG_ANIM) {
-            stepLangAnimation();
-            return 0;
-        }
-        if (wParam == TIMER_PREVIEW_POS_ANIM) {
-            stepPreviewPosAnimation();
-            return 0;
-        }
-        if (wParam == TIMER_RAIL_POS_ANIM) {
-            stepRailPosAnimation();
-            return 0;
-        }
-        if (wParam == TIMER_HK_FILTER_ANIM) {
-            stepHkFilterAnimation();
-            return 0;
-        }
-        if (wParam == TIMER_FONT_CAT_ANIM) {
-            stepFontCatAnimation();
-            return 0;
-        }
-        if (wParam == TIMER_SUBPAGE_ANIM) {
-            stepSubPageAnimation();
-            return 0;
-        }
-        if (wParam == TIMER_SWITCH_ANIM) {
-            stepSwitchAnimations();
-            return 0;
-        }
         if (wParam == TIMER_SETTINGS_BUF_TRIM) {
             KillTimer(hwnd, TIMER_SETTINGS_BUF_TRIM);
             settingsBufClean_ = false;
+            settingsBufContentValid_ = false;
             settingsBuffer_.reset();
             return 0;
         }
         return DefWindowProcW(hwnd, message, wParam, lParam);
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_SETTINGS_BUF_TRIM);
+        settingsBufContentValid_ = false;
+        settingsScrollDragPending_ = false;
         cancelSettingsSmoothScroll();
         stopThemeAnimation();
         stopLangAnimation();
@@ -7911,18 +8560,25 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         }
         return DefWindowProcW(hwnd, message, wParam, lParam);
     case WM_MOUSEMOVE: {
-        const int x = GET_X_LPARAM(lParam);
-        const int y = GET_Y_LPARAM(lParam);
         if (draggingSettingsScroll_) {
+            MSG nextMsg{};
+            while (PeekMessageW(&nextMsg, hwnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE)) {
+                lParam = nextMsg.lParam;
+            }
+            const int y = GET_Y_LPARAM(lParam);
             const int trackH = static_cast<int>(settingsScrollTrackRect_.bottom - settingsScrollTrackRect_.top);
             const int thumbH = static_cast<int>(settingsScrollThumbRect_.bottom - settingsScrollThumbRect_.top);
             const int travel = std::max(1, trackH - thumbH);
             const int maxS = settingsMaxScroll();
             const int desiredTop = std::clamp(y - settingsScrollDragOffset_ - static_cast<int>(settingsScrollTrackRect_.top), 0, travel);
             cancelSettingsSmoothScroll();
-            setSettingsScrollY(static_cast<int>(std::lround(static_cast<double>(desiredTop) * maxS / travel)));
+            settingsScrollDragTargetY_ = static_cast<int>(std::lround(static_cast<double>(desiredTop) * maxS / travel));
+            settingsScrollDragPending_ = true;
+            vsyncClock_.requestOneShot();
             return 0;
         }
+        const int x = GET_X_LPARAM(lParam);
+        const int y = GET_Y_LPARAM(lParam);
         const int hit = hitTestSettingsId(x, y);
         if (hit != settingsHoverId_) {
             const int prevHover = settingsHoverId_;
@@ -8009,6 +8665,10 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         setSwitchPressedState(0);
         if (GetCapture() == hwnd) ReleaseCapture();
         if (wasDraggingScroll) {
+            if (settingsScrollDragPending_) {
+                settingsScrollDragPending_ = false;
+                setSettingsScrollY(settingsScrollDragTargetY_);
+            }
             if (settingsScrollTrackRect_.right > settingsScrollTrackRect_.left) {
                 RECT sr = settingsScrollTrackRect_;
                 InflateRect(&sr, 4, 4);
@@ -8040,6 +8700,10 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
             const bool wasDrag = draggingSettingsScroll_;
             const int prevPress = settingsPressId_;
             draggingSettingsScroll_ = false;
+            if (wasDrag && settingsScrollDragPending_) {
+                settingsScrollDragPending_ = false;
+                setSettingsScrollY(settingsScrollDragTargetY_);
+            }
             settingsPressId_ = 0;
             setSwitchPressedState(0);
             if (!subPageAnimActive_) {
@@ -8081,28 +8745,61 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
             if (!settingsLayoutValid_) {
                 layoutSettings(rc);
             }
-            HDC dc = settingsBuffer_.begin(rawDc, rc.right, rc.bottom, dirty, acrylicBackdrop_);
-            if (subPageAnimActive_ && settingsSnapW_ == rc.right && settingsSnapH_ == rc.bottom) {
-                paintSettingsTransition(dc, rc);
+            const int dy = settingsScrollY_ - settingsBufScrollY_;
+            const bool canScrollShift = settingsBufContentValid_ &&
+                settingsBuffer_.hasContent() &&
+                settingsBufW_ == rc.right && settingsBufH_ == rc.bottom &&
+                dy != 0 && std::abs(dy) < rc.bottom &&
+                !subPageAnimActive_ && !themeAnimActive_ && !langAnimActive_ &&
+                !previewPosAnimActive_ && !railPosAnimActive_ && !hkFilterAnimActive_ &&
+                !fontCatAnimActive_ && !switchAnimActive_ &&
+                dirty.left <= 0 && dirty.top <= 0 && dirty.right >= rc.right && dirty.bottom >= rc.bottom;
+            if (canScrollShift && settingsBuffer_.shiftVerticalRows(dy, rc.right, rc.bottom)) {
+                const int dpi = px::windowDpi(hwnd);
+                const int sbLeft = std::max(0, static_cast<int>(rc.right) - px::dpiScale(16, dpi));
+                const RECT band1 = (dy > 0)
+                    ? RECT{0, std::max<LONG>(0, rc.bottom - dy - 2), sbLeft, rc.bottom}
+                    : RECT{0, 0, sbLeft, std::min<LONG>(rc.bottom, -dy + 2)};
+                const RECT band2{sbLeft, 0, rc.right, rc.bottom};
+                HDC dc = settingsBuffer_.begin(rawDc, rc.right, rc.bottom, rc, acrylicBackdrop_, nullptr, 0, 0, false);
+                if (band1.right > band1.left && band1.bottom > band1.top) {
+                    px::ScopedClip sc1(dc, band1);
+                    paintSettings(dc, rc, &band1);
+                }
+                if (band2.right > band2.left && band2.bottom > band2.top) {
+                    px::ScopedClip sc2(dc, band2);
+                    paintSettings(dc, rc, &band2);
+                }
+                settingsBuffer_.present(rawDc, rc, false);
             } else {
-                if (subPageAnimActive_) stopSubPageAnimation(true);
-                paintSettings(dc, rc);
+                HDC dc = settingsBuffer_.begin(rawDc, rc.right, rc.bottom, dirty, acrylicBackdrop_);
+                if (subPageAnimActive_ && settingsSnapW_ == rc.right && settingsSnapH_ == rc.bottom) {
+                    paintSettingsTransition(dc, rc);
+                } else {
+                    if (subPageAnimActive_) stopSubPageAnimation(true);
+                    paintSettings(dc, rc, &dirty);
+                }
+                settingsBuffer_.present(rawDc, dirty, false);
             }
-            settingsBuffer_.present(rawDc, dirty, false);
             const bool fullPaint = (dirty.left <= 0 && dirty.top <= 0 && dirty.right >= rc.right && dirty.bottom >= rc.bottom);
-            const bool settingsIdle = !subPageAnimActive_ && !themeAnimActive_ && !langAnimActive_ &&
+            const bool settingsNoControlAnims = !subPageAnimActive_ && !themeAnimActive_ && !langAnimActive_ &&
                 !previewPosAnimActive_ && !railPosAnimActive_ && !hkFilterAnimActive_ && !fontCatAnimActive_ &&
-                !switchAnimActive_ && !settingsSmoothActive_ && settingsHoverId_ == 0 && settingsPressId_ == 0 &&
+                !switchAnimActive_;
+            const bool settingsIdle = settingsNoControlAnims &&
+                !settingsSmoothActive_ && settingsHoverId_ == 0 && settingsPressId_ == 0 &&
                 recordingAction_ == HotkeyAction::None;
             if (fullPaint) {
                 settingsBufW_ = rc.right;
                 settingsBufH_ = rc.bottom;
+                settingsBufScrollY_ = settingsScrollY_;
                 settingsBufClean_ = settingsIdle;
+                settingsBufContentValid_ = settingsNoControlAnims;
             } else if (!settingsIdle) {
                 settingsBufClean_ = false;
+                settingsBufContentValid_ = false;
             }
             if (settingsIdle) {
-                SetTimer(hwnd, TIMER_SETTINGS_BUF_TRIM, 3000, nullptr);
+                SetTimer(hwnd, TIMER_SETTINGS_BUF_TRIM, 15000, nullptr);
             } else {
                 KillTimer(hwnd, TIMER_SETTINGS_BUF_TRIM);
             }
@@ -8129,7 +8826,7 @@ void Application::setSettingsScrollY(int y) {
     settingsScrollY_ = clamped;
     RECT rc{};
     GetClientRect(settingsPage_, &rc);
-    layoutSettings(rc);
+    updateSettingsScrollbarGeometry(rc.right, rc.bottom);
     InvalidateRect(settingsPage_, nullptr, FALSE);
 }
 
@@ -8137,7 +8834,7 @@ void Application::cancelSettingsSmoothScroll() {
     if (settingsSmoothActive_) {
         settingsSmoothActive_ = false;
         settingsSmoothFast_ = false;
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_SETTINGS_SCROLL);
+        vsyncClock_.clearActive(kVsyncSettingsScroll);
     }
     settingsSmoothCurY_ = static_cast<double>(settingsScrollY_);
     settingsSmoothTargetY_ = settingsSmoothCurY_;
@@ -8165,18 +8862,39 @@ void Application::smoothScrollSettingsBy(double deltaPx, bool fastResponse) {
     if (std::abs(settingsSmoothTargetY_ - settingsSmoothCurY_) < 0.5) {
         setSettingsScrollY(static_cast<int>(std::lround(settingsSmoothTargetY_)));
         cancelSettingsSmoothScroll();
+        vsyncClock_.requestOneShot();
         return;
     }
     if (!settingsSmoothActive_) {
         settingsSmoothActive_ = true;
-        settingsSmoothLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_SETTINGS_SCROLL, animationIntervalMs(), nullptr);
+        const double hz = std::clamp(vsyncClock_.monitorRefreshHz(), 30.0, 500.0);
+        const double framePeriod = 1.0 / hz;
+        const LONGLONG now = qpcNow();
+        const double sinceStep = (settingsLastStepQpc_ > 0) ? qpcSeconds(settingsLastStepQpc_, now) : framePeriod;
+        if (sinceStep > 0.5 * framePeriod) {
+            const double initDt = std::clamp(sinceStep, 0.002, framePeriod);
+            static const LONGLONG freq = [] {
+                LARGE_INTEGER f{};
+                QueryPerformanceFrequency(&f);
+                return f.QuadPart;
+            }();
+            const LONGLONG deltaTicks = std::max<LONGLONG>(
+                1, static_cast<LONGLONG>(std::llround(initDt * static_cast<double>(freq))));
+            settingsSmoothLastQpc_ = now - deltaTicks;
+            stepSettingsSmoothScroll();
+        } else {
+            settingsSmoothLastQpc_ = now;
+        }
+        if (settingsSmoothActive_) {
+            vsyncClock_.requestActive(kVsyncSettingsScroll);
+        }
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stepSettingsSmoothScroll() {
     if (!settingsSmoothActive_) {
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_SETTINGS_SCROLL);
+        vsyncClock_.clearActive(kVsyncSettingsScroll);
         return;
     }
     const double maxS = static_cast<double>(settingsMaxScroll());
@@ -8185,13 +8903,14 @@ void Application::stepSettingsSmoothScroll() {
     const LONGLONG now = qpcNow();
     const double dt = std::clamp(qpcSeconds(settingsSmoothLastQpc_, now), 0.001, 0.050);
     settingsSmoothLastQpc_ = now;
+    settingsLastStepQpc_ = now;
 
     const double diff = settingsSmoothTargetY_ - settingsSmoothCurY_;
     if (std::abs(diff) <= 0.6) {
         settingsSmoothCurY_ = settingsSmoothTargetY_;
         setSettingsScrollY(static_cast<int>(std::lround(settingsSmoothTargetY_)));
         cancelSettingsSmoothScroll();
-        UpdateWindow(settingsPage_);
+        if (!inVsyncStep_ && settingsPage_) UpdateWindow(settingsPage_);
         return;
     }
     const double lambda = settingsSmoothFast_ ? 44.0 : 25.0;
@@ -8200,7 +8919,7 @@ void Application::stepSettingsSmoothScroll() {
     if (std::abs(step) < minStep) step = (diff > 0.0) ? minStep : -minStep;
     settingsSmoothCurY_ = std::clamp(settingsSmoothCurY_ + step, 0.0, maxS);
     setSettingsScrollY(static_cast<int>(std::lround(settingsSmoothCurY_)));
-    UpdateWindow(settingsPage_);
+    if (!inVsyncStep_ && settingsPage_) UpdateWindow(settingsPage_);
 }
 
 // ----------------------------------------------------------------------------
@@ -8904,14 +9623,15 @@ void Application::startTabDropdownAnimation(double targetPos) {
     if (!tabDropdownAnimActive_) {
         tabDropdownAnimActive_ = true;
         tabDropdownAnimLastQpc_ = qpcNow();
-        SetTimer(window_, TIMER_DROPDOWN_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncDropdownAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopTabDropdownAnimation(bool snapToTarget) {
     if (tabDropdownAnimActive_) {
         tabDropdownAnimActive_ = false;
-        if (window_) KillTimer(window_, TIMER_DROPDOWN_ANIM);
+        vsyncClock_.clearActive(kVsyncDropdownAnim);
     }
     tabDropdownAnimVel_ = 0.0;
     fontSliderVel_ = 0.0;
@@ -8998,7 +9718,7 @@ void Application::stepTabDropdownAnimation() {
         return;
     }
 
-    if (tabDropdownWindowShown_) {
+    if (tabDropdownWindowShown_ && !inVsyncStep_) {
         renderTabDropdownFrame();
     }
 
@@ -9448,9 +10168,21 @@ void Application::resetPaneScrollbar(PaneScrollbarState& sb) {
 void Application::invalidatePaneScrollbar(const PaneScrollbarState& sb) {
     if (!window_ || settingsPageVisible_) return;
     if (sb.trackRect.right <= sb.trackRect.left || sb.trackRect.bottom <= sb.trackRect.top) return;
-    RECT dirty = sb.trackRect;
-    InflateRect(&dirty, 2, 2);
-    InvalidateRect(window_, &dirty, FALSE);
+    RECT dirty{
+        sb.trackRect.left - 1,
+        sb.trackRect.top - 1,
+        sb.trackRect.right,
+        sb.trackRect.bottom + 1
+    };
+    if (workspaceCardRect_.right > workspaceCardRect_.left && workspaceCardRect_.bottom > workspaceCardRect_.top) {
+        dirty.left = std::max(dirty.left, workspaceCardRect_.left + 1);
+        dirty.top = std::max(dirty.top, workspaceCardRect_.top + 1);
+        dirty.right = std::min(dirty.right, workspaceCardRect_.right - 1);
+        dirty.bottom = std::min(dirty.bottom, workspaceCardRect_.bottom - 1);
+    }
+    if (dirty.right > dirty.left && dirty.bottom > dirty.top) {
+        InvalidateRect(window_, &dirty, FALSE);
+    }
 }
 
 void Application::updatePaneScrollbar(ScrollPane pane, bool wake) {
@@ -9540,7 +10272,7 @@ void Application::updateWorkspaceScrollbars(bool wake) {
     updatePaneScrollbar(ScrollPane::Preview, wake);
 }
 
-void Application::applyPaneScrollRatio(ScrollPane pane, double ratio) {
+void Application::applyPaneScrollRatio(ScrollPane pane, double ratio, bool allowUpdateWindow) {
     if (pane == ScrollPane::None) return;
     const double clamped = std::clamp(ratio, 0.0, 1.0);
     PaneScrollbarState& activeSb = paneScrollbar(pane);
@@ -9575,11 +10307,13 @@ void Application::applyPaneScrollRatio(ScrollPane pane, double ratio) {
             scrollEditor = true;
         }
     }
-    if (scrollEditor && IsWindowVisible(editor_)) {
-        UpdateWindow(editor_);
-    }
-    if (scrollPreview && IsWindowVisible(preview_)) {
-        UpdateWindow(preview_);
+    if (allowUpdateWindow) {
+        if (scrollEditor && IsWindowVisible(editor_)) {
+            UpdateWindow(editor_);
+        }
+        if (scrollPreview && IsWindowVisible(preview_)) {
+            UpdateWindow(preview_);
+        }
     }
     syncingScroll_ = prevSyncing;
 
@@ -9591,8 +10325,10 @@ void Application::applyPaneScrollRatio(ScrollPane pane, double ratio) {
             updatePaneScrollbar(other, true);
         }
     }
-    if (window_ && (editorScroll_.alpha > 0.005f || previewScroll_.alpha > 0.005f)) {
+    if (allowUpdateWindow && window_ && (editorScroll_.alpha > 0.005f || previewScroll_.alpha > 0.005f)) {
         UpdateWindow(window_);
+    } else if (!allowUpdateWindow) {
+        vsyncClock_.requestOneShot();
     }
 }
 
@@ -9613,7 +10349,9 @@ void Application::wakePaneScrollbar(ScrollPane pane, bool extendHold) {
         wsScrollAnimActive_ = true;
         wsScrollHoldPending_ = false;
         wsScrollAnimLastQpc_ = now;
-        SetTimer(window_, TIMER_WS_SCROLL_ANIM, animationIntervalMs(), nullptr);
+        KillTimer(window_, TIMER_WS_SCROLL_HOLD);
+        vsyncClock_.requestActive(kVsyncWsScrollbars);
+        vsyncClock_.requestOneShot();
     }
     invalidatePaneScrollbar(sb);
 }
@@ -9622,7 +10360,8 @@ void Application::stopWorkspaceScrollAnim() {
     wsScrollHoldPending_ = false;
     if (wsScrollAnimActive_) {
         wsScrollAnimActive_ = false;
-        if (window_) KillTimer(window_, TIMER_WS_SCROLL_ANIM);
+        vsyncClock_.clearActive(kVsyncWsScrollbars);
+        if (window_) KillTimer(window_, TIMER_WS_SCROLL_HOLD);
     }
 }
 
@@ -9693,19 +10432,21 @@ void Application::stepWorkspaceScrollAnim() {
     stepOne(editorScroll_);
     stepOne(previewScroll_);
 
-    if (anyDirty) {
+    if (anyDirty && !inVsyncStep_) {
         UpdateWindow(window_);
     }
     // Perf: While settled at full opacity waiting for holdUntilQpc to expire, arm a single
-    // one-shot timer for the remaining hold duration instead of ticking at 60-144 Hz.
+    // one-shot timer for the remaining hold duration instead of running VSync ticks while idle.
     if (anyAnimating) {
         if (wsScrollHoldPending_) {
             wsScrollHoldPending_ = false;
-            SetTimer(window_, TIMER_WS_SCROLL_ANIM, animationIntervalMs(), nullptr);
+            KillTimer(window_, TIMER_WS_SCROLL_HOLD);
+            vsyncClock_.requestActive(kVsyncWsScrollbars);
         }
     } else if (anyHoldWaiting) {
         wsScrollHoldPending_ = true;
-        SetTimer(window_, TIMER_WS_SCROLL_ANIM, minHoldRemMs, nullptr);
+        vsyncClock_.clearActive(kVsyncWsScrollbars);
+        SetTimer(window_, TIMER_WS_SCROLL_HOLD, minHoldRemMs, nullptr);
     } else {
         stopWorkspaceScrollAnim();
     }
@@ -9986,6 +10727,8 @@ void Application::bindTabToEditor(int index) {
     if (index < 0 || index >= static_cast<int>(tabs_.size()) || !editor_) return;
     activeTab_ = index;
     TabState& tab = tabs_[static_cast<size_t>(index)];
+    previewParseGen_.fetch_add(1, std::memory_order_acq_rel);
+    invalidateAppliedStyles();
 
     initializing_ = true;
     syncingScroll_ = true;
@@ -10313,14 +11056,15 @@ void Application::startTabBarAnimation() {
     if (!tabAnimActive_) {
         tabAnimActive_ = true;
         tabAnimLastQpc_ = qpcNow();
-        SetTimer(window_, TIMER_TAB_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncTabAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopTabBarAnimation(bool snapToTarget) {
     if (tabAnimActive_) {
         tabAnimActive_ = false;
-        if (window_) KillTimer(window_, TIMER_TAB_ANIM);
+        vsyncClock_.clearActive(kVsyncTabAnim);
     }
     if (snapToTarget) {
         closingTabs_.clear();
@@ -10440,7 +11184,7 @@ void Application::stepTabBarAnimation() {
     }
 
     layoutTabBar(true);
-    if (window_) {
+    if (window_ && !inVsyncStep_) {
         UpdateWindow(window_);
     }
 }
@@ -11151,6 +11895,8 @@ void Application::setContent(std::string_view content, bool reusablePlaceholder)
 }
 
 void Application::setEditorText(std::string_view textValue) {
+    previewParseGen_.fetch_add(1, std::memory_order_acq_rel);
+    invalidateAppliedStyles();
     sciSend(SCI_CLEARALL, 0, 0);
     if (!textValue.empty()) {
         sciSend(SCI_ADDTEXT, static_cast<WPARAM>(textValue.size()),
@@ -11251,10 +11997,10 @@ void Application::updateEditorMargins() {
 
 void Application::syncEditorTechnology() {
     if (!editor_) return;
-    const bool wantDWrite =
-        (_wcsicmp(resolvedFonts_.en.c_str(), resolvedFonts_.zh.c_str()) != 0 ||
-         _wcsicmp(resolvedFonts_.code.c_str(), resolvedFonts_.zh.c_str()) != 0);
-    const int targetTech = wantDWrite ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT;
+    // Prefer hardware-accelerated DirectWrite1 (D3D11 + Direct2D 1.1 + DXGI Flip-Model SwapChain),
+    // which natively supports mixed-script Latin/CJK font fallback without CPU software DC rendering
+    // or Acrylic DIB alpha patching; ScintillaWin automatically falls back if D3D11/DXGI fails.
+    const int targetTech = SC_TECHNOLOGY_DIRECT_WRITE_1;
     if (sciSend(SCI_GETTECHNOLOGY, 0, 0) != targetTech) {
         sciSend(SCI_SETTECHNOLOGY, targetTech, 0);
     }
@@ -11297,9 +12043,11 @@ void Application::trimMemory(TrimLevel level) {
     }
     if (!inMainPaint_ && !pageAnimActive_ && !splitDragCompositing_) {
         mainBuffer_.reset();
+        mainLocalDirtyBuf_.reset();
     }
     settingsBuffer_.reset();
     settingsBufClean_ = false;
+    settingsBufContentValid_ = false;
     if (!railExpandAnimActive_ && !navAnimActive_) {
         railOverlayBuf_.reset();
     }
@@ -11326,6 +12074,8 @@ void Application::trimMemory(TrimLevel level) {
         pageEditSnap_.reset();
         pageSettingsSnap_.reset();
         pageChildScratchBuf_.reset();
+        mainBuffer_.reset();
+        mainLocalDirtyBuf_.reset();
         settingsRootSnap_.reset();
         settingsSubSnap_.reset();
         fontPreviewSurface_.reset();
@@ -11487,6 +12237,11 @@ void Application::applyEditorTheme() {
     }
 }
 
+void Application::invalidateAppliedStyles() {
+    appliedEditorStylesValid_ = false;
+    appliedEditorStyles_.clear();
+}
+
 void Application::restyleEditor(const std::vector<unsigned char>* precomputedStyles) {
     restylePending_ = false;
     if (window_) KillTimer(window_, TIMER_RESTYLE_DEBOUNCE);
@@ -11495,29 +12250,62 @@ void Application::restyleEditor(const std::vector<unsigned char>* precomputedSty
     const auto length = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
     if (length == 0) {
         styles_.clear();
-    } else if (precomputedStyles && precomputedStyles->size() == length) {
-        sciSend(SCI_STARTSTYLING, 0, 0);
-        sciSend(SCI_SETSTYLINGEX, precomputedStyles->size(),
-            reinterpret_cast<LPARAM>(precomputedStyles->data()));
+        appliedEditorStyles_.clear();
+        appliedEditorStylesValid_ = true;
         tab->needsRestyle = false;
         updateLineNumberMargin();
         return;
+    }
+
+    const unsigned char* targetStyles = nullptr;
+    if (precomputedStyles && precomputedStyles->size() == length) {
+        targetStyles = precomputedStyles->data();
+        appliedEditorStyles_ = *precomputedStyles;
+        appliedEditorStylesValid_ = true;
+        sciSend(SCI_STARTSTYLING, 0, 0);
+        sciSend(SCI_SETSTYLINGEX, length, reinterpret_cast<LPARAM>(targetStyles));
+        tab->needsRestyle = false;
+        updateLineNumberMargin();
+        return;
+    }
+
+    const char* ptr = reinterpret_cast<const char*>(sciSend(SCI_GETCHARACTERPOINTER, 0, 0));
+    if (ptr) {
+        highlightInto(std::string_view(ptr, length), styles_);
     } else {
-        const char* ptr = reinterpret_cast<const char*>(sciSend(SCI_GETCHARACTERPOINTER, 0, 0));
-        if (ptr) {
-            highlightInto(std::string_view(ptr, length), styles_);
-        } else {
-            std::string tmp(length + 1, '\0');
-            sciSend(SCI_GETTEXT, length + 1, reinterpret_cast<LPARAM>(tmp.data()));
-            highlightInto(std::string_view(tmp.data(), length), styles_);
-        }
+        std::string tmp(length + 1, '\0');
+        sciSend(SCI_GETTEXT, length + 1, reinterpret_cast<LPARAM>(tmp.data()));
+        highlightInto(std::string_view(tmp.data(), length), styles_);
     }
     if (styles_.capacity() > 262144u && length * 4u < styles_.capacity()) {
         styles_.shrink_to_fit();
     }
-    if (!styles_.empty()) {
-        sciSend(SCI_STARTSTYLING, 0, 0);
-        sciSend(SCI_SETSTYLINGEX, styles_.size(), reinterpret_cast<LPARAM>(styles_.data()));
+
+    if (styles_.size() == length) {
+        size_t firstDiff = 0;
+        size_t lastDiff = length;
+        if (appliedEditorStylesValid_ && appliedEditorStyles_.size() == length) {
+            while (firstDiff < length && appliedEditorStyles_[firstDiff] == styles_[firstDiff]) {
+                ++firstDiff;
+            }
+            if (firstDiff < length) {
+                while (lastDiff > firstDiff && appliedEditorStyles_[lastDiff - 1] == styles_[lastDiff - 1]) {
+                    --lastDiff;
+                }
+            }
+        }
+        if (firstDiff < lastDiff) {
+            sciSend(SCI_STARTSTYLING, static_cast<WPARAM>(firstDiff), 0);
+            sciSend(SCI_SETSTYLINGEX, static_cast<WPARAM>(lastDiff - firstDiff),
+                reinterpret_cast<LPARAM>(styles_.data() + firstDiff));
+        }
+        appliedEditorStyles_ = styles_;
+        if (appliedEditorStyles_.capacity() > 262144u && length * 4u < appliedEditorStyles_.capacity()) {
+            appliedEditorStyles_.shrink_to_fit();
+        }
+        appliedEditorStylesValid_ = true;
+    } else {
+        invalidateAppliedStyles();
     }
     tab->needsRestyle = false;
     updateLineNumberMargin();
@@ -11525,6 +12313,7 @@ void Application::restyleEditor(const std::vector<unsigned char>* precomputedSty
 
 void Application::refreshPreview() {
     if (window_) KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
+    previewParseGen_.fetch_add(1, std::memory_order_acq_rel);
     TabState* tab = activeTabPtr();
     if (!preview_ || !tab) {
         previewPendingSync_ = false;
@@ -11556,6 +12345,127 @@ void Application::refreshPreview() {
     }
     if (settings_.syncScroll) {
         syncPreviewToEditor();
+    }
+}
+
+void Application::enqueueAsyncPreviewParse(uint64_t tabId, std::string_view mdView, uint64_t mdHash) {
+    if (!window_ || shutdownRequested_.load(std::memory_order_acquire)) return;
+    const uint64_t gen = previewParseGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    PreviewParseJob job{};
+    job.gen = gen;
+    job.tabId = tabId;
+    job.len = mdView.size();
+    job.hash = mdHash;
+    job.englishUi = isEnglishUi();
+    job.utf8.assign(mdView.data(), mdView.size());
+
+    {
+        std::lock_guard<std::mutex> lock(previewParseMutex_);
+        if (!previewParseThread_.joinable() && !previewParseStopping_) {
+            previewParseThread_ = std::thread([this]() {
+                for (;;) {
+                    PreviewParseJob cur{};
+                    {
+                        std::unique_lock<std::mutex> lk(previewParseMutex_);
+                        previewParseCv_.wait(lk, [this]() {
+                            return previewParseStopping_ || pendingPreviewJob_.has_value();
+                        });
+                        if (previewParseStopping_) return;
+                        cur = std::move(*pendingPreviewJob_);
+                        pendingPreviewJob_.reset();
+                    }
+                    if (cur.gen != previewParseGen_.load(std::memory_order_acquire) ||
+                        shutdownRequested_.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    ParsedMarkdownDoc parsedDoc = parseMarkdownDocument(cur.utf8, cur.englishUi);
+                    if (cur.gen != previewParseGen_.load(std::memory_order_acquire) ||
+                        shutdownRequested_.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    bool shouldPost = false;
+                    {
+                        std::lock_guard<std::mutex> lk(previewParseMutex_);
+                        if (!previewParseStopping_ &&
+                            cur.gen == previewParseGen_.load(std::memory_order_acquire)) {
+                            PreviewParseResult res{};
+                            res.gen = cur.gen;
+                            res.tabId = cur.tabId;
+                            res.len = cur.len;
+                            res.hash = cur.hash;
+                            res.englishUi = cur.englishUi;
+                            res.parsed = std::move(parsedDoc);
+                            completedPreviewResult_ = std::move(res);
+                            shouldPost = true;
+                        }
+                    }
+                    if (shouldPost && window_ && !windowClosing_) {
+                        PostMessageW(window_, WM_APP_PREVIEW_PARSED, 0, 0);
+                    }
+                }
+            });
+        }
+        pendingPreviewJob_ = std::move(job);
+    }
+    previewParseCv_.notify_one();
+}
+
+void Application::handleAsyncPreviewParsed() {
+    std::optional<PreviewParseResult> res;
+    {
+        std::lock_guard<std::mutex> lock(previewParseMutex_);
+        if (completedPreviewResult_) {
+            res = std::move(completedPreviewResult_);
+            completedPreviewResult_.reset();
+        }
+    }
+    if (!res || windowClosing_ || !preview_ || settingsPageVisible_ || settings_.viewMode == ViewMode::Editor) {
+        return;
+    }
+    TabState* tab = activeTabPtr();
+    if (!tab || tab->id != res->tabId) return;
+    if (res->gen != previewParseGen_.load(std::memory_order_acquire)) return;
+    if (res->englishUi != isEnglishUi()) return;
+
+    std::string_view mdView = activeEditorView();
+    if (mdView.empty() && editor_ && sciSend(SCI_GETTEXTLENGTH, 0, 0) > 0) {
+        readEditor();
+        mdView = tab->document.utf8;
+    }
+    if (mdView.size() != res->len || hashMarkdownUtf8(mdView) != res->hash) {
+        return;
+    }
+
+    previewView_.setFonts(resolvedFonts_);
+    previewView_.setFontSizePt(settings_.fontSizePt);
+    LARGE_INTEGER rebuildT0{}, rebuildT1{}, rebuildFreq{};
+    QueryPerformanceFrequency(&rebuildFreq);
+    QueryPerformanceCounter(&rebuildT0);
+    previewView_.setParsedMarkdown(mdView, std::move(res->parsed));
+    if (tab->sciDoc != 0 && !tab->document.utf8.empty()) {
+        std::string().swap(tab->document.utf8);
+    }
+    QueryPerformanceCounter(&rebuildT1);
+    if (rebuildFreq.QuadPart > 0) {
+        lastPreviewRebuildMs_ = static_cast<double>(rebuildT1.QuadPart - rebuildT0.QuadPart) * 1000.0 /
+            static_cast<double>(rebuildFreq.QuadPart);
+    }
+    if (settings_.syncScroll) {
+        syncPreviewToEditor();
+    }
+}
+
+void Application::stopPreviewParseWorker() {
+    previewParseGen_.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(previewParseMutex_);
+        previewParseStopping_ = true;
+        pendingPreviewJob_.reset();
+        completedPreviewResult_.reset();
+    }
+    previewParseCv_.notify_all();
+    if (previewParseThread_.joinable()) {
+        previewParseThread_.join();
     }
 }
 
@@ -11644,11 +12554,8 @@ void Application::startNavAnimation(double targetPos) {
 void Application::stopNavAnimation() {
     if (navAnimActive_) {
         navAnimActive_ = false;
-        if (window_) {
-            KillTimer(window_, TIMER_NAV_ANIM);
-            if (!railExpandAnimActive_) {
-                KillTimer(window_, TIMER_RAIL_ANIM);
-            }
+        if (!railExpandAnimActive_) {
+            vsyncClock_.clearActive(kVsyncRailAnim);
         }
     }
     navAnimVel_ = 0.0;
@@ -11673,14 +12580,15 @@ void Application::startViewAnimation(double targetPos) {
     if (!viewAnimActive_) {
         viewAnimActive_ = true;
         viewAnimLastQpc_ = qpcNow();
-        SetTimer(window_, TIMER_VIEW_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncViewAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopViewAnimation() {
     if (viewAnimActive_) {
         viewAnimActive_ = false;
-        if (window_) KillTimer(window_, TIMER_VIEW_ANIM);
+        vsyncClock_.clearActive(kVsyncViewAnim);
     }
     viewAnimVel_ = 0.0;
 }
@@ -11710,7 +12618,9 @@ void Application::stepViewAnimation() {
 
     if (tabDropdownWindowShown_) {
         tabDropdownContentDirty_ = true;
-        renderTabDropdownFrame();
+        if (!inVsyncStep_) {
+            renderTabDropdownFrame();
+        }
     }
 }
 
@@ -11732,14 +12642,15 @@ void Application::startThemeAnimation(int fromIndex, int targetIndex) {
     if (!themeAnimActive_) {
         themeAnimActive_ = true;
         themeAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_THEME_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncThemeAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopThemeAnimation() {
     if (themeAnimActive_) {
         themeAnimActive_ = false;
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_THEME_ANIM);
+        vsyncClock_.clearActive(kVsyncThemeAnim);
     }
     themeAnimVel_ = 0.0;
 }
@@ -11775,10 +12686,8 @@ void Application::stepThemeAnimation() {
     }
 
     if (settingsThemeSegRect_.right > settingsThemeSegRect_.left) {
-        RECT dirty = settingsThemeSegRect_;
-        InflateRect(&dirty, 4, 4);
-        InvalidateRect(settingsPage_, &dirty, FALSE);
-        UpdateWindow(settingsPage_);
+        invalidateSettingsContentRect(settingsThemeSegRect_);
+        if (!inVsyncStep_) UpdateWindow(settingsPage_);
     }
 }
 
@@ -11800,14 +12709,15 @@ void Application::startLangAnimation(int fromIndex, int targetIndex) {
     if (!langAnimActive_) {
         langAnimActive_ = true;
         langAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_LANG_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncLangAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopLangAnimation() {
     if (langAnimActive_) {
         langAnimActive_ = false;
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_LANG_ANIM);
+        vsyncClock_.clearActive(kVsyncLangAnim);
     }
     langAnimVel_ = 0.0;
 }
@@ -11843,10 +12753,8 @@ void Application::stepLangAnimation() {
     }
 
     if (settingsLangSegRect_.right > settingsLangSegRect_.left) {
-        RECT dirty = settingsLangSegRect_;
-        InflateRect(&dirty, 4, 4);
-        InvalidateRect(settingsPage_, &dirty, FALSE);
-        UpdateWindow(settingsPage_);
+        invalidateSettingsContentRect(settingsLangSegRect_);
+        if (!inVsyncStep_) UpdateWindow(settingsPage_);
     }
 }
 
@@ -11868,14 +12776,15 @@ void Application::startPreviewPosAnimation(int fromIndex, int targetIndex) {
     if (!previewPosAnimActive_) {
         previewPosAnimActive_ = true;
         previewPosAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_PREVIEW_POS_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncPreviewPosAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopPreviewPosAnimation() {
     if (previewPosAnimActive_) {
         previewPosAnimActive_ = false;
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_PREVIEW_POS_ANIM);
+        vsyncClock_.clearActive(kVsyncPreviewPosAnim);
     }
     previewPosAnimVel_ = 0.0;
 }
@@ -11911,10 +12820,8 @@ void Application::stepPreviewPosAnimation() {
     }
 
     if (settingsPreviewPosSegRect_.right > settingsPreviewPosSegRect_.left) {
-        RECT dirty = settingsPreviewPosSegRect_;
-        InflateRect(&dirty, 4, 4);
-        InvalidateRect(settingsPage_, &dirty, FALSE);
-        UpdateWindow(settingsPage_);
+        invalidateSettingsContentRect(settingsPreviewPosSegRect_);
+        if (!inVsyncStep_) UpdateWindow(settingsPage_);
     }
 }
 
@@ -11936,14 +12843,15 @@ void Application::startRailPosAnimation(int fromIndex, int targetIndex) {
     if (!railPosAnimActive_) {
         railPosAnimActive_ = true;
         railPosAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_RAIL_POS_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncRailPosAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopRailPosAnimation() {
     if (railPosAnimActive_) {
         railPosAnimActive_ = false;
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_RAIL_POS_ANIM);
+        vsyncClock_.clearActive(kVsyncRailPosAnim);
     }
     railPosAnimVel_ = 0.0;
 }
@@ -11979,10 +12887,8 @@ void Application::stepRailPosAnimation() {
     }
 
     if (settingsRailPosSegRect_.right > settingsRailPosSegRect_.left) {
-        RECT dirty = settingsRailPosSegRect_;
-        InflateRect(&dirty, 4, 4);
-        InvalidateRect(settingsPage_, &dirty, FALSE);
-        UpdateWindow(settingsPage_);
+        invalidateSettingsContentRect(settingsRailPosSegRect_);
+        if (!inVsyncStep_) UpdateWindow(settingsPage_);
     }
 }
 
@@ -12014,14 +12920,15 @@ void Application::startHkFilterAnimation(int fromIndex, int targetIndex) {
     if (!hkFilterAnimActive_) {
         hkFilterAnimActive_ = true;
         hkFilterAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_HK_FILTER_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncHkFilterAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopHkFilterAnimation() {
     if (hkFilterAnimActive_) {
         hkFilterAnimActive_ = false;
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_HK_FILTER_ANIM);
+        vsyncClock_.clearActive(kVsyncHkFilterAnim);
     }
     hkFilterAnimVel_ = 0.0;
 }
@@ -12057,10 +12964,8 @@ void Application::stepHkFilterAnimation() {
     }
 
     if (settingsHkFilterSegRect_.right > settingsHkFilterSegRect_.left) {
-        RECT dirty = settingsHkFilterSegRect_;
-        InflateRect(&dirty, 4, 4);
-        InvalidateRect(settingsPage_, &dirty, FALSE);
-        UpdateWindow(settingsPage_);
+        invalidateSettingsContentRect(settingsHkFilterSegRect_);
+        if (!inVsyncStep_) UpdateWindow(settingsPage_);
     }
 }
 
@@ -12083,14 +12988,15 @@ void Application::startFontCatAnimation(int fromIndex, int targetIndex) {
     if (!fontCatAnimActive_) {
         fontCatAnimActive_ = true;
         fontCatAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_FONT_CAT_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncFontCatAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopFontCatAnimation() {
     if (fontCatAnimActive_) {
         fontCatAnimActive_ = false;
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_FONT_CAT_ANIM);
+        vsyncClock_.clearActive(kVsyncFontCatAnim);
     }
     fontCatAnimVel_ = 0.0;
 }
@@ -12126,10 +13032,8 @@ void Application::stepFontCatAnimation() {
     }
 
     if (settingsFontCatSegRect_.right > settingsFontCatSegRect_.left) {
-        RECT dirty = settingsFontCatSegRect_;
-        InflateRect(&dirty, 4, 4);
-        InvalidateRect(settingsPage_, &dirty, FALSE);
-        UpdateWindow(settingsPage_);
+        invalidateSettingsContentRect(settingsFontCatSegRect_);
+        if (!inVsyncStep_) UpdateWindow(settingsPage_);
     }
 }
 
@@ -12149,8 +13053,8 @@ void Application::applyFontSettings(std::wstring_view toastMsg) {
     tabLabelsDirty_ = true;
     }
     if (fontPreviewSurface_) fontPreviewSurface_->invalidate();
-    // Win32: GDI Scintilla technology supports only a single font face per style; switch to
-    // SC_TECHNOLOGY_DIRECTWRITEDC when Latin/CJK/code fonts differ so mixed-script fallback works.
+    // Win32: GDI Scintilla technology supports only a single font face per style; keep
+    // hardware DirectWrite1 synced when fonts change so mixed-script fallback stays active.
     if (editor_) {
         syncEditorTechnology();
         applyEditorTheme();
@@ -12378,6 +13282,7 @@ bool Application::captureSettingsTransitionSnapshots(const RECT& client,
     if (canStealRootBuf) {
         std::swap(settingsRootSnap_, settingsBuffer_);
         settingsBufClean_ = false;
+        settingsBufContentValid_ = false;
     } else {
         HDC rdc = settingsRootSnap_.beginOffscreen(refDc, client.right, client.bottom, client, acrylicBackdrop_);
         if (rdc) {
@@ -12434,14 +13339,15 @@ void Application::startSubPageAnimation(double targetPos) {
     if (!subPageAnimActive_) {
         subPageAnimActive_ = true;
         subPageAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_SUBPAGE_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncSubPageAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
 void Application::stopSubPageAnimation(bool snapToTarget) {
     if (subPageAnimActive_) {
         subPageAnimActive_ = false;
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_SUBPAGE_ANIM);
+        vsyncClock_.clearActive(kVsyncSubPageAnim);
     }
     if (snapToTarget) {
         subPageAnimPos_ = subPageAnimTarget_;
@@ -12483,7 +13389,7 @@ void Application::stepSubPageAnimation() {
     }
 
     InvalidateRect(settingsPage_, nullptr, FALSE);
-    UpdateWindow(settingsPage_);
+    if (!inVsyncStep_) UpdateWindow(settingsPage_);
 }
 
 float Application::switchStretchFactor(const SwitchAnimState& anim) {
@@ -12499,7 +13405,8 @@ void Application::ensureSwitchAnimTimer() {
     if (!switchAnimActive_) {
         switchAnimActive_ = true;
         switchAnimLastQpc_ = qpcNow();
-        SetTimer(settingsPage_, TIMER_SWITCH_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncSwitchAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
@@ -12553,7 +13460,7 @@ void Application::setSwitchPressedState(int activePressId) {
 void Application::stopSwitchAnimations(bool snapToTarget) {
     if (switchAnimActive_) {
         switchAnimActive_ = false;
-        if (settingsPage_) KillTimer(settingsPage_, TIMER_SWITCH_ANIM);
+        vsyncClock_.clearActive(kVsyncSwitchAnim);
     }
     auto settle = [snapToTarget](SwitchAnimState& anim, bool checked) {
         anim.target = checked ? 1.0 : 0.0;
@@ -12584,10 +13491,10 @@ void Application::stepSwitchAnimations() {
     const double dt = std::clamp(qpcSeconds(switchAnimLastQpc_, now), 0.001, 0.033);
     switchAnimLastQpc_ = now;
 
-    constexpr double kPosStiffness = 360.0;
-    constexpr double kPosDamping = 32.0;
-    constexpr double kPressStiffness = 440.0;
-    constexpr double kPressDamping = 42.0;
+    static constexpr double kPosStiffness = 360.0;
+    static constexpr double kPosDamping = 32.0;
+    static constexpr double kPressStiffness = 440.0;
+    static constexpr double kPressDamping = 42.0;
 
     auto stepOne = [dt](SwitchAnimState& anim, bool& stillRunning) -> bool {
         const bool posNeeds = std::abs(anim.target - anim.pos) >= 0.0015 || std::abs(anim.vel) >= 0.01;
@@ -12640,29 +13547,23 @@ void Application::stepSwitchAnimations() {
 
     if (!anyRunning) {
         switchAnimActive_ = false;
-        KillTimer(settingsPage_, TIMER_SWITCH_ANIM);
+        vsyncClock_.clearActive(kVsyncSwitchAnim);
     }
 
     bool invalidated = false;
     if (wrapDirty && settingsWrapSwitchRect_.right > settingsWrapSwitchRect_.left) {
-        RECT dirty = settingsWrapSwitchRect_;
-        InflateRect(&dirty, 4, 4);
-        InvalidateRect(settingsPage_, &dirty, FALSE);
+        invalidateSettingsContentRect(settingsWrapSwitchRect_);
         invalidated = true;
     }
     if (syncDirty && settingsSyncSwitchRect_.right > settingsSyncSwitchRect_.left) {
-        RECT dirty = settingsSyncSwitchRect_;
-        InflateRect(&dirty, 4, 4);
-        InvalidateRect(settingsPage_, &dirty, FALSE);
+        invalidateSettingsContentRect(settingsSyncSwitchRect_);
         invalidated = true;
     }
     if (lineWidthDirty && settingsLineWidthSwitchRect_.right > settingsLineWidthSwitchRect_.left) {
-        RECT dirty = settingsLineWidthSwitchRect_;
-        InflateRect(&dirty, 4, 4);
-        InvalidateRect(settingsPage_, &dirty, FALSE);
+        invalidateSettingsContentRect(settingsLineWidthSwitchRect_);
         invalidated = true;
     }
-    if (invalidated) {
+    if (invalidated && !inVsyncStep_) {
         UpdateWindow(settingsPage_);
     }
 }
@@ -12781,6 +13682,7 @@ bool Application::captureSettingsPageSnapshot(HDC refDc, const RECT& settingsRec
         settingsBufW_ == sw && settingsBufH_ == sh) {
         std::swap(pageSettingsSnap_, settingsBuffer_);
         settingsBufClean_ = false;
+        settingsBufContentValid_ = false;
     } else {
         const RECT sc{0, 0, sw, sh};
         HDC sdc = pageSettingsSnap_.beginOffscreen(refDc, sw, sh, sc, acrylicBackdrop_);
@@ -12936,6 +13838,8 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
         pageEditSnap_.reset();
         pageSettingsSnap_.reset();
         pageChildScratchBuf_.reset();
+        mainBuffer_.reset();
+        mainLocalDirtyBuf_.reset();
         pageEditSnapValid_ = false;
         pageSettingsSnapValid_ = false;
         return false;
@@ -13017,7 +13921,8 @@ void Application::startPageAnimation(double targetPos) {
     if (!pageAnimActive_) {
         pageAnimActive_ = true;
         pageAnimLastQpc_ = qpcNow();
-        SetTimer(window_, TIMER_PAGE_ANIM, animationIntervalMs(), nullptr);
+        vsyncClock_.requestActive(kVsyncPageAnim);
+        vsyncClock_.requestOneShot();
     }
 }
 
@@ -13025,7 +13930,7 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
     const bool wasActive = pageAnimActive_;
     if (pageAnimActive_) {
         pageAnimActive_ = false;
-        if (window_) KillTimer(window_, TIMER_PAGE_ANIM);
+        vsyncClock_.clearActive(kVsyncPageAnim);
     }
     if (snapToTarget) {
         pageAnimPos_ = pageAnimTarget_;
@@ -13055,6 +13960,7 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
             }
             settingsBuffer_.reset();
             settingsBufClean_ = false;
+            settingsBufContentValid_ = false;
             fontPreviewSurface_.reset();
             trimSystemFontCache();
             px::trimScratchBuffers();
@@ -13101,7 +14007,7 @@ void Application::stopPageAnimation(bool snapToTarget, bool restoreVisibility) {
             }
         }
         InvalidateRect(window_, nullptr, FALSE);
-        if (!inMainPaint_) {
+        if (!inMainPaint_ && !inVsyncStep_) {
             UpdateWindow(window_);
         }
     }
@@ -13140,7 +14046,9 @@ void Application::stepPageAnimation() {
     } else {
         InvalidateRect(window_, nullptr, FALSE);
     }
-    UpdateWindow(window_);
+    if (!inVsyncStep_) {
+        UpdateWindow(window_);
+    }
 }
 
 void Application::paintPageTransition(HDC dc, const RECT&, const RECT& dirty) {
@@ -13218,9 +14126,12 @@ void Application::showPage(bool settings, bool animate) {
         draggingSplit_ = false;
         flushPendingSplitDrag();
         splitDragPending_ = false;
-        if (window_) KillTimer(window_, TIMER_SPLIT_DRAG);
+        vsyncClock_.clearActive(kVsyncSplitDrag);
         if (GetCapture() == window_) ReleaseCapture();
         endSplitDragCompositing(true);
+        if (!inSizeMove_) {
+            endInteractivePaneResize();
+        }
     }
     if (draggingTab_ || tabDragPending_ || pressedTabHit_.part != TabHitPart::None || middlePressTabIndex_ != -1) {
         draggingTab_ = false;
@@ -13368,6 +14279,7 @@ void Application::showPage(bool settings, bool animate) {
         }
         settingsBuffer_.reset();
         settingsBufClean_ = false;
+        settingsBufContentValid_ = false;
         fontPreviewSurface_.reset();
         trimSystemFontCache();
     } else if (settingsPage_) {
@@ -13494,9 +14406,12 @@ void Application::setViewMode(ViewMode mode) {
         if (draggingSplit_ || splitDragPending_ || splitDragCompositing_) {
             draggingSplit_ = false;
             splitDragPending_ = false;
-            if (window_) KillTimer(window_, TIMER_SPLIT_DRAG);
+            vsyncClock_.clearActive(kVsyncSplitDrag);
             if (GetCapture() == window_) ReleaseCapture();
             endSplitDragCompositing(false);
+            if (!inSizeMove_) {
+                endInteractivePaneResize();
+            }
         }
         if (isDraggingAnyScrollbar()) {
             resetPaneScrollbar(editorScroll_);
@@ -14451,10 +15366,13 @@ void Application::handleCommand(UINT id) {
             draggingSplit_ = false;
             splitHovered_ = false;
             splitDragPending_ = false;
-            if (window_) KillTimer(window_, TIMER_SPLIT_DRAG);
+            vsyncClock_.clearActive(kVsyncSplitDrag);
             if (GetCapture() == window_) ReleaseCapture();
             if (splitDragCompositing_) {
                 endSplitDragCompositing(false);
+            }
+            if (!inSizeMove_) {
+                endInteractivePaneResize();
             }
         }
         if (preview_) {
@@ -15732,10 +16650,10 @@ void Application::syncPreviewToEditor(bool animate) {
     syncingScroll_ = true;
     const float targetY = previewView_.scrollYForSourceLine(editorTopDocLine(), editorMaxTopDocLine());
     previewView_.setScrollYPx(targetY, animate);
-    if (!animate && IsWindowVisible(preview_)) {
-        UpdateWindow(preview_);
-    }
     syncingScroll_ = prevSyncing;
+    if (!animate && !inVsyncStep_) {
+        vsyncClock_.requestOneShot();
+    }
 }
 
 void Application::syncEditorToPreview() {
@@ -15746,10 +16664,10 @@ void Application::syncEditorToPreview() {
     const int targetPx = editorScrollPxForDocLine(targetDocLine);
     lastProgrammaticEditorScrollPx_ = targetPx;
     sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(targetPx), 0);
-    if (IsWindowVisible(editor_)) {
-        UpdateWindow(editor_);
-    }
     syncingScroll_ = prevSyncing;
+    if (!inVsyncStep_) {
+        vsyncClock_.requestOneShot();
+    }
 }
 
 void Application::jumpToSourceLine(int zeroBasedLine) {
@@ -15836,6 +16754,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
     }
 
-    return moying::Application(instance, launch.profileStartup, entryQpc.QuadPart, argsQpc)
+    return moying::Application(instance, launch.profileStartup, entryQpc.QuadPart, argsQpc, launch.profileFrames)
         .run(show, launch.files, std::move(startupLock));
 }

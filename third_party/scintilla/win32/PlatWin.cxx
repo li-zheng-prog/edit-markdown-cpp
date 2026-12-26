@@ -20,6 +20,8 @@
 #include <map>
 #include <optional>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -550,6 +552,8 @@ struct FontGDI : public FontWin {
 
 #if defined(USE_D2D)
 struct FontDirectWrite : public FontWin {
+	inline static std::atomic<uint64_t> nextFontId{ 1 };
+	uint64_t fontId = nextFontId.fetch_add(1, std::memory_order_relaxed);
 	ComPtr<IDWriteTextFormat> pTextFormat;
 	std::wstring wsCjkFace;
 	FontQuality extraFontFlag = FontQuality::QualityDefault;
@@ -2594,12 +2598,199 @@ std::unique_ptr<IScreenLineLayout> SurfaceD2D::Layout(const IScreenLine *screenL
 	return std::make_unique<ScreenLineLayout>(screenLine);
 }
 
+struct TextLayoutCache {
+	static constexpr size_t kCapacity = 512;
+	static constexpr size_t kTableSize = 1024;
+	static constexpr size_t kTableMask = kTableSize - 1;
+	static constexpr uint16_t kInvalidIdx = 0xFFFFu;
+
+	struct Slot {
+		uint64_t hash = 0;
+		uint64_t fontId = 0;
+		int codePage = 0;
+		std::string text;
+		TextLayout layout;
+		uint16_t prev = kInvalidIdx;
+		uint16_t next = kInvalidIdx;
+		bool used = false;
+	};
+
+	std::array<Slot, kCapacity> slots{};
+	std::array<int16_t, kTableSize> table{};
+	uint16_t head = kInvalidIdx;
+	uint16_t tail = kInvalidIdx;
+	uint16_t count = 0;
+
+	TextLayoutCache() noexcept {
+		table.fill(-1);
+	}
+
+	static uint64_t ComputeHash(uint64_t fontId, int codePage, std::string_view text) noexcept {
+		uint64_t h = 14695981039346656037ull;
+		const auto mix = [&](uint64_t v) noexcept {
+			h ^= v;
+			h *= 1099511628211ull;
+		};
+		mix(fontId);
+		mix(static_cast<uint64_t>(static_cast<uint32_t>(codePage)));
+		for (const unsigned char ch : text) {
+			h ^= ch;
+			h *= 1099511628211ull;
+		}
+		return h;
+	}
+
+	void RemoveFromList(uint16_t idx) noexcept {
+		const uint16_t p = slots[idx].prev;
+		const uint16_t n = slots[idx].next;
+		if (p != kInvalidIdx) {
+			slots[p].next = n;
+		} else {
+			head = n;
+		}
+		if (n != kInvalidIdx) {
+			slots[n].prev = p;
+		} else {
+			tail = p;
+		}
+		slots[idx].prev = kInvalidIdx;
+		slots[idx].next = kInvalidIdx;
+	}
+
+	void PushFront(uint16_t idx) noexcept {
+		slots[idx].prev = kInvalidIdx;
+		slots[idx].next = head;
+		if (head != kInvalidIdx) {
+			slots[head].prev = idx;
+		} else {
+			tail = idx;
+		}
+		head = idx;
+	}
+
+	void MoveToFront(uint16_t idx) noexcept {
+		if (head == idx) {
+			return;
+		}
+		RemoveFromList(idx);
+		PushFront(idx);
+	}
+
+	void EraseTableSlot(uint16_t slotIdx) noexcept {
+		size_t pos = static_cast<size_t>(slots[slotIdx].hash) & kTableMask;
+		while (table[pos] >= 0) {
+			if (static_cast<uint16_t>(table[pos]) == slotIdx) {
+				size_t hole = pos;
+				size_t cur = (hole + 1) & kTableMask;
+				while (table[cur] >= 0) {
+					const size_t home = static_cast<size_t>(slots[table[cur]].hash) & kTableMask;
+					if (((hole - home) & kTableMask) < ((cur - home) & kTableMask)) {
+						table[hole] = table[cur];
+						hole = cur;
+					}
+					cur = (cur + 1) & kTableMask;
+				}
+				table[hole] = -1;
+				return;
+			}
+			pos = (pos + 1) & kTableMask;
+		}
+	}
+
+	void InsertTableSlot(uint16_t slotIdx) noexcept {
+		size_t pos = static_cast<size_t>(slots[slotIdx].hash) & kTableMask;
+		while (table[pos] >= 0) {
+			pos = (pos + 1) & kTableMask;
+		}
+		table[pos] = static_cast<int16_t>(slotIdx);
+	}
+
+	void Clear() noexcept {
+		for (uint16_t i = 0; i < count; ++i) {
+			slots[i].layout = nullptr;
+			std::string().swap(slots[i].text);
+			slots[i].used = false;
+			slots[i].prev = kInvalidIdx;
+			slots[i].next = kInvalidIdx;
+		}
+		table.fill(-1);
+		head = kInvalidIdx;
+		tail = kInvalidIdx;
+		count = 0;
+	}
+
+	TextLayout Find(uint64_t fontId, int codePage, std::string_view text) noexcept {
+		const uint64_t h = ComputeHash(fontId, codePage, text);
+		size_t pos = static_cast<size_t>(h) & kTableMask;
+		while (table[pos] >= 0) {
+			const uint16_t idx = static_cast<uint16_t>(table[pos]);
+			const Slot &s = slots[idx];
+			if (s.hash == h && s.fontId == fontId && s.codePage == codePage && s.text == text) {
+				MoveToFront(idx);
+				return s.layout;
+			}
+			pos = (pos + 1) & kTableMask;
+		}
+		return {};
+	}
+
+	void Insert(uint64_t fontId, int codePage, std::string_view text, const TextLayout &layout) {
+		if (!layout) {
+			return;
+		}
+		const uint64_t h = ComputeHash(fontId, codePage, text);
+		size_t pos = static_cast<size_t>(h) & kTableMask;
+		while (table[pos] >= 0) {
+			const uint16_t idx = static_cast<uint16_t>(table[pos]);
+			Slot &s = slots[idx];
+			if (s.hash == h && s.fontId == fontId && s.codePage == codePage && s.text == text) {
+				s.layout = layout;
+				MoveToFront(idx);
+				return;
+			}
+			pos = (pos + 1) & kTableMask;
+		}
+
+		uint16_t targetIdx = kInvalidIdx;
+		if (count < kCapacity) {
+			targetIdx = count++;
+		} else {
+			targetIdx = tail;
+			RemoveFromList(targetIdx);
+			EraseTableSlot(targetIdx);
+			slots[targetIdx].layout = nullptr;
+		}
+
+		Slot &dst = slots[targetIdx];
+		dst.hash = h;
+		dst.fontId = fontId;
+		dst.codePage = codePage;
+		dst.text.assign(text.data(), text.size());
+		dst.layout = layout;
+		dst.used = true;
+		InsertTableSlot(targetIdx);
+		PushFront(targetIdx);
+	}
+};
+
+std::shared_ptr<TextLayoutCache> CreateTextLayoutCache() {
+	return std::make_shared<TextLayoutCache>();
+}
+
+void ClearTextLayoutCache(TextLayoutCache *cache) noexcept {
+	if (cache) {
+		cache->Clear();
+	}
+}
+
 void SurfaceD2D::DrawTextCommon(PRectangle rc, const Font *font_, XYPOSITION ybase, std::string_view text, int codePageOverride, UINT fuOptions) {
+	if (text.empty()) {
+		return;
+	}
 	const FontDirectWrite *pfm = FontDirectWrite::Cast(font_);
 	if (pfm->pTextFormat && pRenderTarget && pBrush) {
 		// Use Unicode calls
 		const int codePageDraw = codePageOverride ? codePageOverride : pfm->CodePageText(mode.codePage);
-		const TextWide tbuf(text, codePageDraw);
 
 		SetFontQuality(pfm->extraFontFlag);
 		if (fuOptions & ETO_CLIPPED) {
@@ -2607,13 +2798,21 @@ void SurfaceD2D::DrawTextCommon(PRectangle rc, const Font *font_, XYPOSITION yba
 			pRenderTarget->PushAxisAlignedClip(rcClip, D2D1_ANTIALIAS_MODE_ALIASED);
 		}
 
-		// Explicitly creating a text layout appears a little faster
-		TextLayout pTextLayout = LayoutCreateWithCjk(
-				tbuf.AsView(),
-				pfm->pTextFormat.Get(),
-				pfm->wsCjkFace,
-				static_cast<FLOAT>(rc.Width()),
-				static_cast<FLOAT>(rc.Height()));
+		TextLayout pTextLayout;
+		const bool canCache = renderingParams && renderingParams->layoutCache && (text.size() <= 256);
+		if (canCache) {
+			pTextLayout = renderingParams->layoutCache->Find(pfm->fontId, codePageDraw, text);
+		}
+		if (!pTextLayout) {
+			const TextWide tbuf(text, codePageDraw);
+			pTextLayout = LayoutCreateWithCjk(
+					tbuf.AsView(),
+					pfm->pTextFormat.Get(),
+					pfm->wsCjkFace);
+			if (pTextLayout && canCache) {
+				renderingParams->layoutCache->Insert(pfm->fontId, codePageDraw, text, pTextLayout);
+			}
+		}
 		if (pTextLayout) {
 			const D2D1_POINT_2F origin = DPointFromPoint(Point(rc.left, ybase - pfm->yAscent));
 			pRenderTarget->DrawTextLayout(origin, pTextLayout.Get(), pBrush.Get(), d2dDrawTextOptions);

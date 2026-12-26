@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(EditMarkdown VERSION 2.5.0 LANGUAGES C CXX RC)
+project(EditMarkdown VERSION 2.6.0 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Edit Markdown requires an x64 Windows toolchain.")
@@ -20,9 +20,9 @@ target_link_libraries(scintilla PUBLIC gdi32 user32 imm32 ole32 oleaut32 uuid)
 
 add_library(markdown STATIC third_party/md4c/md4c.c third_party/md4c/entity.c)
 target_include_directories(markdown PUBLIC third_party/md4c)
-add_library(moying_core STATIC src/document.cpp src/dx_loader.cpp src/file_assoc.cpp src/fonts.cpp src/hotkeys.cpp src/markdown.cpp src/syntax.cpp src/math_ast.cpp src/mindmap.cpp src/flowchart.cpp src/single_instance.cpp src/theme.cpp src/tab_bar.cpp)
+add_library(moying_core STATIC src/document.cpp src/dx_loader.cpp src/file_assoc.cpp src/fonts.cpp src/hotkeys.cpp src/markdown.cpp src/syntax.cpp src/math_ast.cpp src/mindmap.cpp src/flowchart.cpp src/single_instance.cpp src/theme.cpp src/tab_bar.cpp src/vsync_clock.cpp)
 target_include_directories(moying_core PUBLIC src)
-target_link_libraries(moying_core PUBLIC markdown ole32 advapi32 user32 gdi32 shell32)
+target_link_libraries(moying_core PUBLIC markdown ole32 advapi32 user32 gdi32 shell32 dwmapi)
 
 add_executable(EditMarkdown WIN32 src/app.cpp src/pixel_draw.cpp src/pixel_dialog.cpp src/preview_view.cpp src/math_render.cpp src/Moying.rc)
 target_link_libraries(EditMarkdown PRIVATE moying_core scintilla comctl32 dwmapi uxtheme shell32 advapi32 gdiplus windowscodecs)

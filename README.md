@@ -174,10 +174,10 @@ Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.5.0-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.6.0-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.5.0-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.6.0-win64-setup.exe`.
 
 </details>
 
@@ -196,23 +196,26 @@ The generated installer is written to `dist\EditMarkdown-2.5.0-win64-setup.exe`.
 ├── src/
 │   ├── app.h, app.cpp                    # Main window, multi-tab workspace, editor & settings UI
 │   ├── apple_corners.h                   # Continuous squircle & concentric corner geometry
+│   ├── com_ptr.h                         # Lightweight COM smart pointer shared across DirectX modules
 │   ├── document.h, document.cpp          # UTF-8/BOM validation & atomic file I/O
-│   ├── dx_loader.h, dx_loader.cpp        # Dynamic Direct2D / DirectWrite system DLL loader
+│   ├── dx_loader.h, dx_loader.cpp        # Dynamic Direct2D / DirectWrite / D3D11 / DXGI system DLL loader
 │   ├── file_assoc.h, file_assoc.cpp      # Per-user (HKCU) Markdown file icon & Open With sync
 │   ├── flowchart.h, flowchart.cpp        # Native Mermaid flowchart parser & 2D layout engine
 │   ├── fonts.h, fonts.cpp                # 4-category font catalog, presets & CJK/Latin fallback
 │   ├── hotkeys.h, hotkeys.cpp            # Obsidian-style hotkeys, conflict resolver & hotkeys.json
+│   ├── incremental_reflow.h              # Viewport-priority incremental reflow & reading-anchor math
 │   ├── markdown.h, markdown.cpp          # Scintilla Markdown styling & RTF helpers
 │   ├── math_ast.h, math_ast.cpp          # LaTeX math extractor & pure-C++ AST parser
 │   ├── math_render.h, math_render.cpp    # Direct2D / DirectWrite 2D math renderer
 │   ├── mindmap.h, mindmap.cpp            # Markmap & Mermaid mind-map parser & layout engine
 │   ├── pixel_dialog.h, pixel_dialog.cpp  # Custom frameless confirmation & feedback dialogs
 │   ├── pixel_draw.h, pixel_draw.cpp      # Custom GDI+/Direct2D controls & vector icons
-│   ├── preview_view.h, preview_view.cpp  # Live Direct2D/DirectWrite preview & A4 PDF exporter
+│   ├── preview_view.h, preview_view.cpp  # Live GPU Direct2D 1.1 Markdown preview & A4 PDF exporter
 │   ├── single_instance.h, single_instance.cpp # Startup mutex, CLI parser & WM_COPYDATA IPC
 │   ├── syntax.h, syntax.cpp              # 30+ language lexer & VS Code Dark+/Light+ palettes
 │   ├── tab_bar.h, tab_bar.cpp            # Tab geometry, overflow scroll, drag reorder & disambiguation
 │   ├── theme.h, theme.cpp                # Material You (OKLCH) palette & registry settings
+│   ├── vsync_clock.h, vsync_clock.cpp    # Unified on-demand DWM VSync frame scheduler
 │   ├── Moying.ico                        # Application icon
 │   ├── MoyingFile.ico                    # Dedicated Markdown document file icon
 │   ├── Moying.manifest                   # Per-Monitor V2 DPI & Common Controls v6 manifest

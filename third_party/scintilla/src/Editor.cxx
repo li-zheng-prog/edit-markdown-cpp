@@ -203,6 +203,7 @@ Editor::Editor() : durationWrapOneByte(0.000001, 0.00000001, 0.00001) {
 	foldAutomatic = AutomaticFold::None;
 
 	convertPastes = true;
+	interactiveResize = false;
 
 	SetRepresentations();
 }
@@ -228,6 +229,7 @@ void Editor::DropGraphics() noexcept {
 void Editor::InvalidateStyleData() noexcept {
 	stylesValid = false;
 	vs.technology = technology;
+	OnInvalidateStyleData();
 	DropGraphics();
 	view.llc.Invalidate(LineLayout::ValidLevel::invalid);
 	view.posCache->Clear();
@@ -352,6 +354,16 @@ void Editor::SmoothScrollToPixel(Sci::Position targetYPx, bool) {
 	SetVerticalPixelPos(targetYPx, true);
 }
 
+void Editor::ScrollVerticalPixels(Sci::Position, Sci::Position) {
+	Redraw();
+}
+
+void Editor::OnFullRedraw() noexcept {
+}
+
+void Editor::OnInvalidateStyleData() noexcept {
+}
+
 void Editor::SetVerticalPixelPos(Sci::Position pixelPos, bool moveThumb) {
 	RefreshStyleData();
 	const int lh = std::max(1, vs.lineHeight);
@@ -360,12 +372,13 @@ void Editor::SetVerticalPixelPos(Sci::Position pixelPos, bool moveThumb) {
 	const Sci::Line newTop = static_cast<Sci::Line>(clampedPx / lh);
 	const int newSub = static_cast<int>(clampedPx % lh);
 	if (newTop != topLine || newSub != ySubLineOffset) {
+		const Sci::Position oldPx = CurrentScrollPixelPos();
 		topLine = newTop;
 		ySubLineOffset = newSub;
 		posTopLine = pdoc->LineStart(pcs->DocFromDisplay(topLine));
 		ContainerNeedsUpdate(Update::VScroll);
 		StyleAreaBounded(GetClientRectangle(), true);
-		Redraw();
+		ScrollVerticalPixels(oldPx, clampedPx);
 		UpdateSystemCaret();
 		if (moveThumb) {
 			SetVerticalScrollPos();
@@ -493,6 +506,7 @@ void Editor::DiscardOverdraw() {
 }
 
 void Editor::Redraw() {
+	OnFullRedraw();
 	if (redrawPendingText) {
 		return;
 	}
@@ -1028,6 +1042,7 @@ void Editor::HorizontalScrollTo(int xPos) {
 		xPos = 0;
 	if (!Wrapping() && (xOffset != xPos)) {
 		xOffset = xPos;
+		OnFullRedraw();
 		ContainerNeedsUpdate(Update::HScroll);
 		SetHorizontalScrollPos();
 		RedrawRect(GetClientRectangle());
@@ -1717,7 +1732,7 @@ bool Editor::WrapLines(WrapScope ws) {
 			// as taking only one display line.
 			lineToWrapEnd = lineDocTop;
 			Sci::Line lines = LinesOnScreen() + 2;
-			constexpr double secondsAllowed = 0.1;
+			const double secondsAllowed = interactiveResize ? 0.0025 : 0.1;
 			const size_t actionsInAllowedTime = std::clamp<Sci::Line>(
 				durationWrapOneByte.ActionsInAllowedTime(secondsAllowed),
 				0x2000, 0x200000);
@@ -2088,7 +2103,9 @@ void Editor::SetScrollBars() {
 }
 
 void Editor::ChangeSize() {
-	DropGraphics();
+	if (technology != Technology::DirectWrite1 || view.bufferedDraw) {
+		DropGraphics();
+	}
 	SetScrollBars();
 	if (Wrapping()) {
 		PRectangle rcTextArea = GetClientRectangle();
@@ -2819,6 +2836,14 @@ constexpr Sci::Position MovePositionForDeletion(Sci::Position position, Sci::Pos
 }
 
 void Editor::NotifyModified(Document *, DocModification mh, void *) {
+	if (FlagSet(mh.modificationType,
+		ModificationFlags::InsertText | ModificationFlags::DeleteText |
+		ModificationFlags::ChangeTabStops | ModificationFlags::LexerState |
+		ModificationFlags::ChangeMarker | ModificationFlags::ChangeMargin |
+		ModificationFlags::ChangeFold | ModificationFlags::ChangeAnnotation |
+		ModificationFlags::ChangeEOLAnnotation)) {
+		++modSequence;
+	}
 	ContainerNeedsUpdate(Update::Content);
 	if (paintState == PaintState::painting) {
 		CheckForChangeOutsidePaint(Range(mh.position, mh.position + mh.length));

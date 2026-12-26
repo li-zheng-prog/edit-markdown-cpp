@@ -285,6 +285,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	ActionDuration durationWrapOneByte;
 
 	bool convertPastes;
+	bool interactiveResize;
 
 	Editor();
 	// Deleted so Editor objects can not be copied.
@@ -424,6 +425,12 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	void Paint(Surface *surfaceWindow, PRectangle rcArea);
 	Sci::Position FormatRange(Scintilla::Message iMessage, Scintilla::uptr_t wParam, Scintilla::sptr_t lParam);
 	long TextWidth(Scintilla::uptr_t style, const char *text);
+
+	uint64_t modSequence = 0;
+
+	virtual void ScrollVerticalPixels(Sci::Position oldPx, Sci::Position newPx);
+	virtual void OnFullRedraw() noexcept;
+	virtual void OnInvalidateStyleData() noexcept;
 
 	virtual void SetVerticalScrollPos() = 0;
 	virtual void SetHorizontalScrollPos() = 0;
