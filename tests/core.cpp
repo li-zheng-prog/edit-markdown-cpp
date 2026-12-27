@@ -39,7 +39,9 @@
 #include "flowchart.h"
 #include "fonts.h"
 #include "hotkeys.h"
+#include "dx_loader.h"
 #include "incremental_reflow.h"
+#include "large_doc.h"
 #include "markdown.h"
 #include "math_ast.h"
 #include "mindmap.h"
@@ -2649,6 +2651,123 @@ int main() try {
             float tinyDownSum = 0.0f;
             for (size_t k = 120u; k < tinyWin.end; ++k) tinyDownSum += tinyHeights[k];
             REQUIRE(tinyDownSum >= 800.0f * 1.5f);
+        }
+
+        // 6. Unbounded large-document UTF-8 validation, > 4 MiB disk round-trip, and large_doc.h policies.
+        {
+            // Strict RFC 3629 UTF-8 + NUL validation (including 8-byte SWAR ASCII fast path).
+            REQUIRE(isValidStrictUtf8(""));
+            REQUIRE(isValidStrictUtf8("0123456789abcdef0123456789abcdef"));
+            REQUIRE(isValidStrictUtf8("Hello \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x9A\x80!"));
+            REQUIRE(!isValidStrictUtf8(std::string_view("01234567\0abcdef", 15)));
+            REQUIRE(!isValidStrictUtf8(std::string_view("abc\0def", 7)));
+            REQUIRE(!isValidStrictUtf8("\xC0\xAF"));             // Overlong 2-byte
+            REQUIRE(!isValidStrictUtf8("\xE0\x80\xAF"));         // Overlong 3-byte
+            REQUIRE(!isValidStrictUtf8("\xED\xA0\x80"));         // UTF-16 surrogate U+D800
+            REQUIRE(!isValidStrictUtf8("\xF4\x90\x80\x80"));     // Above U+10FFFF
+            REQUIRE(!isValidStrictUtf8("\xE4\xB8"));             // Truncated trailing bytes
+
+            // Round-trip a > 5 MiB Markdown document (exceeding the legacy 4 MiB hard cap) with and without BOM.
+            const std::filesystem::path largeTmp =
+                std::filesystem::temp_directory_path() / (L"moying_large_doc_test_" + testPid + L".md");
+            struct LargeFileGuard {
+                std::filesystem::path p;
+                ~LargeFileGuard() {
+                    std::error_code ec;
+                    std::filesystem::remove(p, ec);
+                }
+            } largeGuard{largeTmp};
+
+            std::string largePayload;
+            const std::string line = "## Heading 标题\nThis is a large markdown paragraph line for >4MiB I/O test.\n\n";
+            largePayload.reserve(6u * 1024u * 1024u);
+            while (largePayload.size() < 5u * 1024u * 1024u + 131072u) {
+                largePayload.append(line);
+            }
+            std::wstring ioErr;
+            REQUIRE(writeDocument(largeTmp.wstring(), std::string_view(largePayload), true, ioErr));
+            Document loadedBom{};
+            REQUIRE(readDocument(largeTmp.wstring(), loadedBom, ioErr));
+            REQUIRE(loadedBom.bom);
+            REQUIRE(loadedBom.utf8.size() == largePayload.size());
+            REQUIRE(loadedBom.utf8 == largePayload);
+
+            REQUIRE(writeDocument(largeTmp.wstring(), std::string_view(largePayload), false, ioErr));
+            Document loadedNoBom{};
+            REQUIRE(readDocument(largeTmp.wstring(), loadedNoBom, ioErr));
+            REQUIRE(!loadedNoBom.bom);
+            REQUIRE(loadedNoBom.utf8.size() == largePayload.size());
+            REQUIRE(loadedNoBom.utf8 == largePayload);
+
+            // Large-document protection tier thresholds and adaptive debounce.
+            REQUIRE(!shouldUseWindowedSyntax(1024u * 1024u));
+            REQUIRE(shouldUseWindowedSyntax(kLargeSyntaxWindowThresholdBytes + 1u));
+            REQUIRE(!shouldForceAsyncPreview(1024u * 1024u));
+            REQUIRE(shouldForceAsyncPreview(kLargePreviewAsyncThresholdBytes + 1u));
+            REQUIRE(!shouldUseWindowedPreview(4u * 1024u * 1024u));
+            REQUIRE(shouldUseWindowedPreview(kWindowedPreviewThresholdBytes + 1u));
+            REQUIRE(computeRestyleDebounceMs(1024u) == 0u);
+            REQUIRE(computeRestyleDebounceMs(50u * 1024u * 1024u) >= 75u);
+            REQUIRE(computePreviewDebounceMs(50u * 1024u * 1024u, 5.0, true) >= 250u);
+
+            // UTF-8 safe byte clamping never splits multi-byte code points.
+            const std::string utf8Sample = "A\xE4\xB8\xAD\xF0\x9F\x9A\x80Z"; // A (1) + 中 (3) + 🚀 (4) + Z (1)
+            size_t cs = 2u; // inside '中'
+            size_t ce = 6u; // inside '🚀'
+            clampUtf8ByteRange(utf8Sample, cs, ce);
+            REQUIRE(cs == 4u && ce == 4u);
+            size_t cs2 = 1u;
+            size_t ce2 = 5u; // inside '🚀' -> backs up to 4
+            clampUtf8ByteRange(utf8Sample, cs2, ce2);
+            REQUIRE(cs2 == 1u && ce2 == 4u);
+            REQUIRE(isValidStrictUtf8(std::string_view(utf8Sample.data() + cs2, ce2 - cs2)));
+
+            // Fence-safe and budget-bounded preview window slicing.
+            std::vector<std::string> docLines;
+            std::vector<size_t> lineStarts;
+            size_t curOff = 0;
+            for (int i = 0; i < 600; ++i) {
+                std::string ln;
+                if (i == 280) ln = "```cpp\n";
+                else if (i == 350) ln = "```\n";
+                else if (i % 50 == 0) ln = "# Section " + std::to_string(i) + "\n";
+                else ln = "Paragraph line " + std::to_string(i) + " content here.\n";
+                lineStarts.push_back(curOff);
+                curOff += ln.size();
+                docLines.push_back(std::move(ln));
+            }
+            const PreviewWindowSlice win = computePreviewWindowSlice(
+                static_cast<int>(docLines.size()), curOff, 260,
+                [&](int idx) -> size_t { return lineStarts[static_cast<size_t>(idx)]; },
+                [&](int idx) -> std::string { return docLines[static_cast<size_t>(idx)]; },
+                40, 50, 64u * 1024u, 128u * 1024u);
+            REQUIRE(win.startLine <= 260 && win.endLine > 350); // Extended past line 350 to close fenced block!
+            REQUIRE(win.truncatedTop && win.truncatedBottom);
+            REQUIRE(!win.partialLine);
+            REQUIRE(win.byteEnd - win.byteStart <= 128u * 1024u);
+            REQUIRE(previewWindowNeedsRecenter(10.0, win.startLine, win.endLine, static_cast<int>(docLines.size())));
+            REQUIRE(!previewWindowNeedsRecenter(260.0, win.startLine, win.endLine, static_cast<int>(docLines.size())));
+
+            // Single giant minified line (50 MiB) is strictly capped to maxBytes without blowing up.
+            constexpr size_t kGiantLineBytes = 50u * 1024u * 1024u;
+            const PreviewWindowSlice giantWin = computePreviewWindowSlice(
+                1, kGiantLineBytes, 0,
+                [](int) -> size_t { return 0u; },
+                [](int) -> std::string { return "minified"; },
+                110, 230, 160u * 1024u, 256u * 1024u);
+            REQUIRE(giantWin.partialLine);
+            REQUIRE(giantWin.byteStart == 0u && giantWin.byteEnd == 256u * 1024u);
+            REQUIRE(giantWin.truncatedBottom && !giantWin.truncatedTop);
+
+            const EditorStyleWindow giantStyleWin = computeEditorStyleWindow(
+                1, kGiantLineBytes, 0, 0,
+                [](int) -> size_t { return 0u; },
+                120, 256u * 1024u);
+            REQUIRE(giantStyleWin.partialLine);
+            REQUIRE(giantStyleWin.byteStart == 0u && giantStyleWin.byteEnd == 256u * 1024u);
+
+            // Dynamic DirectComposition loader validates null out-pointer cleanly.
+            REQUIRE(createDCompositionDeviceDynamic(nullptr, __uuidof(IUnknown), nullptr) == E_INVALIDARG);
         }
     }
 #undef REQUIRE

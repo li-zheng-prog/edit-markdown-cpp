@@ -42,6 +42,11 @@ using PfnD3D11CreateDevice = HRESULT(WINAPI*)(
     D3D_FEATURE_LEVEL*,
     ID3D11DeviceContext**);
 
+using PfnDCompositionCreateDevice = HRESULT(WINAPI*)(
+    IDXGIDevice*,
+    REFIID,
+    void**);
+
 // Copies FARPROC bits into typed function pointer Fn via memcpy to avoid unsafe cast warnings.
 template <typename Fn>
 Fn loadProc(HMODULE mod, const char* name) noexcept {
@@ -165,6 +170,39 @@ HRESULT createD3D11DeviceDynamic(
         adapter, driverType, software, flags,
         featureLevels, featureLevelCount, sdkVersion,
         outDevice, outFeatureLevel, outImmediateContext);
+}
+
+HRESULT createDCompositionDeviceDynamic(
+    IDXGIDevice* dxgiDevice,
+    REFIID riid,
+    void** outDevice) {
+    if (!outDevice) return E_INVALIDARG;
+    *outDevice = nullptr;
+
+    static std::once_flag s_once;
+    static HMODULE s_mod = nullptr;
+    static PfnDCompositionCreateDevice s_fn = nullptr;
+    static HRESULT s_loadHr = E_FAIL;
+
+    // Win32: Pin dcomp.dll lookup to System32 to block DLL sideloading and cache the export once.
+    std::call_once(s_once, []() {
+        s_mod = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!s_mod) {
+            const DWORD err = GetLastError();
+            s_loadHr = err ? HRESULT_FROM_WIN32(err) : E_FAIL;
+            return;
+        }
+        s_fn = loadProc<PfnDCompositionCreateDevice>(s_mod, "DCompositionCreateDevice");
+        if (!s_fn) {
+            const DWORD err = GetLastError();
+            s_loadHr = err ? HRESULT_FROM_WIN32(err) : E_FAIL;
+            return;
+        }
+        s_loadHr = S_OK;
+    });
+
+    if (!s_fn) return FAILED(s_loadHr) ? s_loadHr : E_FAIL;
+    return s_fn(dxgiDevice, riid, outDevice);
 }
 
 bool createSharedDxDevice(

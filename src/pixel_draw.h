@@ -114,6 +114,11 @@ public:
     void reset();
     // True when a valid memory DC and backing DIBSection are allocated.
     bool hasContent() const { return memDc_ != nullptr && bitmap_ != nullptr; }
+    // Read-only access to the top-down 32bpp BGRA backing DIB memory (valid after finish()).
+    const void* bits() const noexcept { return bits_; }
+    int strideBytes() const noexcept { return capW_ * 4; }
+    int capacityWidth() const noexcept { return capW_; }
+    int capacityHeight() const noexcept { return capH_; }
     // True when unclipped direct CPU pixel writes to bits_ are currently valid.
     bool canDirectPixelWrite() const { return bits_ != nullptr && fastPixelDirect_; }
     // Zeroes BGRA pixels in r intersected with activeDirtyRect_ directly in DIB memory.

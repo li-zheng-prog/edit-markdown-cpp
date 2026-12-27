@@ -2968,6 +2968,7 @@ struct MarkdownPreview::Impl {
         return fallbackSourceUtf8;
     }
     std::function<void()> scrollCallback;
+    std::function<void()> userScrollInputCallback;
     std::function<void(bool)> scrollMetricsCallback;
     std::function<void(int)> sourceLineCallback;
     std::function<void()> frameWakeCallback;
@@ -7027,8 +7028,15 @@ struct MarkdownPreview::Impl {
         }
     }
 
+    void notifyUserScrollInput() {
+        if (userScrollInputCallback) {
+            userScrollInputCallback();
+        }
+    }
+
     void smoothScrollBy(double deltaY, bool touchpadLike) {
         if (std::abs(deltaY) < 0.01) return;
+        notifyUserScrollInput();
         if (!smoothActive) {
             smoothCurrentY = static_cast<double>(scrollYPx);
             smoothTargetY = smoothCurrentY;
@@ -7123,6 +7131,7 @@ struct MarkdownPreview::Impl {
 
         const float prevY = scrollYPx;
         const float nextY = static_cast<float>(scrollYPx + static_cast<double>(selectionEdgeVelocityPxPerSec) * dt);
+        notifyUserScrollInput();
         setScrollYPx(nextY, true);
         if (std::abs(scrollYPx - prevY) > 0.05f || movedDuringPress) {
             selFocus = hitTestDoc(
@@ -9462,14 +9471,15 @@ struct MarkdownPreview::Impl {
             case SB_LINEDOWN: smoothScrollBy(lineStep, false); break;
             case SB_PAGEUP: smoothScrollBy(-static_cast<double>(viewHeightPx) * 0.85, false); break;
             case SB_PAGEDOWN: smoothScrollBy(static_cast<double>(viewHeightPx) * 0.85, false); break;
-            case SB_TOP: smoothScrollTo(0.0, false, true); break;
-            case SB_BOTTOM: smoothScrollTo(static_cast<double>(maxScrollPx()), false, true); break;
+            case SB_TOP: notifyUserScrollInput(); smoothScrollTo(0.0, false, true); break;
+            case SB_BOTTOM: notifyUserScrollInput(); smoothScrollTo(static_cast<double>(maxScrollPx()), false, true); break;
             case SB_THUMBTRACK:
             case SB_THUMBPOSITION: {
                 SCROLLINFO si{};
                 si.cbSize = sizeof(si);
                 si.fMask = SIF_TRACKPOS;
                 if (GetScrollInfo(wnd, SB_VERT, &si)) {
+                    notifyUserScrollInput();
                     cancelSmoothScroll();
                     setScrollYPx(static_cast<float>(si.nTrackPos), true);
                     if (frameWakeCallback) {
@@ -10049,8 +10059,8 @@ struct MarkdownPreview::Impl {
             case VK_DOWN: smoothScrollBy(lineStep, false); return 0;
             case VK_PRIOR: smoothScrollBy(-static_cast<double>(viewHeightPx) * 0.85, false); return 0;
             case VK_NEXT: smoothScrollBy(static_cast<double>(viewHeightPx) * 0.85, false); return 0;
-            case VK_HOME: smoothScrollTo(0.0, false, true); return 0;
-            case VK_END: smoothScrollTo(static_cast<double>(maxScrollPx()), false, true); return 0;
+            case VK_HOME: notifyUserScrollInput(); smoothScrollTo(0.0, false, true); return 0;
+            case VK_END: notifyUserScrollInput(); smoothScrollTo(static_cast<double>(maxScrollPx()), false, true); return 0;
             default: break;
             }
             return DefWindowProcW(wnd, msg, wParam, lParam);
@@ -10464,6 +10474,10 @@ void MarkdownPreview::setScrollCallback(std::function<void()> cb) {
     if (impl_) impl_->scrollCallback = std::move(cb);
 }
 
+void MarkdownPreview::setUserScrollInputCallback(std::function<void()> cb) {
+    if (impl_) impl_->userScrollInputCallback = std::move(cb);
+}
+
 void MarkdownPreview::setScrollMetricsCallback(std::function<void(bool userActivity)> cb) {
     if (impl_) impl_->scrollMetricsCallback = std::move(cb);
 }
@@ -10546,6 +10560,15 @@ void MarkdownPreview::setScrollYPx(float yPx, bool animate) {
     impl_->suppressScrollCb = true;
     impl_->setScrollYPx(target, false);
     impl_->suppressScrollCb = false;
+}
+
+void MarkdownPreview::cancelSmoothScroll() {
+    if (!impl_) return;
+    const bool wasActive = impl_->smoothActive;
+    impl_->cancelSmoothScroll();
+    if (wasActive && impl_->frameWakeCallback) {
+        impl_->frameWakeCallback();
+    }
 }
 
 void MarkdownPreview::resetScroll() {

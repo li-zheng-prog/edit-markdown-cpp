@@ -322,6 +322,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	void SetVerticalPixelPos(Sci::Position pixelPos, bool moveThumb=true);
 	virtual Sci::Line TargetTopLine() const noexcept;
 	virtual void CancelSmoothVerticalScroll() noexcept;
+	virtual void ShiftSmoothVerticalScrollByLines(Sci::Line deltaLines) noexcept;
 	virtual void SmoothScrollToPixel(Sci::Position targetYPx, bool fastResponse=false);
 	SelectionPosition ClampPositionIntoDocument(SelectionPosition sp) const;
 	Point LocationFromPosition(SelectionPosition pos, PointEnd pe=PointEnd::start);

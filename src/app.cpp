@@ -52,6 +52,7 @@
 #include <commdlg.h>
 #include <cstring>
 #include <d2d1.h>
+#include <dcomp.h>
 #include <dwrite.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -175,6 +176,7 @@ constexpr UINT SCI_WIN_STEP_SMOOTH_SCROLL = WM_APP + 0x205;       // Custom Scin
 constexpr UINT SCI_WIN_PRESENT_NOW = WM_APP + 0x206;              // Custom Scintilla Win32 msg: flush dirty client area on VSync present.
 constexpr UINT SCI_WIN_SET_INTERACTIVE_RESIZE = WM_APP + 0x207;   // Custom Scintilla Win32 msg: cap wsVisible wrap time during live resize.
 constexpr UINT SCI_WIN_PREPARE_REVEAL = WM_APP + 0x208;           // Custom Scintilla Win32 msg: pre-resize and present hidden DXGI SwapChain before reveal.
+constexpr UINT SCI_WIN_CANCEL_SMOOTH_SCROLL = WM_APP + 0x209;     // Custom Scintilla Win32 msg: immediately stop active smooth scrolling.
 constexpr UINT_PTR TIMER_TOAST = 101;
 constexpr UINT_PTR TIMER_WS_SCROLL_HOLD = 113;
 constexpr UINT_PTR TIMER_TOOLTIP = 114;
@@ -187,6 +189,7 @@ constexpr UINT_PTR TIMER_MAIN_BUF_TRIM = 128;
 constexpr UINT_PTR TIMER_RAIL_BUF_TRIM = 129;
 constexpr UINT_PTR TIMER_SETTINGS_BUF_TRIM = 130;
 constexpr UINT_PTR TIMER_IDLE_TRIM = 131;
+constexpr UINT_PTR TIMER_WINDOWED_PREVIEW_SLIDE = 132;
 constexpr UINT_PTR kEditorPaintSubclassId = 1;
 constexpr int kMaxPaneRevealRetries = 4;
 
@@ -496,6 +499,295 @@ struct Application::FontPreviewSurface {
     }
 };
 
+struct Application::SplitDragOverlay {
+    static constexpr const wchar_t* kClassName = L"EditMarkdownSplitDragOverlay";
+
+    HWND hwnd = nullptr;
+    SharedDxDevice dx;
+    ComPtr<ID2D1DeviceContext> d2dCtx;
+    ComPtr<IDCompositionDevice> dcompDevice;
+    ComPtr<IDCompositionTarget> dcompTarget;
+    ComPtr<IDCompositionVisual> dcompVisual;
+    ComPtr<IDXGISwapChain1> swapChain;
+    ComPtr<ID2D1Bitmap1> swapBackBitmap;
+    int swapW = 0;
+    int swapH = 0;
+    RECT bounds{};
+    bool disabled = false;
+    int consecutiveFailures = 0;
+
+    static LRESULT CALLBACK overlayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hWnd, &ps);
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+        default:
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        }
+    }
+
+    ~SplitDragOverlay() {
+        destroy();
+    }
+
+    static bool isDeviceLostHr(HRESULT hr) noexcept {
+        return hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET) ||
+               hr == static_cast<HRESULT>(DXGI_ERROR_DEVICE_REMOVED) ||
+               hr == static_cast<HRESULT>(DXGI_ERROR_DEVICE_RESET) ||
+               hr == static_cast<HRESULT>(DXGI_ERROR_DEVICE_HUNG);
+    }
+
+    bool ensureWindow(HWND parent, HINSTANCE instance, const RECT& rect) {
+        if (disabled || !parent || !IsWindow(parent)) return false;
+        const int w = static_cast<int>(rect.right - rect.left);
+        const int h = static_cast<int>(rect.bottom - rect.top);
+        if (w <= 0 || h <= 0) return false;
+
+        if (!hwnd || !IsWindow(hwnd)) {
+            static bool classRegistered = false;
+            if (!classRegistered) {
+                WNDCLASSEXW wc{};
+                wc.cbSize = sizeof(wc);
+                wc.lpfnWndProc = overlayWndProc;
+                wc.hInstance = instance;
+                wc.lpszClassName = kClassName;
+                SetLastError(0);
+                if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+                    disabled = true;
+                    return false;
+                }
+                classRegistered = true;
+            }
+            hwnd = CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY,
+                kClassName,
+                nullptr,
+                WS_CHILD | WS_CLIPSIBLINGS,
+                rect.left, rect.top, w, h,
+                parent,
+                nullptr,
+                instance,
+                nullptr);
+            if (!hwnd) {
+                disabled = true;
+                return false;
+            }
+            bounds = rect;
+            return true;
+        }
+
+        if (bounds.left != rect.left || bounds.top != rect.top ||
+            bounds.right != rect.right || bounds.bottom != rect.bottom) {
+            SetWindowPos(hwnd, HWND_TOP, rect.left, rect.top, w, h,
+                SWP_NOACTIVATE | SWP_NOREDRAW);
+            bounds = rect;
+        }
+        return true;
+    }
+
+    bool ensureDeviceAndTarget() {
+        if (disabled || !hwnd || !IsWindow(hwnd)) return false;
+        if (dx.d3dDevice && dx.dxgiDevice && dx.d2dDevice && d2dCtx &&
+            dcompDevice && dcompTarget && dcompVisual) {
+            return true;
+        }
+        discardDeviceResources();
+        if (!createSharedDxDevice(dx, nullptr, true)) {
+            return false;
+        }
+        if (FAILED(dx.d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2dCtx.put())) || !d2dCtx) {
+            discardDeviceResources();
+            return false;
+        }
+        if (FAILED(createDCompositionDeviceDynamic(
+                dx.dxgiDevice.get(),
+                __uuidof(IDCompositionDevice),
+                reinterpret_cast<void**>(dcompDevice.put()))) || !dcompDevice) {
+            discardDeviceResources();
+            return false;
+        }
+        if (FAILED(dcompDevice->CreateTargetForHwnd(hwnd, TRUE, dcompTarget.put())) || !dcompTarget) {
+            discardDeviceResources();
+            return false;
+        }
+        if (FAILED(dcompDevice->CreateVisual(dcompVisual.put())) || !dcompVisual) {
+            discardDeviceResources();
+            return false;
+        }
+        if (FAILED(dcompTarget->SetRoot(dcompVisual.get()))) {
+            discardDeviceResources();
+            return false;
+        }
+        return true;
+    }
+
+    bool bindSwapBackBitmap() {
+        swapBackBitmap.reset();
+        if (!swapChain || !d2dCtx) return false;
+        ComPtr<IDXGISurface> surface;
+        if (FAILED(swapChain->GetBuffer(0, __uuidof(IDXGISurface), reinterpret_cast<void**>(surface.put()))) || !surface) {
+            return false;
+        }
+        const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        return SUCCEEDED(d2dCtx->CreateBitmapFromDxgiSurface(surface.get(), &props, swapBackBitmap.put())) &&
+               static_cast<bool>(swapBackBitmap);
+    }
+
+    bool ensureSwapChain(int w, int h) {
+        if (w <= 0 || h <= 0 || !ensureDeviceAndTarget()) return false;
+        if (swapChain && swapBackBitmap && swapW == w && swapH == h) {
+            return true;
+        }
+        if (swapChain) {
+            swapBackBitmap.reset();
+            if (d2dCtx) d2dCtx->SetTarget(nullptr);
+            const HRESULT rhr = swapChain->ResizeBuffers(
+                0, static_cast<UINT>(w), static_cast<UINT>(h), DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+            if (SUCCEEDED(rhr) && bindSwapBackBitmap()) {
+                swapW = w;
+                swapH = h;
+                return true;
+            }
+            releaseSwapChain();
+            if (isDeviceLostHr(rhr)) {
+                discardDeviceResources();
+                return false;
+            }
+        }
+
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        if (FAILED(dx.dxgiDevice->GetAdapter(adapter.put())) || !adapter ||
+            FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(factory.put()))) || !factory) {
+            return false;
+        }
+
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = static_cast<UINT>(w);
+        desc.Height = static_cast<UINT>(h);
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.Stereo = FALSE;
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        desc.Flags = 0;
+
+        if (FAILED(factory->CreateSwapChainForComposition(
+                dx.d3dDevice.get(), &desc, nullptr, swapChain.put())) || !swapChain) {
+            return false;
+        }
+        if (!bindSwapBackBitmap()) {
+            releaseSwapChain();
+            return false;
+        }
+        if (FAILED(dcompVisual->SetContent(swapChain.get()))) {
+            releaseSwapChain();
+            return false;
+        }
+        swapW = w;
+        swapH = h;
+        return true;
+    }
+
+    // Uploads top-down premultiplied BGRA pixels directly into the Flip-Model SwapChain backbuffer
+    // and commits atomically via DirectComposition so DWM never tears the moving vertical splitter.
+    bool presentPremulBgra(const void* srcBits, int srcStrideBytes, int srcX, int srcY, int w, int h) {
+        if (disabled || !srcBits || srcStrideBytes <= 0 || w <= 0 || h <= 0 || srcX < 0 || srcY < 0) {
+            return false;
+        }
+        const auto* baseBytes = static_cast<const uint8_t*>(srcBits);
+        const uint8_t* startPtr = baseBytes +
+            static_cast<size_t>(srcY) * static_cast<size_t>(srcStrideBytes) +
+            static_cast<size_t>(srcX) * 4u;
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensureSwapChain(w, h)) {
+                if (attempt == 0) {
+                    discardDeviceResources();
+                    continue;
+                }
+                break;
+            }
+            const D2D1_RECT_U dstRect{0u, 0u, static_cast<UINT32>(w), static_cast<UINT32>(h)};
+            const HRESULT copyHr = swapBackBitmap->CopyFromMemory(
+                &dstRect, startPtr, static_cast<UINT32>(srcStrideBytes));
+            if (FAILED(copyHr)) {
+                discardDeviceResources();
+                if (attempt == 0) continue;
+                break;
+            }
+            DXGI_PRESENT_PARAMETERS params{};
+            const HRESULT presentHr = swapChain->Present1(0u, 0u, &params);
+            if (FAILED(presentHr)) {
+                discardDeviceResources();
+                if (isDeviceLostHr(presentHr) && attempt == 0) continue;
+                break;
+            }
+            const HRESULT commitHr = dcompDevice->Commit();
+            if (FAILED(commitHr)) {
+                discardDeviceResources();
+                if (attempt == 0) continue;
+                break;
+            }
+            consecutiveFailures = 0;
+            return true;
+        }
+        if (++consecutiveFailures >= 3) {
+            disabled = true;
+            discardDeviceResources();
+        }
+        return false;
+    }
+
+    void releaseSwapChain() noexcept {
+        if (dcompVisual) {
+            dcompVisual->SetContent(nullptr);
+            if (dcompDevice) {
+                dcompDevice->Commit();
+            }
+        }
+        swapBackBitmap.reset();
+        swapChain.reset();
+        swapW = 0;
+        swapH = 0;
+    }
+
+    void discardDeviceResources() noexcept {
+        swapBackBitmap.reset();
+        swapChain.reset();
+        swapW = 0;
+        swapH = 0;
+        dcompVisual.reset();
+        dcompTarget.reset();
+        dcompDevice.reset();
+        d2dCtx.reset();
+        dx.reset();
+    }
+
+    void destroy() noexcept {
+        discardDeviceResources();
+        if (hwnd && IsWindow(hwnd)) {
+            DestroyWindow(hwnd);
+        }
+        hwnd = nullptr;
+        bounds = RECT{0, 0, 0, 0};
+    }
+};
+
 // ----------------------------------------------------------------------------
 // [SECTION:LIFECYCLE_AND_ENTRY] RuntimeGuard, Application ctor/dtor, icons, and message loop
 // ----------------------------------------------------------------------------
@@ -646,6 +938,7 @@ Application::~Application() {
         flushFrameProfileLog();
     }
     shutdownSystemFontPrewarm();
+    teardownSplitDragOverlay(true);
     releaseEditorNcDib();
     fontPreviewSurface_.reset();
     auto killFont = [](HFONT& f) {
@@ -959,8 +1252,9 @@ LRESULT CALLBACK Application::tooltipProc(HWND hwnd, UINT message, WPARAM wParam
 LRESULT CALLBACK Application::editorSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
     UINT_PTR subclassId, DWORD_PTR refData) {
     auto* app = reinterpret_cast<Application*>(refData);
-    if (app && (msg == WM_MOUSEWHEEL || msg == WM_KEYDOWN || msg == WM_VSCROLL || msg == WM_LBUTTONDOWN)) {
-        app->lastProgrammaticEditorScrollPx_ = -1;
+    if (app && ((msg == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) == 0) ||
+                msg == WM_KEYDOWN || msg == WM_VSCROLL || msg == WM_LBUTTONDOWN)) {
+        app->claimScrollSyncLeader(ScrollPane::Editor);
     }
     if (msg == WM_MOUSEWHEEL && app && !app->settingsPageVisible_ &&
         (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0) {
@@ -1399,19 +1693,8 @@ void Application::applyViewModeLayoutSynced() {
 
     if (settings_.viewMode != ViewMode::Editor && preview_) {
         KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
-        if (TabState* tab = activeTabPtr()) {
-            previewPendingSync_ = false;
-            previewView_.setFonts(resolvedFonts_);
-            previewView_.setFontSizePt(settings_.fontSizePt);
-            std::string_view mdView = activeEditorView();
-            if (mdView.empty() && editor_ && sciSend(SCI_GETTEXTLENGTH, 0, 0) > 0) {
-                readEditor();
-                mdView = tab->document.utf8;
-            }
-            previewView_.setMarkdown(mdView);
-            if (tab->sciDoc != 0 && !tab->document.utf8.empty()) {
-                std::string().swap(tab->document.utf8);
-            }
+        if (activeTabPtr()) {
+            refreshPreview();
         } else {
             previewPendingSync_ = false;
         }
@@ -1511,8 +1794,15 @@ void Application::startDeferredStartupIoWorker() {
             res.ok = readDocument(res.canonicalPath, res.doc, res.error);
             if (shutdownRequested_.load(std::memory_order_acquire)) return;
             if (res.ok) {
-                res.parsed = parseMarkdownDocument(res.doc.utf8, englishUi);
-                highlightInto(res.doc.utf8, res.styles);
+                const size_t docBytes = res.doc.utf8.size();
+                // Perf: For large/huge files (> 2 MiB), skip eager full-document parse & full-document
+                // syntax lexing on startup so the editor opens immediately and uses viewport-windowed protection.
+                if (!shouldForceAsyncPreview(docBytes)) {
+                    res.parsed = parseMarkdownDocument(res.doc.utf8, englishUi);
+                }
+                if (!shouldUseWindowedSyntax(docBytes)) {
+                    highlightInto(res.doc.utf8, res.styles);
+                }
             }
             if (shutdownRequested_.load(std::memory_order_acquire)) return;
             {
@@ -3018,16 +3308,20 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     }
                 }
                 const size_t docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
-                if (docLen <= 8192u) {
+                if (TabState* activeTab = activeTabPtr()) {
+                    activeTab->approxBytes = docLen;
+                }
+                styledWindowStartLine_ = 0;
+                styledWindowEndLine_ = 0;
+                const UINT restyleDelayMs = computeRestyleDebounceMs(docLen);
+                if (restyleDelayMs == 0u) {
                     restylePending_ = false;
                     if (window_) KillTimer(window_, TIMER_RESTYLE_DEBOUNCE);
                     restyleEditor();
                 } else {
                     restylePending_ = true;
-                    const UINT delayMs = static_cast<UINT>(std::clamp<size_t>(
-                        16u + (docLen - 8192u) / 8192u, 16u, 48u));
                     if (window_) {
-                        SetTimer(window_, TIMER_RESTYLE_DEBOUNCE, delayMs, nullptr);
+                        SetTimer(window_, TIMER_RESTYLE_DEBOUNCE, restyleDelayMs, nullptr);
                     } else {
                         restylePending_ = false;
                         restyleEditor();
@@ -3052,11 +3346,44 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     updatePaneScrollbar(ScrollPane::Editor, false);
                 }
                 if (!syncingScroll_ && !draggingSplit_ && !isDraggingAnyScrollbar() && (scn->updated & SC_UPDATE_V_SCROLL)) {
+                    const size_t docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+                    if (shouldUseWindowedSyntax(docLen)) {
+                        const int totalLines = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
+                        const int firstVis = std::max(0, static_cast<int>(sciSend(SCI_GETFIRSTVISIBLELINE, 0, 0)));
+                        const int linesOnScreen = std::max(1, static_cast<int>(sciSend(SCI_LINESONSCREEN, 0, 0)));
+                        const int visFirstDoc = std::clamp(
+                            static_cast<int>(sciSend(SCI_DOCLINEFROMVISIBLE, static_cast<WPARAM>(firstVis), 0)),
+                            0, totalLines - 1);
+                        const int visLastDoc = std::clamp(
+                            static_cast<int>(sciSend(SCI_DOCLINEFROMVISIBLE, static_cast<WPARAM>(firstVis + linesOnScreen + 1), 0)),
+                            visFirstDoc, totalLines - 1);
+                        const TabState* activeTab = activeTabPtr();
+                        if (!activeTab || styledWindowTabId_ != activeTab->id ||
+                            editorViewportNeedsRestyle(visFirstDoc, visLastDoc,
+                                styledWindowStartLine_, styledWindowEndLine_, totalLines)) {
+                            restyleEditor();
+                        }
+                    }
+
                     const int curEdPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
-                    if (lastProgrammaticEditorScrollPx_ >= 0 && curEdPx == lastProgrammaticEditorScrollPx_) {
+                    const bool isProgrammaticEcho = (lastProgrammaticEditorScrollPx_ >= 0 &&
+                        std::abs(curEdPx - lastProgrammaticEditorScrollPx_) <= 1);
+                    const bool previewActivelyDriving = (scrollSyncLeaderPane_ == static_cast<int>(ScrollPane::Preview)) &&
+                        (previewView_.hasActiveFrameWork() || qpcSeconds(scrollSyncLeaderQpc_, qpcNow()) < 0.25);
+                    if (isProgrammaticEcho) {
                         lastProgrammaticEditorScrollPx_ = -1;
+                    } else if (previewActivelyDriving && !editorSmoothActive_) {
+                        // Suppress background WrapLines/VScroll echoes while Preview owns the active scroll gesture.
+                        lastProgrammaticEditorScrollPx_ = -1;
+                        updatePaneScrollbar(ScrollPane::Editor, false);
                     } else {
                         lastProgrammaticEditorScrollPx_ = -1;
+                        scrollSyncLeaderPane_ = static_cast<int>(ScrollPane::Editor);
+                        scrollSyncLeaderQpc_ = qpcNow();
+                        if (preview_) {
+                            previewView_.cancelSmoothScroll();
+                        }
+                        needSyncEditorFromPreview_ = false;
                         if (inVsyncStep_) {
                             if (settings_.syncScroll) {
                                 needSyncPreviewFromEditor_ = true;
@@ -3066,6 +3393,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                             if (settings_.syncScroll) {
                                 syncPreviewToEditor();
                             }
+                            scheduleWindowedPreviewRecenterIfNeeded(editorTopDocLine());
                             updatePaneScrollbar(ScrollPane::Editor, true);
                             if (settings_.syncScroll) {
                                 updatePaneScrollbar(ScrollPane::Preview, true);
@@ -3133,6 +3461,10 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     static_cast<int>(targetRc.left) + 1, static_cast<int>(targetRc.right) - 1);
                 const int cy = std::clamp(static_cast<int>(screenPt.y),
                     static_cast<int>(targetRc.top) + 1, static_cast<int>(targetRc.bottom) - 1);
+                if (!settingsPageVisible_ && (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
+                    const ScrollPane pane = (target == preview_) ? ScrollPane::Preview : ScrollPane::Editor;
+                    claimScrollSyncLeader(pane);
+                }
                 forwardingWheel_ = true;
                 SendMessageW(target, WM_MOUSEWHEEL, wParam, MAKELPARAM(cx, cy));
                 forwardingWheel_ = false;
@@ -3220,14 +3552,33 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
             if (previewPendingSync_ && !settingsPageVisible_ && settings_.viewMode != ViewMode::Editor && preview_) {
                 TabState* tab = activeTabPtr();
-                const std::string_view mdView = activeEditorView();
-                if (tab && mdView.size() > 4096u) {
-                    enqueueAsyncPreviewParse(tab->id, mdView, hashMarkdownUtf8(mdView));
+                const size_t docLen = editor_ ? static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0)) : 0u;
+                if (tab && shouldUseWindowedPreview(docLen)) {
+                    previewPendingSync_ = false;
+                    maybeNotifyLargeFileProtection(*tab, docLen);
+                    enqueueWindowedPreviewParse(tab->id, editorTopDocLine());
+                } else if (tab && docLen > 4096u) {
+                    const std::string_view mdView = activeEditorView();
+                    if (!mdView.empty()) {
+                        previewPendingSync_ = false;
+                        enqueueAsyncPreviewParse(tab->id, mdView, hashMarkdownUtf8(mdView));
+                    } else {
+                        flushPendingPreview();
+                    }
                 } else {
                     flushPendingPreview();
                 }
             } else {
                 flushPendingPreview();
+            }
+        } else if (wParam == TIMER_WINDOWED_PREVIEW_SLIDE) {
+            KillTimer(hwnd, TIMER_WINDOWED_PREVIEW_SLIDE);
+            if (!settingsPageVisible_ && settings_.viewMode != ViewMode::Editor && preview_) {
+                TabState* tab = activeTabPtr();
+                const size_t docLen = editor_ ? static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0)) : 0u;
+                if (tab && shouldUseWindowedPreview(docLen)) {
+                    enqueueWindowedPreviewParse(tab->id, editorTopDocLine());
+                }
             }
         } else if (wParam == TIMER_RESTYLE_DEBOUNCE) {
             KillTimer(hwnd, TIMER_RESTYLE_DEBOUNCE);
@@ -3535,6 +3886,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         KillTimer(hwnd, TIMER_RAIL_BUF_TRIM);
         KillTimer(hwnd, TIMER_IDLE_TRIM);
         KillTimer(hwnd, TIMER_PREVIEW_DEBOUNCE);
+        KillTimer(hwnd, TIMER_WINDOWED_PREVIEW_SLIDE);
         KillTimer(hwnd, TIMER_RESTYLE_DEBOUNCE);
         KillTimer(hwnd, TIMER_PANE_REVEAL);
         KillTimer(hwnd, TIMER_THEME_REFRESH);
@@ -3546,8 +3898,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         draggingSplit_ = false;
         splitDragPending_ = false;
         splitDragCompositing_ = false;
+        splitOverlayActive_ = false;
+        splitOverlayDirty_ = false;
         splitInteractiveResizeActive_ = false;
         splitDragRestoreFocus_ = false;
+        teardownSplitDragOverlay(true);
         if (editor_ && editorSubclassInstalled_ && IsWindow(editor_)) {
             RemoveWindowSubclass(editor_, editorSubclassProc, kEditorPaintSubclassId);
             editorSubclassInstalled_ = false;
@@ -3636,10 +3991,19 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     excludeChild(preview_);
                 }
             }
+            if (splitOverlayActive_ && splitOverlay_ && splitOverlay_->hwnd && IsWindowVisible(splitOverlay_->hwnd)) {
+                excludeChild(splitOverlay_->hwnd);
+            }
             excludeChild(settingsPage_);
             inMainPaint_ = true;
             paintMain(dc, client, dirty);
             inMainPaint_ = false;
+            // Fallback anti-tear pacing: when split-drag compositing runs on the GDI fallback path
+            // without DirectComposition, synchronize BitBlt to DWM VBlank so the vertical splitter
+            // does not tear across the single-buffered redirection bitmap.
+            if (splitDragCompositing_ && !splitOverlayActive_) {
+                DwmFlush();
+            }
             activeMainBuf.present(rawDc, dirty, !acrylicBackdrop_);
             if (!pageAnimActive_ && !splitDragCompositing_) {
                 SetTimer(hwnd, TIMER_MAIN_BUF_TRIM, 20000, nullptr);
@@ -3913,8 +4277,19 @@ bool Application::createControls() {
             }
             vsyncClock_.requestOneShot();
         });
+        previewView_.setUserScrollInputCallback([this]() {
+            if (syncingScroll_ || isDraggingAnyScrollbar() || draggingSplit_) return;
+            claimScrollSyncLeader(ScrollPane::Preview);
+        });
         previewView_.setScrollCallback([this]() {
-            if (syncingScroll_ || isDraggingAnyScrollbar()) return;
+            if (syncingScroll_ || isDraggingAnyScrollbar() || draggingSplit_) return;
+            // Anti-jump-back guard: never let a stale or reflow-triggered preview scroll pull the editor
+            // while the editor owns the active scroll gesture.
+            if (editorSmoothActive_ ||
+                (scrollSyncLeaderPane_ == static_cast<int>(ScrollPane::Editor) &&
+                 qpcSeconds(scrollSyncLeaderQpc_, qpcNow()) < 0.35)) {
+                return;
+            }
             if (inVsyncStep_) {
                 if (settings_.syncScroll) needSyncEditorFromPreview_ = true;
                 updatePaneScrollbar(ScrollPane::Preview, true);
@@ -3935,6 +4310,10 @@ bool Application::createControls() {
             jumpToSourceLine(zeroBasedLine);
         });
         previewView_.setSourceProvider([this]() -> std::string_view {
+            if (previewWindowActive_) return {};
+            if (editor_ && shouldUseWindowedPreview(static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0)))) {
+                return {};
+            }
             return activeEditorView();
         });
     } else {
@@ -4095,7 +4474,7 @@ void Application::onVsyncFrame() {
     }
     if (splitDragPending_) {
         flushPendingSplitDrag();
-        if (splitDragCompositing_) {
+        if (splitDragCompositing_ && !splitOverlayActive_) {
             needMainWindowUpdate = true;
         }
     }
@@ -4145,7 +4524,14 @@ void Application::onVsyncFrame() {
         vsyncClock_.clearActive(kVsyncSettingsScroll);
     }
 
-    // 3. Single-pass bidirectional scroll sync
+    // 3. Single-pass bidirectional scroll sync (arbitrated by active scrollSyncLeaderPane_)
+    if (needSyncEditorFromPreview_ && needSyncPreviewFromEditor_) {
+        if (scrollSyncLeaderPane_ == static_cast<int>(ScrollPane::Preview)) {
+            needSyncPreviewFromEditor_ = false;
+        } else {
+            needSyncEditorFromPreview_ = false;
+        }
+    }
     if (needSyncEditorFromPreview_ && !needSyncPreviewFromEditor_) {
         syncEditorToPreview();
         updatePaneScrollbar(ScrollPane::Preview, true);
@@ -4153,6 +4539,7 @@ void Application::onVsyncFrame() {
         needMainWindowUpdate = true;
     } else if (needSyncPreviewFromEditor_ && !needSyncEditorFromPreview_) {
         syncPreviewToEditor(false);
+        scheduleWindowedPreviewRecenterIfNeeded(editorTopDocLine());
         updatePaneScrollbar(ScrollPane::Editor, true);
         updatePaneScrollbar(ScrollPane::Preview, true);
         needMainWindowUpdate = true;
@@ -4272,6 +4659,26 @@ void Application::onVsyncFrame() {
     const LONGLONG edEndQpc = qpcNow();
 
     const LONGLONG chromeStartQpc = edEndQpc;
+    if (splitDragCompositing_ && splitOverlayActive_ && splitOverlayDirty_ &&
+        IsWindowVisible(window_) && !IsIconic(window_)) {
+        splitOverlayDirty_ = false;
+        RECT cli{};
+        if (GetClientRect(window_, &cli) && cli.right > 0 && cli.bottom > 0) {
+            if (!renderAndPresentSplitDragOverlay(cli)) {
+                // Graceful fallback to parent-frame GDI compositing if DirectComposition fails mid-drag.
+                if (splitOverlay_ && splitOverlay_->hwnd && IsWindow(splitOverlay_->hwnd)) {
+                    SetWindowPos(splitOverlay_->hwnd, nullptr, 0, 0, 0, 0,
+                        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+                }
+                splitOverlayActive_ = false;
+                if (workspaceCardRect_.right > workspaceCardRect_.left &&
+                    workspaceCardRect_.bottom > workspaceCardRect_.top) {
+                    InvalidateRect(window_, &workspaceCardRect_, FALSE);
+                    needMainWindowUpdate = true;
+                }
+            }
+        }
+    }
     if (IsWindowVisible(window_) &&
         (needMainWindowUpdate || GetUpdateRect(window_, nullptr, FALSE) != FALSE)) {
         UpdateWindow(window_);
@@ -5639,9 +6046,68 @@ void Application::endInteractivePaneResize() {
     }
 }
 
+bool Application::renderAndPresentSplitDragOverlay(const RECT& client) {
+    if (!window_ || client.right <= 0 || client.bottom <= 0) return false;
+    const RECT ws = workspaceCardRect_;
+    const int wsW = static_cast<int>(ws.right - ws.left);
+    const int wsH = static_cast<int>(ws.bottom - ws.top);
+    if (wsW <= 0 || wsH <= 0 || ws.left < 0 || ws.top < 0 ||
+        ws.right > client.right || ws.bottom > client.bottom) {
+        return false;
+    }
+
+    if (!splitOverlay_) {
+        splitOverlay_ = std::make_unique<SplitDragOverlay>();
+    }
+    if (!splitOverlay_->ensureWindow(window_, instance_, ws)) {
+        return false;
+    }
+
+    HDC refDc = GetDC(window_);
+    if (!refDc) return false;
+    // Always render into mainBuffer_ in alphaAware (premultiplied BGRA) mode so the DirectComposition
+    // DXGI_ALPHA_MODE_PREMULTIPLIED SwapChain preserves translucent Acrylic corners on Win11 and
+    // opaque canvasBg corners on Win10 with zero color/alpha mismatch.
+    HDC dc = mainBuffer_.beginOffscreen(refDc, client.right, client.bottom, ws, true, nullptr, 0, 0, false);
+    ReleaseDC(window_, refDc);
+    if (!dc) return false;
+
+    inMainPaint_ = true;
+    paintMain(dc, client, ws);
+    inMainPaint_ = false;
+    mainBuffer_.finish();
+
+    const void* bits = mainBuffer_.bits();
+    const int strideBytes = mainBuffer_.strideBytes();
+    if (!bits || strideBytes <= 0 ||
+        ws.right > mainBuffer_.capacityWidth() || ws.bottom > mainBuffer_.capacityHeight()) {
+        return false;
+    }
+    return splitOverlay_->presentPremulBgra(bits, strideBytes, ws.left, ws.top, wsW, wsH);
+}
+
+void Application::teardownSplitDragOverlay(bool destroyResources) {
+    splitOverlayActive_ = false;
+    splitOverlayDirty_ = false;
+    if (!splitOverlay_) return;
+    if (destroyResources) {
+        splitOverlay_->destroy();
+        splitOverlay_.reset();
+        return;
+    }
+    if (splitOverlay_->hwnd && IsWindow(splitOverlay_->hwnd) &&
+        (GetWindowLongPtrW(splitOverlay_->hwnd, GWL_STYLE) & WS_VISIBLE) != 0) {
+        SetWindowPos(splitOverlay_->hwnd, nullptr, 0, 0, 0, 0,
+            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    }
+    splitOverlay_->releaseSwapChain();
+}
+
 // Win32: Live-resizing two sibling child HWNDs (Scintilla + Direct2D preview) during split
-// drag causes visible inter-window tearing. Hide both children atomically and composite
-// them directly into the parent frame backbuffer until the drag ends.
+// drag causes visible inter-window tearing, and blitting a full workspace frame to a GDI
+// top-level window still tears horizontally across the single-buffered DWM redirection bitmap.
+// Hide both child panes atomically and present the composited workspace card through a single
+// DirectComposition + DXGI Flip-Model SwapChain overlay so the vertical splitter never breaks.
 void Application::beginSplitDragCompositing() {
     if (splitDragCompositing_ || !window_ || settingsPageVisible_ || pageAnimActive_ ||
         settings_.viewMode != ViewMode::Split || !IsWindowVisible(window_) || IsIconic(window_)) {
@@ -5654,11 +6120,52 @@ void Application::beginSplitDragCompositing() {
 
     splitDragRestoreFocus_ = (editor_ && GetFocus() == editor_);
     splitDragCompositing_ = true;
+    splitOverlayActive_ = true;
+    splitOverlayDirty_ = false;
 
+    if (renderAndPresentSplitDragOverlay(client)) {
+        // Wait for DWM to latch frame 0 of the Flip-Model DirectComposition overlay before
+        // atomically showing the overlay and hiding both child panes in one DeferWindowPos batch.
+        DwmFlush();
+
+        HWND toHide[2]{};
+        int hideCount = 0;
+        if (editor_ && IsWindow(editor_) && (GetWindowLongPtrW(editor_, GWL_STYLE) & WS_VISIBLE) != 0) {
+            toHide[hideCount++] = editor_;
+        }
+        if (preview_ && IsWindow(preview_) && (GetWindowLongPtrW(preview_, GWL_STYLE) & WS_VISIBLE) != 0) {
+            toHide[hideCount++] = preview_;
+        }
+        const bool showOverlay = splitOverlay_ && splitOverlay_->hwnd && IsWindow(splitOverlay_->hwnd);
+        const int batchCount = hideCount + (showOverlay ? 1 : 0);
+        constexpr UINT kHideFlags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+        constexpr UINT kShowOverlayFlags = SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+            SWP_NOACTIVATE | SWP_NOREDRAW;
+        if (batchCount > 0) {
+            HDWP dwp = BeginDeferWindowPos(batchCount);
+            if (dwp && showOverlay) {
+                dwp = DeferWindowPos(dwp, splitOverlay_->hwnd, HWND_TOP, 0, 0, 0, 0, kShowOverlayFlags);
+            }
+            for (int i = 0; dwp && i < hideCount; ++i) {
+                dwp = DeferWindowPos(dwp, toHide[i], nullptr, 0, 0, 0, 0, kHideFlags);
+            }
+            if (!dwp || !EndDeferWindowPos(dwp)) {
+                if (showOverlay) {
+                    SetWindowPos(splitOverlay_->hwnd, HWND_TOP, 0, 0, 0, 0, kShowOverlayFlags);
+                }
+                for (int i = 0; i < hideCount; ++i) {
+                    SetWindowPos(toHide[i], nullptr, 0, 0, 0, 0, kHideFlags);
+                }
+            }
+        }
+        return;
+    }
+
+    // Fallback when DirectComposition/DXGI is unavailable: cover the parent surface and hide children.
+    splitOverlayActive_ = false;
     presentMainFrameUnclipped(client);
     ValidateRect(window_, nullptr);
-    // Win32/DWM: Wait for DWM to latch the newly painted parent GDI redirection bitmap before
-    // removing the child DXGI Flip-Model visuals, preventing a 1-frame black hole on first drag.
     DwmFlush();
 
     HWND toHide[2]{};
@@ -5786,24 +6293,109 @@ void Application::revealWorkspacePanesAtomically(bool wantPreview, bool wantEdit
 void Application::endSplitDragCompositing(bool restoreVisibility) {
     if (!splitDragCompositing_) return;
     const bool restoreFocus = splitDragRestoreFocus_;
+    const bool hadOverlay = splitOverlayActive_;
     splitDragRestoreFocus_ = false;
+    splitOverlayDirty_ = false;
 
     if (!window_ || !IsWindow(window_) || !restoreVisibility || settingsPageVisible_ || pageAnimActive_) {
         splitDragCompositing_ = false;
+        teardownSplitDragOverlay(false);
         pageChildScratchBuf_.reset();
         return;
     }
 
     const bool windowDrawable = IsWindowVisible(window_) && !IsIconic(window_);
+    const bool wantEditor = (settings_.viewMode != ViewMode::Preview) && editor_ && IsWindow(editor_);
+    const bool wantPreview = (settings_.viewMode != ViewMode::Editor) && preview_ && IsWindow(preview_);
+
+    if (hadOverlay && splitOverlay_ && splitOverlay_->hwnd && IsWindow(splitOverlay_->hwnd)) {
+        // 1. Paint the settled parent frame (final divider, header, scrollbars) underneath the
+        //    still-visible DirectComposition overlay so hiding the overlay reveals zero stale pixels.
+        splitDragCompositing_ = false;
+        splitOverlayActive_ = false;
+        RECT client{};
+        if (windowDrawable && !inMainPaint_ && GetClientRect(window_, &client) &&
+            client.right > 0 && client.bottom > 0) {
+            presentMainFrameUnclipped(client);
+            ValidateRect(window_, nullptr);
+        }
+
+        // 2. Pre-resize and pre-present hidden child DXGI SwapChains before atomic reveal.
+        const bool previewHidden = wantPreview && (GetWindowLongPtrW(preview_, GWL_STYLE) & WS_VISIBLE) == 0;
+        const bool editorHidden = wantEditor && (GetWindowLongPtrW(editor_, GWL_STYLE) & WS_VISIBLE) == 0;
+        bool previewPrepared = false;
+        bool editorPrepared = false;
+        if (windowDrawable) {
+            if (previewHidden) previewPrepared = preparePaneForReveal(preview_, true);
+            if (editorHidden) editorPrepared = preparePaneForReveal(editor_, false);
+            DwmFlush();
+        }
+
+        // 3. Atomically show child panes AND hide the split-drag overlay in a single DeferWindowPos commit.
+        HWND toShow[2]{};
+        int showCount = 0;
+        if (previewHidden) toShow[showCount++] = preview_;
+        if (editorHidden) toShow[showCount++] = editor_;
+        const bool hideOverlay = (GetWindowLongPtrW(splitOverlay_->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+        const int batchCount = showCount + (hideOverlay ? 1 : 0);
+        constexpr UINT kShowFlags = SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+        constexpr UINT kHideFlags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+        if (batchCount > 0) {
+            HDWP dwp = BeginDeferWindowPos(batchCount);
+            for (int i = 0; dwp && i < showCount; ++i) {
+                dwp = DeferWindowPos(dwp, toShow[i], nullptr, 0, 0, 0, 0, kShowFlags);
+            }
+            if (dwp && hideOverlay) {
+                dwp = DeferWindowPos(dwp, splitOverlay_->hwnd, nullptr, 0, 0, 0, 0, kHideFlags);
+            }
+            if (!dwp || !EndDeferWindowPos(dwp)) {
+                for (int i = 0; i < showCount; ++i) {
+                    SetWindowPos(toShow[i], nullptr, 0, 0, 0, 0, kShowFlags);
+                }
+                if (hideOverlay) {
+                    SetWindowPos(splitOverlay_->hwnd, nullptr, 0, 0, 0, 0, kHideFlags);
+                }
+            }
+        }
+
+        if (windowDrawable) {
+            if (wantPreview) {
+                if (previewPrepared) {
+                    previewView_.prepareForReveal();
+                } else if (!paintAndVerifyPane(preview_, true)) {
+                    InvalidateRect(preview_, nullptr, FALSE);
+                }
+            }
+            if (wantEditor) {
+                if (editorPrepared) {
+                    sciSend(SCI_WIN_PREPARE_REVEAL, 0, 0);
+                    if ((GetWindowLongPtrW(editor_, GWL_STYLE) & WS_HSCROLL) != 0) {
+                        RedrawWindow(editor_, nullptr, nullptr, RDW_FRAME | RDW_UPDATENOW);
+                    }
+                } else if (!paintAndVerifyPane(editor_, false)) {
+                    InvalidateRect(editor_, nullptr, FALSE);
+                }
+            }
+        }
+        if (restoreFocus && wantEditor && GetActiveWindow() == window_ && GetFocus() != editor_) {
+            SetFocus(editor_);
+        }
+
+        teardownSplitDragOverlay(false);
+        pageChildScratchBuf_.reset();
+        return;
+    }
+
     if (windowDrawable && !inMainPaint_ && GetUpdateRect(window_, nullptr, FALSE) != FALSE) {
         UpdateWindow(window_);
     }
 
-    const bool wantEditor = (settings_.viewMode != ViewMode::Preview) && editor_ && IsWindow(editor_);
-    const bool wantPreview = (settings_.viewMode != ViewMode::Editor) && preview_ && IsWindow(preview_);
     revealWorkspacePanesAtomically(wantPreview, wantEditor, restoreFocus);
 
     splitDragCompositing_ = false;
+    splitOverlayActive_ = false;
     pageChildScratchBuf_.reset();
 
     if (workspaceCardRect_.right > workspaceCardRect_.left &&
@@ -5830,8 +6422,9 @@ void Application::paintCompositedWorkspacePanes(HDC dc, const RECT& dirty) {
         return RECT{0, 0, 0, 0};
     };
 
+    const bool needOpaqueAlpha = acrylicBackdrop_ || splitOverlayActive_;
     auto makeClippedOpaque = [&](const RECT& r) {
-        if (!acrylicBackdrop_) return;
+        if (!needOpaqueAlpha) return;
         RECT inter{};
         if (IntersectRect(&inter, &r, &dirty)) {
             mainBuffer_.makeRectOpaque(inter);
@@ -5847,7 +6440,7 @@ void Application::paintCompositedWorkspacePanes(HDC dc, const RECT& dirty) {
             }
             const int pw = static_cast<int>(pr.right - pr.left);
             const int ph = static_cast<int>(pr.bottom - pr.top);
-            previewView_.renderToDc(dc, pr.left, pr.top, pw, ph, acrylicBackdrop_);
+            previewView_.renderToDc(dc, pr.left, pr.top, pw, ph, needOpaqueAlpha);
             makeClippedOpaque(pr);
             blittedAny = true;
         }
@@ -6095,9 +6688,20 @@ void Application::layoutWorkspacePanes(bool invalidateOnlyWorkspace) {
             return;
         }
         if (splitDragCompositing_) {
-            InvalidateRect(window_, &workspaceCardRect_, FALSE);
-            if (!inVsyncStep_) {
-                UpdateWindow(window_);
+            if (splitOverlayActive_) {
+                splitOverlayDirty_ = true;
+                if (!inVsyncStep_ && window_ && IsWindowVisible(window_) && !IsIconic(window_)) {
+                    RECT cli{};
+                    if (GetClientRect(window_, &cli) && cli.right > 0 && cli.bottom > 0) {
+                        splitOverlayDirty_ = false;
+                        renderAndPresentSplitDragOverlay(cli);
+                    }
+                }
+            } else {
+                InvalidateRect(window_, &workspaceCardRect_, FALSE);
+                if (!inVsyncStep_) {
+                    UpdateWindow(window_);
+                }
             }
         } else if (oldDividerRect.right > oldDividerRect.left && splitDividerRect_.right > splitDividerRect_.left) {
             const int margin = px::dpiScale(20, dpi);
@@ -10410,6 +11014,8 @@ void Application::applyPaneScrollRatio(ScrollPane pane, double ratio, bool allow
     bool scrollEditor = false;
     bool scrollPreview = false;
 
+    claimScrollSyncLeader(pane);
+
     const bool prevSyncing = syncingScroll_;
     syncingScroll_ = true;
     if (pane == ScrollPane::Editor && showEditor) {
@@ -10422,16 +11028,30 @@ void Application::applyPaneScrollRatio(ScrollPane pane, double ratio, bool allow
             sciSend(SCI_SETVSCROLLPIXELPOS, 0, 0);
         }
         scrollEditor = true;
+        const size_t docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+        if (shouldUseWindowedSyntax(docLen)) {
+            restyleEditor();
+        }
         if (showPreview && settings_.syncScroll) {
             syncPreviewToEditor(false);
+            scheduleWindowedPreviewRecenterIfNeeded(editorTopDocLine());
             scrollPreview = true;
         }
     } else if (pane == ScrollPane::Preview && showPreview) {
-        previewView_.setScrollRatio(clamped, false);
-        scrollPreview = true;
-        if (showEditor && settings_.syncScroll) {
-            syncEditorToPreview();
-            scrollEditor = true;
+        if (previewWindowActive_ && settings_.viewMode == ViewMode::Preview && editor_) {
+            const double targetLine = clamped * static_cast<double>(std::max(1, previewWindowTotalLines_ - 1));
+            const int edTargetPx = editorScrollPxForDocLine(targetLine);
+            sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(edTargetPx), 0);
+            syncPreviewToEditor(false);
+            scheduleWindowedPreviewRecenterIfNeeded(targetLine);
+            scrollPreview = true;
+        } else {
+            previewView_.setScrollRatio(clamped, false);
+            scrollPreview = true;
+            if (showEditor && settings_.syncScroll) {
+                syncEditorToPreview();
+                scrollEditor = true;
+            }
         }
     }
     if (allowUpdateWindow) {
@@ -10881,25 +11501,16 @@ void Application::bindTabToEditor(int index) {
     InvalidateRect(editor_, nullptr, FALSE);
 
     if (preview_) {
-        if (window_) KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
+        if (window_) {
+            KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
+            KillTimer(window_, TIMER_WINDOWED_PREVIEW_SLIDE);
+        }
+        resetLargeDocPreviewWindow();
         if (settings_.viewMode == ViewMode::Editor) {
             previewPendingSync_ = true;
         } else {
-            previewPendingSync_ = false;
-            previewView_.setFonts(resolvedFonts_);
-            previewView_.setFontSizePt(settings_.fontSizePt);
-            std::string_view mdView = (tab.sciDoc != 0) ? activeEditorView() : std::string_view(tab.document.utf8);
-            if (mdView.empty() && editor_ && sciSend(SCI_GETTEXTLENGTH, 0, 0) > 0) {
-                readEditor();
-                mdView = tab.document.utf8;
-            }
-            previewView_.setMarkdown(mdView);
-            if (tab.sciDoc != 0 && !tab.document.utf8.empty()) {
-                std::string().swap(tab.document.utf8);
-            }
-            if (settings_.syncScroll) {
-                syncPreviewToEditor(false);
-            } else {
+            refreshPreview();
+            if (!settings_.syncScroll && !previewWindowActive_) {
                 previewView_.setScrollRatio(tab.previewScrollRatio, false);
             }
         }
@@ -11561,9 +12172,13 @@ bool Application::closeTab(int index) {
         }
         TabState& closing = tabs_[static_cast<size_t>(idx)];
         const bool needBodySnapshot = closing.path.empty() || closing.dirty;
+        constexpr size_t kMaxClosedTabUtf8Bytes = 4u * 1024u * 1024u;
+        const size_t approxDocBytes = (idx == activeTab_ && editor_)
+            ? static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0))
+            : std::max(closing.approxBytes, closing.document.utf8.size());
         bool hasBodyText = false;
         std::string transientSnapshot;
-        if (needBodySnapshot) {
+        if (needBodySnapshot && approxDocBytes <= kMaxClosedTabUtf8Bytes) {
             if (idx == activeTab_ && closing.sciDoc != 0 && editor_) {
                 const std::string_view sv = activeEditorView();
                 if (!sv.empty()) {
@@ -11610,7 +12225,6 @@ bool Application::closeTab(int index) {
             while (closedTabs_.size() > kMaxClosedTabHistory) {
                 closedTabs_.pop_front();
             }
-            constexpr size_t kMaxClosedTabUtf8Bytes = 4u * 1024u * 1024u;
             size_t totalClosedBytes = 0;
             for (const auto& item : closedTabs_) {
                 totalClosedBytes += item.document.utf8.size();
@@ -12024,13 +12638,22 @@ void Application::setContent(std::string_view content, bool reusablePlaceholder)
 void Application::setEditorText(std::string_view textValue) {
     previewParseGen_.fetch_add(1, std::memory_order_acq_rel);
     invalidateAppliedStyles();
+    styledWindowStartLine_ = 0;
+    styledWindowEndLine_ = 0;
+    styledWindowTabId_ = 0;
+    resetLargeDocPreviewWindow();
+    // Perf: Suspend undo recording and pre-allocate Scintilla's gap buffer before loading
+    // large files so 20 MiB–100 MiB+ loads avoid repeated reallocations and undo-history bloat.
+    sciSend(SCI_SETUNDOCOLLECTION, 0, 0);
     sciSend(SCI_CLEARALL, 0, 0);
     if (!textValue.empty()) {
+        sciSend(SCI_ALLOCATE, static_cast<WPARAM>(textValue.size()), 0);
         sciSend(SCI_ADDTEXT, static_cast<WPARAM>(textValue.size()),
                 reinterpret_cast<LPARAM>(textValue.data()));
         sciSend(SCI_GOTOPOS, 0, 0);
     }
     sciSend(SCI_EMPTYUNDOBUFFER, 0, 0);
+    sciSend(SCI_SETUNDOCOLLECTION, 1, 0);
     sciSend(SCI_SETSAVEPOINT, 0, 0);
 }
 
@@ -12192,6 +12815,7 @@ void Application::trimMemory(TrimLevel level) {
         if (window_ && IsWindow(window_)) {
             KillTimer(window_, TIMER_PANE_REVEAL);
             KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
+            KillTimer(window_, TIMER_WINDOWED_PREVIEW_SLIDE);
             KillTimer(window_, TIMER_RESTYLE_DEBOUNCE);
             KillTimer(window_, TIMER_IDLE_TRIM);
         }
@@ -12208,6 +12832,9 @@ void Application::trimMemory(TrimLevel level) {
         fontPreviewSurface_.reset();
         pageEditSnapValid_ = false;
         pageSettingsSnapValid_ = false;
+        if (!splitDragCompositing_ && splitOverlay_) {
+            splitOverlay_->discardDeviceResources();
+        }
         previewView_.releaseTransientBuffers(true, true);
         setEditorHiddenCacheState(true);
         trimSystemFontCache();
@@ -12369,20 +12996,140 @@ void Application::invalidateAppliedStyles() {
     appliedEditorStyles_.clear();
 }
 
+std::string Application::readEditorByteRange(size_t byteStart, size_t byteEnd) const {
+    if (!editor_ || byteEnd <= byteStart) return {};
+    const auto docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+    const size_t s = std::min(byteStart, docLen);
+    const size_t e = std::min(byteEnd, docLen);
+    if (e <= s) return {};
+    const size_t len = e - s;
+    std::string out(len + 1u, '\0');
+    Sci_TextRangeFull tr{};
+    tr.chrg.cpMin = static_cast<Sci_Position>(s);
+    tr.chrg.cpMax = static_cast<Sci_Position>(e);
+    tr.lpstrText = out.data();
+    const auto copied = static_cast<size_t>(std::max<LRESULT>(0,
+        sciSend(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&tr))));
+    out.resize(std::min(len, copied));
+    return out;
+}
+
+std::string Application::readEditorLineText(int zeroBasedLine) const {
+    if (!editor_ || zeroBasedLine < 0) return {};
+    const auto totalLines = static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0));
+    if (zeroBasedLine >= totalLines) return {};
+    const auto lineStart = static_cast<size_t>(std::max<LRESULT>(0,
+        sciSend(SCI_POSITIONFROMLINE, static_cast<WPARAM>(zeroBasedLine), 0)));
+    const auto lineEnd = static_cast<size_t>(std::max<LRESULT>(0,
+        sciSend(SCI_GETLINEENDPOSITION, static_cast<WPARAM>(zeroBasedLine), 0)));
+    if (lineEnd <= lineStart) return {};
+    // Cap line probes used for fence/heading boundary checks so a 50 MiB single line never allocates 50 MiB.
+    const size_t cappedEnd = std::min(lineEnd, lineStart + 512u);
+    return readEditorByteRange(lineStart, cappedEnd);
+}
+
+void Application::resetLargeDocPreviewWindow() {
+    if (window_) KillTimer(window_, TIMER_WINDOWED_PREVIEW_SLIDE);
+    previewWindowActive_ = false;
+    previewWindowStartLine_ = 0;
+    previewWindowEndLine_ = 0;
+    previewWindowTotalLines_ = 1;
+    previewWindowTabId_ = 0;
+    previewWindowTruncTop_ = false;
+    previewWindowTruncBot_ = false;
+}
+
+void Application::maybeNotifyLargeFileProtection(TabState& tab, size_t docBytes) {
+    if (tab.largeFileNotified || !shouldUseWindowedPreview(docBytes)) return;
+    tab.largeFileNotified = true;
+    const double mb = static_cast<double>(docBytes) / (1024.0 * 1024.0);
+    wchar_t sizeBuf[32]{};
+    std::swprintf(sizeBuf, std::size(sizeBuf), L"%.1f MB", mb);
+    const std::wstring msg = isEnglishUi()
+        ? (L"Large file protection (" + std::wstring(sizeBuf) + L"): windowed preview & on-demand highlighting")
+        : (L"\u5DF2\u5F00\u542F\u5927\u6587\u4EF6\u4FDD\u62A4\uFF08" + std::wstring(sizeBuf) +
+           L"\uFF09\uFF1A\u5206\u6BB5\u9884\u89C8\u4E0E\u6309\u9700\u8BED\u6CD5\u9AD8\u4EAE");
+    showToast(msg, 3600);
+}
+
 void Application::restyleEditor(const std::vector<unsigned char>* precomputedStyles) {
     restylePending_ = false;
     if (window_) KillTimer(window_, TIMER_RESTYLE_DEBOUNCE);
     TabState* tab = activeTabPtr();
     if (!editor_ || !tab) return;
     const auto length = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+    tab->approxBytes = length;
     if (length == 0) {
         styles_.clear();
         appliedEditorStyles_.clear();
         appliedEditorStylesValid_ = true;
+        styledWindowStartLine_ = 0;
+        styledWindowEndLine_ = 0;
+        styledWindowTabId_ = tab->id;
         tab->needsRestyle = false;
         updateLineNumberMargin();
         return;
     }
+
+    // Large/huge file fast path (> 2 MiB): highlight only a bounded UTF-8 window around the
+    // visible viewport using SCI_GETTEXTRANGEFULL (zero gap-buffer move, < 2 ms, < 256 KiB RAM).
+    if (shouldUseWindowedSyntax(length)) {
+        if (!appliedEditorStyles_.empty()) {
+            std::vector<unsigned char>().swap(appliedEditorStyles_);
+        }
+        appliedEditorStylesValid_ = false;
+
+        const int totalLines = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
+        const int firstVis = std::max(0, static_cast<int>(sciSend(SCI_GETFIRSTVISIBLELINE, 0, 0)));
+        const int linesOnScreen = std::max(1, static_cast<int>(sciSend(SCI_LINESONSCREEN, 0, 0)));
+        const int visFirstDoc = std::clamp(
+            static_cast<int>(sciSend(SCI_DOCLINEFROMVISIBLE, static_cast<WPARAM>(firstVis), 0)),
+            0, totalLines - 1);
+        const int visLastDoc = std::clamp(
+            static_cast<int>(sciSend(SCI_DOCLINEFROMVISIBLE, static_cast<WPARAM>(firstVis + linesOnScreen + 1), 0)),
+            visFirstDoc, totalLines - 1);
+
+        const EditorStyleWindow win = computeEditorStyleWindow(
+            totalLines, length, visFirstDoc, visLastDoc,
+            [this](int line) -> size_t {
+                return static_cast<size_t>(std::max<LRESULT>(0,
+                    sciSend(SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0)));
+            });
+
+        if (win.byteEnd > win.byteStart) {
+            std::string slice = readEditorByteRange(win.byteStart, win.byteEnd);
+            size_t relStart = 0;
+            size_t relEnd = slice.size();
+            if (win.partialLine) {
+                clampUtf8ByteRange(slice, relStart, relEnd);
+            }
+            const std::string_view safeView = (relEnd > relStart)
+                ? std::string_view(slice.data() + relStart, relEnd - relStart)
+                : std::string_view{};
+            if (!safeView.empty()) {
+                highlightInto(safeView, styles_);
+                if (styles_.size() == safeView.size()) {
+                    sciSend(SCI_STARTSTYLING, static_cast<WPARAM>(win.byteStart + relStart), 0);
+                    sciSend(SCI_SETSTYLINGEX, static_cast<WPARAM>(styles_.size()),
+                        reinterpret_cast<LPARAM>(styles_.data()));
+                }
+            }
+        }
+        if (styles_.capacity() > 512u * 1024u) {
+            styles_.clear();
+            styles_.shrink_to_fit();
+        }
+        styledWindowStartLine_ = win.startLine;
+        styledWindowEndLine_ = win.endLine;
+        styledWindowTabId_ = tab->id;
+        tab->needsRestyle = false;
+        updateLineNumberMargin();
+        return;
+    }
+
+    styledWindowStartLine_ = 0;
+    styledWindowEndLine_ = 0;
+    styledWindowTabId_ = 0;
 
     const unsigned char* targetStyles = nullptr;
     if (precomputedStyles && precomputedStyles->size() == length) {
@@ -12439,7 +13186,10 @@ void Application::restyleEditor(const std::vector<unsigned char>* precomputedSty
 }
 
 void Application::refreshPreview() {
-    if (window_) KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
+    if (window_) {
+        KillTimer(window_, TIMER_PREVIEW_DEBOUNCE);
+        KillTimer(window_, TIMER_WINDOWED_PREVIEW_SLIDE);
+    }
     previewParseGen_.fetch_add(1, std::memory_order_acq_rel);
     TabState* tab = activeTabPtr();
     if (!preview_ || !tab) {
@@ -12453,8 +13203,33 @@ void Application::refreshPreview() {
     previewPendingSync_ = false;
     previewView_.setFonts(resolvedFonts_);
     previewView_.setFontSizePt(settings_.fontSizePt);
+
+    const size_t docLen = editor_
+        ? static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0))
+        : tab->document.utf8.size();
+    tab->approxBytes = docLen;
+
+    // Tier 3 (> 8 MiB): Always use bounded, fence-safe windowed async preview so 20–100+ MiB
+    // files render in milliseconds without freezing the UI thread or exploding memory.
+    if (editor_ && shouldUseWindowedPreview(docLen)) {
+        maybeNotifyLargeFileProtection(*tab, docLen);
+        enqueueWindowedPreviewParse(tab->id, editorTopDocLine());
+        return;
+    }
+
+    resetLargeDocPreviewWindow();
+
+    // Tier 2 (2–8 MiB): Parse asynchronously off the UI thread so open/tab-switch stays responsive.
+    if (editor_ && shouldForceAsyncPreview(docLen)) {
+        std::string_view mdView = activeEditorView();
+        if (!mdView.empty()) {
+            enqueueAsyncPreviewParse(tab->id, mdView, hashMarkdownUtf8(mdView));
+            return;
+        }
+    }
+
     std::string_view mdView = activeEditorView();
-    if (mdView.empty() && editor_ && sciSend(SCI_GETTEXTLENGTH, 0, 0) > 0) {
+    if (mdView.empty() && editor_ && docLen > 0) {
         readEditor();
         mdView = tab->document.utf8;
     }
@@ -12475,6 +13250,130 @@ void Application::refreshPreview() {
     }
 }
 
+void Application::enqueueWindowedPreviewParse(uint64_t tabId, double anchorDocLine) {
+    if (!window_ || !editor_ || shutdownRequested_.load(std::memory_order_acquire)) return;
+    const size_t docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+    const int totalLines = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
+    const int anchor = std::clamp(static_cast<int>(std::floor(anchorDocLine)), 0, totalLines - 1);
+
+    const PreviewWindowSlice sliceMeta = computePreviewWindowSlice(
+        totalLines,
+        docLen,
+        anchor,
+        [this](int line) -> size_t {
+            return static_cast<size_t>(std::max<LRESULT>(0,
+                sciSend(SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0)));
+        },
+        [this](int line) -> std::string {
+            return readEditorLineText(line);
+        });
+
+    std::string sliceText = readEditorByteRange(sliceMeta.byteStart, sliceMeta.byteEnd);
+    if (sliceMeta.partialLine && !sliceText.empty()) {
+        size_t s = 0;
+        size_t e = sliceText.size();
+        clampUtf8ByteRange(sliceText, s, e);
+        if (s > 0 || e < sliceText.size()) {
+            sliceText = sliceText.substr(s, e - s);
+        }
+    }
+
+    const uint64_t gen = previewParseGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    PreviewParseJob job{};
+    job.gen = gen;
+    job.tabId = tabId;
+    job.len = sliceText.size();
+    job.hash = hashMarkdownUtf8(sliceText);
+    job.englishUi = isEnglishUi();
+    job.isWindowed = true;
+    job.windowStartLine = sliceMeta.startLine;
+    job.windowEndLine = sliceMeta.endLine;
+    job.windowTotalLines = sliceMeta.totalLines;
+    job.windowTruncTop = sliceMeta.truncatedTop;
+    job.windowTruncBot = sliceMeta.truncatedBottom;
+    job.utf8 = std::move(sliceText);
+
+    {
+        std::lock_guard<std::mutex> lock(previewParseMutex_);
+        if (!previewParseThread_.joinable() && !previewParseStopping_) {
+            previewParseThread_ = std::thread([this]() {
+                for (;;) {
+                    PreviewParseJob cur{};
+                    {
+                        std::unique_lock<std::mutex> lk(previewParseMutex_);
+                        previewParseCv_.wait(lk, [this]() {
+                            return previewParseStopping_ || pendingPreviewJob_.has_value();
+                        });
+                        if (previewParseStopping_) return;
+                        cur = std::move(*pendingPreviewJob_);
+                        pendingPreviewJob_.reset();
+                    }
+                    if (cur.gen != previewParseGen_.load(std::memory_order_acquire) ||
+                        shutdownRequested_.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    ParsedMarkdownDoc parsedDoc = parseMarkdownDocument(cur.utf8, cur.englishUi);
+                    if (cur.gen != previewParseGen_.load(std::memory_order_acquire) ||
+                        shutdownRequested_.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    bool shouldPost = false;
+                    {
+                        std::lock_guard<std::mutex> lk(previewParseMutex_);
+                        if (!previewParseStopping_ &&
+                            cur.gen == previewParseGen_.load(std::memory_order_acquire)) {
+                            PreviewParseResult res{};
+                            res.gen = cur.gen;
+                            res.tabId = cur.tabId;
+                            res.len = cur.len;
+                            res.hash = cur.hash;
+                            res.englishUi = cur.englishUi;
+                            res.isWindowed = cur.isWindowed;
+                            res.windowStartLine = cur.windowStartLine;
+                            res.windowEndLine = cur.windowEndLine;
+                            res.windowTotalLines = cur.windowTotalLines;
+                            res.windowTruncTop = cur.windowTruncTop;
+                            res.windowTruncBot = cur.windowTruncBot;
+                            if (cur.isWindowed) {
+                                res.sliceUtf8 = std::move(cur.utf8);
+                            }
+                            res.parsed = std::move(parsedDoc);
+                            completedPreviewResult_ = std::move(res);
+                            shouldPost = true;
+                        }
+                    }
+                    if (shouldPost && window_ && !windowClosing_) {
+                        PostMessageW(window_, WM_APP_PREVIEW_PARSED, 0, 0);
+                    }
+                }
+            });
+        }
+        pendingPreviewJob_ = std::move(job);
+    }
+    previewParseCv_.notify_one();
+}
+
+void Application::scheduleWindowedPreviewRecenterIfNeeded(double curTopDocLine) {
+    if (!window_ || !editor_ || !preview_ || settingsPageVisible_ || settings_.viewMode == ViewMode::Editor) {
+        return;
+    }
+    const size_t docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+    if (!shouldUseWindowedPreview(docLen)) return;
+    const TabState* tab = activeTabPtr();
+    if (!tab) return;
+    const int totalLines = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
+    const bool needsSlide = !previewWindowActive_ ||
+        previewWindowTabId_ != tab->id ||
+        previewWindowNeedsRecenter(curTopDocLine, previewWindowStartLine_, previewWindowEndLine_, totalLines);
+    if (!needsSlide) return;
+
+    // If scrolled completely outside the rendered slice, slide promptly; otherwise debounce smoothly.
+    const bool outOfBounds = !previewWindowActive_ ||
+        curTopDocLine < static_cast<double>(previewWindowStartLine_) ||
+        curTopDocLine >= static_cast<double>(previewWindowEndLine_);
+    SetTimer(window_, TIMER_WINDOWED_PREVIEW_SLIDE, outOfBounds ? 45u : 130u, nullptr);
+}
+
 void Application::enqueueAsyncPreviewParse(uint64_t tabId, std::string_view mdView, uint64_t mdHash) {
     if (!window_ || shutdownRequested_.load(std::memory_order_acquire)) return;
     const uint64_t gen = previewParseGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -12484,6 +13383,7 @@ void Application::enqueueAsyncPreviewParse(uint64_t tabId, std::string_view mdVi
     job.len = mdView.size();
     job.hash = mdHash;
     job.englishUi = isEnglishUi();
+    job.isWindowed = false;
     job.utf8.assign(mdView.data(), mdView.size());
 
     {
@@ -12521,6 +13421,15 @@ void Application::enqueueAsyncPreviewParse(uint64_t tabId, std::string_view mdVi
                             res.len = cur.len;
                             res.hash = cur.hash;
                             res.englishUi = cur.englishUi;
+                            res.isWindowed = cur.isWindowed;
+                            res.windowStartLine = cur.windowStartLine;
+                            res.windowEndLine = cur.windowEndLine;
+                            res.windowTotalLines = cur.windowTotalLines;
+                            res.windowTruncTop = cur.windowTruncTop;
+                            res.windowTruncBot = cur.windowTruncBot;
+                            if (cur.isWindowed) {
+                                res.sliceUtf8 = std::move(cur.utf8);
+                            }
                             res.parsed = std::move(parsedDoc);
                             completedPreviewResult_ = std::move(res);
                             shouldPost = true;
@@ -12554,6 +13463,36 @@ void Application::handleAsyncPreviewParsed() {
     if (res->gen != previewParseGen_.load(std::memory_order_acquire)) return;
     if (res->englishUi != isEnglishUi()) return;
 
+    previewView_.setFonts(resolvedFonts_);
+    previewView_.setFontSizePt(settings_.fontSizePt);
+
+    if (res->isWindowed) {
+        previewWindowActive_ = true;
+        previewWindowStartLine_ = res->windowStartLine;
+        previewWindowEndLine_ = res->windowEndLine;
+        previewWindowTotalLines_ = std::max(1, res->windowTotalLines);
+        previewWindowTabId_ = res->tabId;
+        previewWindowTruncTop_ = res->windowTruncTop;
+        previewWindowTruncBot_ = res->windowTruncBot;
+
+        LARGE_INTEGER rebuildT0{}, rebuildT1{}, rebuildFreq{};
+        QueryPerformanceFrequency(&rebuildFreq);
+        QueryPerformanceCounter(&rebuildT0);
+        previewView_.setParsedMarkdown(res->sliceUtf8, std::move(res->parsed));
+        QueryPerformanceCounter(&rebuildT1);
+        if (rebuildFreq.QuadPart > 0) {
+            lastPreviewRebuildMs_ = static_cast<double>(rebuildT1.QuadPart - rebuildT0.QuadPart) * 1000.0 /
+                static_cast<double>(rebuildFreq.QuadPart);
+        }
+        if (settings_.syncScroll) {
+            syncPreviewToEditor(false);
+        }
+        updateWorkspaceScrollbars(false);
+        return;
+    }
+
+    resetLargeDocPreviewWindow();
+
     std::string_view mdView = activeEditorView();
     if (mdView.empty() && editor_ && sciSend(SCI_GETTEXTLENGTH, 0, 0) > 0) {
         readEditor();
@@ -12563,8 +13502,6 @@ void Application::handleAsyncPreviewParsed() {
         return;
     }
 
-    previewView_.setFonts(resolvedFonts_);
-    previewView_.setFontSizePt(settings_.fontSizePt);
     LARGE_INTEGER rebuildT0{}, rebuildT1{}, rebuildFreq{};
     QueryPerformanceFrequency(&rebuildFreq);
     QueryPerformanceCounter(&rebuildT0);
@@ -12578,8 +13515,9 @@ void Application::handleAsyncPreviewParsed() {
             static_cast<double>(rebuildFreq.QuadPart);
     }
     if (settings_.syncScroll) {
-        syncPreviewToEditor();
+        syncPreviewToEditor(false);
     }
+    updateWorkspaceScrollbars(false);
 }
 
 void Application::stopPreviewParseWorker() {
@@ -12597,7 +13535,7 @@ void Application::stopPreviewParseWorker() {
 }
 
 // Perf: Scale typing-to-preview debounce from both document byte size and last measured
-// Markdown rebuild duration (capped at 400 ms) to keep typing latency smooth on large files.
+// Markdown rebuild duration to keep typing latency smooth from small notes up to 100 MiB+ files.
 void Application::schedulePreviewRefresh() {
     previewPendingSync_ = true;
     if (!window_ || !preview_) return;
@@ -12609,9 +13547,7 @@ void Application::schedulePreviewRefresh() {
     const size_t bytes = editor_
         ? static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0))
         : (tab ? tab->document.utf8.size() : 0);
-    const UINT sizeDelayMs = (bytes <= 2048u) ? 25u : ((bytes <= 16384u) ? 60u : 110u);
-    const UINT adaptiveDelayMs = static_cast<UINT>(std::clamp(lastPreviewRebuildMs_ * 2.0, 0.0, 400.0));
-    const UINT delayMs = std::max(sizeDelayMs, adaptiveDelayMs);
+    const UINT delayMs = computePreviewDebounceMs(bytes, lastPreviewRebuildMs_, shouldUseWindowedPreview(bytes));
     SetTimer(window_, TIMER_PREVIEW_DEBOUNCE, delayMs, nullptr);
 }
 
@@ -13714,9 +14650,12 @@ void Application::captureChildIntoDc(HWND child, HDC refDc, HDC targetDc, const 
     SetBkColor(scratchDc, prevBk);
 
     if (child == editor_) {
-        const int savedDc = SaveDC(scratchDc);
-        SendMessageW(child, WM_PRINT, reinterpret_cast<WPARAM>(scratchDc), PRF_NONCLIENT);
-        if (savedDc != 0) RestoreDC(scratchDc, savedDc);
+        const LONG_PTR style = GetWindowLongPtrW(child, GWL_STYLE);
+        if ((style & (WS_HSCROLL | WS_VSCROLL | WS_BORDER)) != 0) {
+            const int savedDc = SaveDC(scratchDc);
+            SendMessageW(child, WM_PRINT, reinterpret_cast<WPARAM>(scratchDc), PRF_NONCLIENT);
+            if (savedDc != 0) RestoreDC(scratchDc, savedDc);
+        }
     }
     SendMessageW(child, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(scratchDc), PRF_CLIENT);
 
@@ -15684,7 +16623,16 @@ bool Application::openFile(const std::wstring& selectedPath, bool* switchedExist
 
     Document data;
     std::wstring error;
-    if (!readDocument(selectedPath, data, error)) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    const bool largeRead = GetFileAttributesExW(selectedPath.c_str(), GetFileExInfoStandard, &fad) &&
+        ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow)) >
+            kWindowedPreviewThresholdBytes;
+    HCURSOR prevCursor = largeRead ? SetCursor(LoadCursorW(nullptr, IDC_WAIT)) : nullptr;
+    const bool readOk = readDocument(selectedPath, data, error);
+    if (largeRead) {
+        SetCursor(prevCursor);
+    }
+    if (!readOk) {
         PixelDialogSpec errSpec{tr(L"\u6253\u5F00\u5931\u8D25", L"Open Failed"), error, px::Icon::Info,
             tr(L"\u77E5\u9053\u4E86", L"OK"), {}, {}, true};
         showPixelDialog(window_, instance_, palette_, errSpec);
@@ -15734,6 +16682,8 @@ bool Application::applyOpenedDocument(
         active->hasSavedTopDocLine = false;
         active->editorXOffset = 0;
         active->previewScrollRatio = 0.0;
+        active->approxBytes = data.utf8.size();
+        active->largeFileNotified = false;
         active->cachedLabel.clear();
         active->cachedDpi = 0;
         tabLabelsDirty_ = true;
@@ -15917,6 +16867,31 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
         }
 
         if (exportAsPdf) {
+            if (shouldUseWindowedPreview(contentView.size())) {
+                const double mb = static_cast<double>(contentView.size()) / (1024.0 * 1024.0);
+                wchar_t sizeBuf[32]{};
+                std::swprintf(sizeBuf, std::size(sizeBuf), L"%.1f MB", mb);
+                const std::wstring body = isEnglishUi()
+                    ? (L"This document is " + std::wstring(sizeBuf) +
+                       L". Exporting a very large Markdown file to PDF may take a long time and consume substantial memory. Continue?")
+                    : (L"\u5F53\u524D\u6587\u6863\u4F53\u79EF\u4E3A " + std::wstring(sizeBuf) +
+                       L"\uFF0C\u5BFC\u51FA\u8D85\u5927 PDF \u53EF\u80FD\u8017\u65F6\u8F83\u957F\u5E76\u5360\u7528\u8F83\u591A\u5185\u5B58\u3002\u662F\u5426\u7EE7\u7EED\uFF1F");
+                PixelDialogSpec warnSpec{
+                    tr(L"\u5BFC\u51FA\u5927\u6587\u4EF6 PDF", L"Export Large PDF"),
+                    body,
+                    px::Icon::Info,
+                    tr(L"\u7EE7\u7EED\u5BFC\u51FA", L"Export"),
+                    {},
+                    tr(L"\u53D6\u6D88", L"Cancel"),
+                    true
+                };
+                if (showPixelDialog(window_, instance_, palette_, warnSpec) != DialogChoice::Primary) {
+                    if (tab->sciDoc != 0 && !tab->document.utf8.empty()) {
+                        std::string().swap(tab->document.utf8);
+                    }
+                    return false;
+                }
+            }
             selectedPath = ensurePdfExtension(std::move(selectedPath));
             PdfExportOptions pdfOpts{};
             pdfOpts.outputPath = selectedPath;
@@ -16785,11 +17760,42 @@ int Application::editorScrollPxForDocLine(double targetDocLine) const {
     return std::clamp(targetPx, 0, maxPx);
 }
 
+void Application::claimScrollSyncLeader(ScrollPane pane) {
+    if (pane == ScrollPane::None) return;
+    scrollSyncLeaderPane_ = static_cast<int>(pane);
+    scrollSyncLeaderQpc_ = qpcNow();
+    if (pane == ScrollPane::Editor) {
+        lastProgrammaticEditorScrollPx_ = -1;
+        needSyncEditorFromPreview_ = false;
+        if (preview_) {
+            previewView_.cancelSmoothScroll();
+        }
+    } else if (pane == ScrollPane::Preview) {
+        needSyncPreviewFromEditor_ = false;
+        if (editor_ && IsWindow(editor_)) {
+            sciSend(SCI_WIN_CANCEL_SMOOTH_SCROLL, 0, 0);
+        }
+        editorSmoothActive_ = false;
+        vsyncClock_.clearActive(kVsyncEditorScroll);
+    }
+}
+
 void Application::syncPreviewToEditor(bool animate) {
     if (!preview_ || !editor_) return;
     const bool prevSyncing = syncingScroll_;
     syncingScroll_ = true;
-    const float targetY = previewView_.scrollYForSourceLine(editorTopDocLine(), editorMaxTopDocLine());
+    float targetY = 0.0f;
+    if (previewWindowActive_ && previewWindowEndLine_ > previewWindowStartLine_) {
+        const double winLines = static_cast<double>(previewWindowEndLine_ - previewWindowStartLine_);
+        const double localLine = std::clamp(
+            editorTopDocLine() - static_cast<double>(previewWindowStartLine_), 0.0, winLines);
+        const double localMaxLine = previewWindowTruncBot_
+            ? winLines
+            : std::max(1.0, std::min(winLines, editorMaxTopDocLine() - static_cast<double>(previewWindowStartLine_)));
+        targetY = previewView_.scrollYForSourceLine(localLine, localMaxLine);
+    } else {
+        targetY = previewView_.scrollYForSourceLine(editorTopDocLine(), editorMaxTopDocLine());
+    }
     previewView_.setScrollYPx(targetY, animate);
     syncingScroll_ = prevSyncing;
     if (!animate && !inVsyncStep_) {
@@ -16801,11 +17807,30 @@ void Application::syncEditorToPreview() {
     if (!preview_ || !editor_) return;
     const bool prevSyncing = syncingScroll_;
     syncingScroll_ = true;
-    const double targetDocLine = previewView_.sourceLineForScrollY(previewView_.scrollYPx(), editorMaxTopDocLine());
+    double targetDocLine = 0.0;
+    if (previewWindowActive_ && previewWindowEndLine_ > previewWindowStartLine_) {
+        const double winLines = static_cast<double>(previewWindowEndLine_ - previewWindowStartLine_);
+        const double localMaxLine = previewWindowTruncBot_
+            ? winLines
+            : std::max(1.0, std::min(winLines, editorMaxTopDocLine() - static_cast<double>(previewWindowStartLine_)));
+        targetDocLine = static_cast<double>(previewWindowStartLine_) +
+            previewView_.sourceLineForScrollY(previewView_.scrollYPx(), localMaxLine);
+    } else {
+        targetDocLine = previewView_.sourceLineForScrollY(previewView_.scrollYPx(), editorMaxTopDocLine());
+    }
+    const int beforePx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
     const int targetPx = editorScrollPxForDocLine(targetDocLine);
-    lastProgrammaticEditorScrollPx_ = targetPx;
-    sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(targetPx), 0);
+    if (targetPx != beforePx) {
+        sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(targetPx), 0);
+        const int actualPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+        lastProgrammaticEditorScrollPx_ = (actualPx != beforePx) ? actualPx : -1;
+    } else {
+        lastProgrammaticEditorScrollPx_ = -1;
+    }
     syncingScroll_ = prevSyncing;
+    if (previewWindowActive_) {
+        scheduleWindowedPreviewRecenterIfNeeded(targetDocLine);
+    }
     if (!inVsyncStep_) {
         vsyncClock_.requestOneShot();
     }
@@ -16813,6 +17838,9 @@ void Application::syncEditorToPreview() {
 
 void Application::jumpToSourceLine(int zeroBasedLine) {
     if (!editor_ || zeroBasedLine < 0) return;
+    if (previewWindowActive_ && previewWindowStartLine_ > 0) {
+        zeroBasedLine += previewWindowStartLine_;
+    }
     if (settingsPageVisible_) {
         showPage(false, false);
     }

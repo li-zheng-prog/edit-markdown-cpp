@@ -5,9 +5,9 @@
 // @brief   Runtime dynamic loader for Direct2D, DirectWrite, and D3D11/DXGI APIs.
 // @deps    com_ptr.h, Win32 (<windows.h>, <d2d1_1.h>, <d3d11.h>, <dwrite.h>, <dxgi1_2.h>).
 // @exports createD2D1FactoryDynamic, createDWriteFactoryDynamic, createD3D11DeviceDynamic,
-//          SharedDxDevice, createSharedDxDevice.
+//          createDCompositionDeviceDynamic, SharedDxDevice, createSharedDxDevice.
 // @invariants
-//   - All DirectX DLLs (d2d1.dll, dwrite.dll, d3d11.dll) are loaded strictly from System32
+//   - All DirectX DLLs (d2d1.dll, dwrite.dll, d3d11.dll, dcomp.dll) are loaded strictly from System32
 //     (LOAD_LIBRARY_SEARCH_SYSTEM32) without static import library linkage.
 //   - Initialization is thread-safe via std::call_once; module handles remain resident for process lifetime.
 //   - Output factory/device pointers are always nulled on entry; null out params return E_INVALIDARG.
@@ -67,6 +67,12 @@ HRESULT createD3D11DeviceDynamic(
     ID3D11Device** outDevice,
     D3D_FEATURE_LEVEL* outFeatureLevel,
     ID3D11DeviceContext** outImmediateContext);
+
+// Dynamically resolves and calls DCompositionCreateDevice from System32\dcomp.dll.
+HRESULT createDCompositionDeviceDynamic(
+    IDXGIDevice* dxgiDevice,
+    REFIID riid,
+    void** outDevice);
 
 // Creates a D3D11 (Hardware, falling back to WARP) + IDXGIDevice + ID2D1Device bundle, reusing
 // existingFactory1 when provided or creating a single/multi-threaded ID2D1Factory1 dynamically.

@@ -133,6 +133,7 @@ constexpr unsigned int SCI_WIN_STEP_SMOOTH_SCROLL = WM_APP + 0x205;
 constexpr unsigned int SCI_WIN_PRESENT_NOW = WM_APP + 0x206;
 constexpr unsigned int SCI_WIN_SET_INTERACTIVE_RESIZE = WM_APP + 0x207;
 constexpr unsigned int SCI_WIN_PREPARE_REVEAL = WM_APP + 0x208;
+constexpr unsigned int SCI_WIN_CANCEL_SMOOTH_SCROLL = WM_APP + 0x209;
 constexpr unsigned int WM_APP_EDITOR_SCROLL_WAKE = WM_APP + 21;
 
 constexpr int IndicatorInput = static_cast<int>(Scintilla::IndicatorNumbers::Ime);
@@ -687,6 +688,7 @@ class ScintillaWin :
 	void FineTickerCancel(TickReason reason) override;
 	Sci::Line TargetTopLine() const noexcept override;
 	void CancelSmoothVerticalScroll() noexcept override;
+	void ShiftSmoothVerticalScrollByLines(Sci::Line deltaLines) noexcept override;
 	void SmoothScrollToPixel(Sci::Position targetYPx, bool fastResponse=false) override;
 	void SmoothScrollByDelta(double deltaYPx, bool touchpadLike);
 	double MonitorRefreshHz() noexcept;
@@ -3397,6 +3399,10 @@ sptr_t ScintillaWin::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			return 0;
 #endif
 
+		case SCI_WIN_CANCEL_SMOOTH_SCROLL:
+			CancelSmoothVerticalScroll();
+			return 0;
+
 		case WM_DISPLAYCHANGE:
 			cachedMonitorHz = 0.0;
 			return ::DefWindowProc(MainHWND(), msg, wParam, lParam);
@@ -3761,6 +3767,18 @@ void ScintillaWin::CancelSmoothVerticalScroll() noexcept {
 	if (wasActive && externalScrollPump) {
 		NotifyExternalScrollPump(false);
 	}
+}
+
+void ScintillaWin::ShiftSmoothVerticalScrollByLines(Sci::Line deltaLines) noexcept {
+	if (!smoothScrollActive) {
+		smoothScrollCurrentY = static_cast<double>(CurrentScrollPixelPos());
+		smoothScrollTargetY = smoothScrollCurrentY;
+		return;
+	}
+	const double deltaPx = static_cast<double>(deltaLines) * static_cast<double>(std::max(1, vs.lineHeight));
+	const double maxPx = static_cast<double>(MaxScrollPixelPos());
+	smoothScrollCurrentY = std::clamp(smoothScrollCurrentY + deltaPx, 0.0, maxPx);
+	smoothScrollTargetY = std::clamp(smoothScrollTargetY + deltaPx, 0.0, maxPx);
 }
 
 void ScintillaWin::SmoothScrollToPixel(Sci::Position targetYPx, bool fastResponse) {

@@ -45,6 +45,7 @@
 #include <vector>
 #include "document.h"
 #include "hotkeys.h"
+#include "large_doc.h"
 #include "markdown.h"
 #include "pixel_draw.h"
 #include "preview_view.h"
@@ -103,6 +104,7 @@ private:
         int editorXOffset = 0;           // Saved horizontal pixel scroll offset in Scintilla.
         double previewScrollRatio = 0.0; // Saved normalized [0.0, 1.0] scroll ratio in MarkdownPreview.
         size_t approxBytes = 0;          // Last known UTF-8 byte length for large-doc close compaction.
+        bool largeFileNotified = false;  // True once large-file protection toast was shown for this tab.
         std::wstring cachedLabel;        // Disambiguated display label built by buildTabDisplayLabels().
         int cachedDpi = 0;               // DPI at which cachedLabelW was measured (0 = stale).
         int cachedLabelW = 0;            // Measured label width in physical pixels.
@@ -198,6 +200,8 @@ private:
 
     // Opaque software Direct2D/DirectWrite surface for the Settings -> Font live preview card.
     struct FontPreviewSurface;
+    // Hardware DirectComposition + DXGI Flip-Model overlay presenting atomic split-drag frames.
+    struct SplitDragOverlay;
 
     // Generic clickable control metadata in client physical pixels.
     struct HitItem {
@@ -307,6 +311,8 @@ private:
     bool exportingPdf_ = false;          // Guards against re-entrant dialogs or WM_CLOSE during PDF export.
     bool syncingScroll_ = false;         // Re-entrancy guard breaking editor <-> preview scroll feedback loops.
     int lastProgrammaticEditorScrollPx_ = -1; // Echo-suppression guard for programmatic SCI_SETVSCROLLPIXELPOS.
+    int scrollSyncLeaderPane_ = -1;      // ScrollPane ordinal (-1 None, 0 Editor, 1 Preview) owning active scroll gesture.
+    LONGLONG scrollSyncLeaderQpc_ = 0;   // QPC timestamp of last user scroll input on scrollSyncLeaderPane_.
     bool forwardingWheel_ = false;
     bool acrylicBackdrop_ = false;       // True when Win11 DWM TransientWindow Acrylic + extended glass are active.
     bool backdropSupported_ = false;
@@ -619,7 +625,10 @@ private:
     bool splitHovered_ = false;
     bool draggingSplit_ = false;
     bool splitDragCompositing_ = false;  // True while child panes are hidden and composited directly on the frame.
+    bool splitOverlayActive_ = false;    // True while hardware DirectComposition Flip-Model overlay covers workspaceCardRect_.
+    bool splitOverlayDirty_ = false;
     bool splitInteractiveResizeActive_ = false;
+    std::unique_ptr<SplitDragOverlay> splitOverlay_;
     bool splitDragRestoreFocus_ = false;
     bool splitDragPending_ = false;
     bool windowResizePending_ = false;
@@ -908,6 +917,16 @@ private:
     std::vector<unsigned char> styles_;  // Scratch Scintilla style byte buffer reused across restyles.
     std::vector<unsigned char> appliedEditorStyles_; // Last style bytes known to match Scintilla's buffer.
     bool appliedEditorStylesValid_ = false;
+    int styledWindowStartLine_ = 0;      // Inclusive 0-based styled line range for viewport-windowed large docs.
+    int styledWindowEndLine_ = 0;
+    uint64_t styledWindowTabId_ = 0;
+    bool previewWindowActive_ = false;   // True when huge-file (> 8 MiB) windowed preview protection is active.
+    int previewWindowStartLine_ = 0;     // Inclusive 0-based source line of active preview slice.
+    int previewWindowEndLine_ = 0;       // Exclusive 0-based source line of active preview slice.
+    int previewWindowTotalLines_ = 1;
+    uint64_t previewWindowTabId_ = 0;
+    bool previewWindowTruncTop_ = false;
+    bool previewWindowTruncBot_ = false;
 
     // Single-slot background Markdown parse worker for large live edits.
     struct PreviewParseJob {
@@ -916,6 +935,12 @@ private:
         size_t len = 0;
         uint64_t hash = 0;
         bool englishUi = false;
+        bool isWindowed = false;
+        int windowStartLine = 0;
+        int windowEndLine = 0;
+        int windowTotalLines = 1;
+        bool windowTruncTop = false;
+        bool windowTruncBot = false;
         std::string utf8;
     };
     struct PreviewParseResult {
@@ -924,6 +949,13 @@ private:
         size_t len = 0;
         uint64_t hash = 0;
         bool englishUi = false;
+        bool isWindowed = false;
+        int windowStartLine = 0;
+        int windowEndLine = 0;
+        int windowTotalLines = 1;
+        bool windowTruncTop = false;
+        bool windowTruncBot = false;
+        std::string sliceUtf8;
         ParsedMarkdownDoc parsed;
     };
     std::mutex previewParseMutex_;
@@ -1026,9 +1058,11 @@ private:
     bool needsSplitDragCompositing() const;
     void beginInteractivePaneResize();
     void endInteractivePaneResize();
-    // Hides child panes and composites them directly into the parent frame during live split-drag.
+    // Hides child panes and composites them directly into the parent frame (or hardware DComp overlay) during live split-drag.
     void beginSplitDragCompositing();
     void endSplitDragCompositing(bool restoreVisibility = true);
+    bool renderAndPresentSplitDragOverlay(const RECT& client);
+    void teardownSplitDragOverlay(bool destroyResources = false);
     void revealWorkspacePanesAtomically(bool wantPreview, bool wantEditor, bool restoreEditorFocus);
     void paintCompositedWorkspacePanes(HDC dc, const RECT& dirty);
     void paintMain(HDC dc, const RECT& client, const RECT& dirty);
@@ -1192,6 +1226,12 @@ private:
     void schedulePreviewRefresh();
     void flushPendingPreview();
     void enqueueAsyncPreviewParse(uint64_t tabId, std::string_view mdView, uint64_t mdHash);
+    void enqueueWindowedPreviewParse(uint64_t tabId, double anchorDocLine);
+    void scheduleWindowedPreviewRecenterIfNeeded(double curTopDocLine);
+    void resetLargeDocPreviewWindow();
+    void maybeNotifyLargeFileProtection(TabState& tab, size_t docBytes);
+    std::string readEditorByteRange(size_t byteStart, size_t byteEnd) const;
+    std::string readEditorLineText(int zeroBasedLine) const;
     void handleAsyncPreviewParsed();
     void stopPreviewParseWorker();
     void updateTitle();
@@ -1299,6 +1339,7 @@ private:
     double editorTopDocLine() const;
     double editorMaxTopDocLine() const;
     int editorScrollPxForDocLine(double targetDocLine) const;
+    void claimScrollSyncLeader(ScrollPane pane);
     void syncPreviewToEditor(bool animate = false);
     void syncEditorToPreview();
     void jumpToSourceLine(int zeroBasedLine);

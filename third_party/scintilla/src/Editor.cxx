@@ -350,6 +350,9 @@ Sci::Line Editor::TargetTopLine() const noexcept {
 void Editor::CancelSmoothVerticalScroll() noexcept {
 }
 
+void Editor::ShiftSmoothVerticalScrollByLines(Sci::Line) noexcept {
+}
+
 void Editor::SmoothScrollToPixel(Sci::Position targetYPx, bool) {
 	SetVerticalPixelPos(targetYPx, true);
 }
@@ -1797,8 +1800,9 @@ bool Editor::WrapLines(WrapScope ws) {
 			ySubLineOffset = 0;
 		}
 		if (clampedTop != topLine) {
-			CancelSmoothVerticalScroll();
+			const Sci::Line deltaLines = clampedTop - topLine;
 			SetTopLine(clampedTop);
+			ShiftSmoothVerticalScrollByLines(deltaLines);
 		}
 		if (ws == WrapScope::wsVisible && clampedTop < prevTopLine && wrapPending.NeedsWrap()) {
 			const Sci::Line exposedStart = std::max(wrapPending.start, pcs->DocFromDisplay(clampedTop));
@@ -1813,8 +1817,9 @@ bool Editor::WrapLines(WrapScope ws) {
 						ySubLineOffset = 0;
 					}
 					if (clampedTop2 != topLine) {
-						CancelSmoothVerticalScroll();
+						const Sci::Line deltaLines2 = clampedTop2 - topLine;
 						SetTopLine(clampedTop2);
+						ShiftSmoothVerticalScrollByLines(deltaLines2);
 					}
 				}
 			}

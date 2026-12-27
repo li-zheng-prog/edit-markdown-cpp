@@ -83,7 +83,7 @@ Powered by **Scintilla** for source editing and **MD4C + Direct2D / DirectWrite*
 - **Bilingual Interface:** Native English and Simplified Chinese UI with automatic Windows system language detection.
 - **Obsidian-Style Customizable Hotkeys:** 50+ bindable actions across 4 categories with live conflict detection, one-click conflict resolution, and human-editable `hotkeys.json` persistence (`%APPDATA%\Edit Markdown\hotkeys.json` when installed, or beside the executable in portable mode).
 - **Smart A4 Vector PDF Export:** Press `Ctrl+Shift+S` to save as Markdown, plain text, or a light-theme paginated **A4 PDF**. Pagination avoids mid-block splits and orphan headings, using native Direct2D 1.1 vector printing (*Microsoft Print to PDF*) with an automatic zero-dependency high-DPI PDF 1.4 fallback.
-- **Atomic UTF-8 I/O:** Reads UTF-8 files with or without a BOM (up to 4 MB per document) and writes via temp-file + flush + replace so interrupted saves never corrupt existing files.
+- **Unbounded Atomic UTF-8 I/O & Large-File Protection:** Reads strict RFC 3629 UTF-8 files of arbitrary size (with or without a BOM, bounded only by available memory) and writes via temp-file + flush + replace so interrupted saves never corrupt existing files. Adaptive tiered protection automatically switches to viewport-windowed syntax highlighting and asynchronous parsing above 2 MiB, and fence-safe sliding-window preview above 8 MiB so 20–100+ MiB files stay responsive.
 - **Single-Instance Forwarding & Clean Settings:** Opening files from Explorer, drag-and-drop, or the CLI opens them as new tabs in the running window. Preferences are stored under `HKCU\Software\Edit Markdown` (automatically migrating from `HKCU\Software\Moying` on first launch).
 
 ---
@@ -129,7 +129,7 @@ EditMarkdown.exe -- -notes.md
 
 | Component | Role | License |
 | --- | --- | --- |
-| **Win32, Direct2D, DirectWrite, GDI+, DWM, UxTheme, WIC** | Native windowing, hardware-accelerated rendering, Acrylic backdrop, PDF printing, and OS integration | Windows system components |
+| **Win32, Direct2D, DirectWrite, DirectComposition, GDI+, DWM, UxTheme, WIC** | Native windowing, hardware-accelerated rendering, tear-free split-drag compositing, Acrylic backdrop, PDF printing, and OS integration | Windows system components |
 | [**Scintilla**](third_party/scintilla/) | Source editing, line numbers, Direct2D text rendering, and syntax styling | [Scintilla License](third_party/scintilla/License.txt) |
 | [**MD4C**](third_party/md4c/) | Fast CommonMark and GFM parsing | [MIT License](third_party/md4c/LICENSE.md) |
 
@@ -174,10 +174,10 @@ Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.8.0-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.9.0-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.8.0-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.9.0-win64-setup.exe`.
 
 </details>
 
@@ -197,13 +197,14 @@ The generated installer is written to `dist\EditMarkdown-2.8.0-win64-setup.exe`.
 │   ├── app.h, app.cpp                    # Main window, multi-tab workspace, editor & settings UI
 │   ├── apple_corners.h                   # Continuous squircle & concentric corner geometry
 │   ├── com_ptr.h                         # Lightweight COM smart pointer shared across DirectX modules
-│   ├── document.h, document.cpp          # UTF-8/BOM validation & atomic file I/O
-│   ├── dx_loader.h, dx_loader.cpp        # Dynamic Direct2D / DirectWrite / D3D11 / DXGI system DLL loader
+│   ├── document.h, document.cpp          # Strict RFC 3629 UTF-8 validation & unbounded atomic file I/O
+│   ├── dx_loader.h, dx_loader.cpp        # Dynamic Direct2D / DirectWrite / D3D11 / DXGI / DComp system DLL loader
 │   ├── file_assoc.h, file_assoc.cpp      # Per-user (HKCU) Markdown file icon & Open With sync
 │   ├── flowchart.h, flowchart.cpp        # Native Mermaid flowchart parser & 2D layout engine
 │   ├── fonts.h, fonts.cpp                # 4-category font catalog, presets & CJK/Latin fallback
 │   ├── hotkeys.h, hotkeys.cpp            # Obsidian-style hotkeys, conflict resolver & hotkeys.json
 │   ├── incremental_reflow.h              # Viewport-priority incremental reflow & reading-anchor math
+│   ├── large_doc.h                       # Large-document protection tiers, viewport syntax & preview window slicing
 │   ├── markdown.h, markdown.cpp          # Scintilla Markdown styling & RTF helpers
 │   ├── math_ast.h, math_ast.cpp          # LaTeX math extractor & pure-C++ AST parser
 │   ├── math_render.h, math_render.cpp    # Direct2D / DirectWrite 2D math renderer

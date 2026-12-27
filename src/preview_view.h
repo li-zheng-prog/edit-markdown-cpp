@@ -83,6 +83,9 @@ public:
     void setFonts(const ResolvedFonts& fonts);
     // Called on user-driven vertical scroll changes; suppressed during programmatic setScrollRatio/resetScroll.
     void setScrollCallback(std::function<void()> cb);
+    // Called immediately on direct user vertical scroll input (wheel, keys, scrollbar, edge-select)
+    // before smooth-scroll animation steps so the host can transfer scroll-sync leadership cleanly.
+    void setUserScrollInputCallback(std::function<void()> cb);
     // Called when scroll metrics (range/page/pos) change or on wheel activity; userActivity distinguishes input.
     void setScrollMetricsCallback(std::function<void(bool userActivity)> cb);
     // Called with a 0-based Markdown source line index when the user clicks a mindmap or flowchart node.
@@ -106,6 +109,8 @@ public:
     double sourceLineForScrollY(float yPx, double edMaxTopDocLine) const;
     // Scrolls directly to yPx (physical pixels), clearing savedScrollRatio without firing scrollCallback.
     void setScrollYPx(float yPx, bool animate = false);
+    // Immediately stops any active smooth-scroll animation without firing scrollCallback.
+    void cancelSmoothScroll();
     // Cancels any active smooth scroll animation and jumps immediately to scrollYPx = 0 without firing scrollCallback.
     void resetScroll();
 
