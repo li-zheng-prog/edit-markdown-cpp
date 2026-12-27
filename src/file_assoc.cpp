@@ -36,6 +36,50 @@ bool equalsIgnoreCase(std::wstring_view a, std::wstring_view b) {
         TRUE) == CSTR_EQUAL;
 }
 
+std::wstring normalizeShellIconLocationForCompare(std::wstring_view raw) {
+    while (!raw.empty() && (raw.front() == L' ' || raw.front() == L'\t')) raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == L' ' || raw.back() == L'\t')) raw.remove_suffix(1);
+    const size_t comma = raw.rfind(L',');
+    if (comma == std::wstring_view::npos) {
+        if (raw.size() >= 2 && raw.front() == L'"' && raw.back() == L'"') {
+            raw = raw.substr(1, raw.size() - 2);
+        }
+        return std::wstring(raw);
+    }
+    std::wstring_view pathPart = raw.substr(0, comma);
+    std::wstring_view indexPart = raw.substr(comma + 1);
+    while (!pathPart.empty() && (pathPart.back() == L' ' || pathPart.back() == L'\t')) pathPart.remove_suffix(1);
+    if (pathPart.size() >= 2 && pathPart.front() == L'"' && pathPart.back() == L'"') {
+        pathPart = pathPart.substr(1, pathPart.size() - 2);
+    }
+    while (!indexPart.empty() && (indexPart.front() == L' ' || indexPart.front() == L'\t')) indexPart.remove_prefix(1);
+    std::wstring out;
+    out.reserve(pathPart.size() + 1 + indexPart.size());
+    out.append(pathPart);
+    out.push_back(L',');
+    out.append(indexPart);
+    return out;
+}
+
+bool startsWithPathPrefixCI(std::wstring_view path, std::wstring_view prefix) {
+    while (!prefix.empty() && (prefix.back() == L'\\' || prefix.back() == L'/')) {
+        prefix.remove_suffix(1);
+    }
+    if (prefix.empty() || path.size() < prefix.size()) return false;
+    if (!equalsIgnoreCase(path.substr(0, prefix.size()), prefix)) return false;
+    return path.size() == prefix.size() || path[prefix.size()] == L'\\' || path[prefix.size()] == L'/';
+}
+
+std::wstring readEnvVarLocal(const wchar_t* name) {
+    const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0) return {};
+    std::wstring buf(static_cast<size_t>(needed), L'\0');
+    const DWORD len = GetEnvironmentVariableW(name, buf.data(), needed);
+    if (len == 0 || len >= needed) return {};
+    buf.resize(static_cast<size_t>(len));
+    return buf;
+}
+
 // Joins an optional test-isolation prefix with a relative registry subkey path.
 std::wstring joinSubKey(std::wstring_view prefix, std::wstring_view subKey) {
     if (prefix.empty()) return std::wstring(subKey);
@@ -209,37 +253,46 @@ bool ensureRegNoneValue(
 // [SECTION:MACHINE_CHECK] HKLM Registration Verification & HKCU Shadow Detection
 // ----------------------------------------------------------------------------
 
-// Returns true when HKLM already holds matching associations for this exe and no HKCU keys shadow them.
+// Returns true when machineRoot already holds matching associations for this exe and no targetRoot keys shadow them.
 bool isMachineRegistrationUpToDate(
+    HKEY targetRoot,
+    std::wstring_view targetPrefix,
+    HKEY machineRoot,
+    std::wstring_view machinePrefix,
     std::wstring_view exeFileName,
     std::wstring_view fileIconLoc,
     std::wstring_view appIconLoc,
     std::wstring_view openCommand) {
+    if (!targetRoot || !machineRoot) return false;
     const std::wstring progIdKey = std::wstring(L"Software\\Classes\\") + kFileAssocProgId;
     const std::wstring appExeKey = std::wstring(L"Software\\Classes\\Applications\\") + std::wstring(exeFileName);
 
     // Invariant: HKCR merges HKCU over HKLM; if any HKCU override key exists it may hold stale paths,
     // so we must fall through and reconcile HKCU instead of assuming HKLM wins.
-    if (regKeyExists(HKEY_CURRENT_USER, progIdKey) ||
-        regKeyExists(HKEY_CURRENT_USER, appExeKey) ||
-        regKeyExists(HKEY_CURRENT_USER, kFileAssocCapabilitiesSubKey)) {
+    if (regKeyExists(targetRoot, joinSubKey(targetPrefix, progIdKey)) ||
+        regKeyExists(targetRoot, joinSubKey(targetPrefix, appExeKey)) ||
+        regKeyExists(targetRoot, joinSubKey(targetPrefix, kFileAssocCapabilitiesSubKey))) {
         return false;
     }
 
-    auto checkRegEq = [](const std::wstring& subKey, const wchar_t* valName, std::wstring_view expected) -> bool {
+    auto checkRegEq = [&](const std::wstring& relSubKey, const wchar_t* valName, std::wstring_view expected, bool isIconLoc = false) -> bool {
         std::wstring actual;
-        return readRegStringValue(HKEY_LOCAL_MACHINE, subKey, valName, actual) &&
-               equalsIgnoreCase(actual, expected);
+        if (!readRegStringValue(machineRoot, joinSubKey(machinePrefix, relSubKey), valName, actual)) {
+            return false;
+        }
+        return isIconLoc
+            ? shellIconLocationsMatch(actual, expected)
+            : equalsIgnoreCase(actual, expected);
     };
 
-    if (!checkRegEq(progIdKey + L"\\DefaultIcon", nullptr, fileIconLoc)) return false;
-    if (!checkRegEq(progIdKey + L"\\Application", L"ApplicationIcon", appIconLoc)) return false;
+    if (!checkRegEq(progIdKey + L"\\DefaultIcon", nullptr, fileIconLoc, true)) return false;
+    if (!checkRegEq(progIdKey + L"\\Application", L"ApplicationIcon", appIconLoc, true)) return false;
     if (!checkRegEq(progIdKey + L"\\shell\\open\\command", nullptr, openCommand)) return false;
 
-    if (!checkRegEq(appExeKey + L"\\DefaultIcon", nullptr, fileIconLoc)) return false;
+    if (!checkRegEq(appExeKey + L"\\DefaultIcon", nullptr, fileIconLoc, true)) return false;
     if (!checkRegEq(appExeKey + L"\\shell\\open\\command", nullptr, openCommand)) return false;
 
-    if (!checkRegEq(kFileAssocCapabilitiesSubKey, L"ApplicationIcon", appIconLoc)) return false;
+    if (!checkRegEq(kFileAssocCapabilitiesSubKey, L"ApplicationIcon", appIconLoc, true)) return false;
     if (!checkRegEq(kFileAssocRegisteredAppsSubKey, kFileAssocAppDisplayName, kFileAssocCapabilitiesSubKey)) {
         return false;
     }
@@ -247,10 +300,10 @@ bool isMachineRegistrationUpToDate(
     const std::wstring supportedTypesKey = appExeKey + L"\\SupportedTypes";
     const std::wstring fileAssocCapKey = std::wstring(kFileAssocCapabilitiesSubKey) + L"\\FileAssociations";
     for (const wchar_t* ext : kMarkdownFileExtensions) {
-        if (!regValueExists(HKEY_LOCAL_MACHINE, supportedTypesKey, ext)) return false;
+        if (!regValueExists(machineRoot, joinSubKey(machinePrefix, supportedTypesKey), ext)) return false;
         if (!checkRegEq(fileAssocCapKey, ext, kFileAssocProgId)) return false;
         const std::wstring openWithKey = std::wstring(L"Software\\Classes\\") + ext + L"\\OpenWithProgids";
-        if (!regValueExists(HKEY_LOCAL_MACHINE, openWithKey, kFileAssocProgId)) return false;
+        if (!regValueExists(machineRoot, joinSubKey(machinePrefix, openWithKey), kFileAssocProgId)) return false;
     }
     return true;
 }
@@ -312,6 +365,41 @@ std::wstring formatShellOpenCommand(std::wstring_view exePath) {
     return out;
 }
 
+bool shellIconLocationsMatch(std::wstring_view a, std::wstring_view b) {
+    const std::wstring na = normalizeShellIconLocationForCompare(a);
+    const std::wstring nb = normalizeShellIconLocationForCompare(b);
+    return !na.empty() && equalsIgnoreCase(na, nb);
+}
+
+bool isPortableExecutablePath(std::wstring_view exePath) {
+    if (exePath.empty()) return true;
+    const size_t slash = exePath.find_last_of(L"\\/");
+    if (slash == std::wstring_view::npos) return true;
+    const std::wstring dir(exePath.substr(0, slash));
+
+    // Explicit portable marker file overrides Program Files heuristics.
+    const std::wstring portableMarker = dir + L"\\portable.txt";
+    const DWORD markerAttrs = GetFileAttributesW(portableMarker.c_str());
+    if (markerAttrs != INVALID_FILE_ATTRIBUTES && (markerAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return true;
+    }
+
+    const std::wstring uninstallerPath = dir + L"\\uninstall.exe";
+    const DWORD uninstAttrs = GetFileAttributesW(uninstallerPath.c_str());
+    if (uninstAttrs != INVALID_FILE_ATTRIBUTES && (uninstAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return false;
+    }
+    const std::wstring pf = readEnvVarLocal(L"ProgramFiles");
+    if (!pf.empty() && startsWithPathPrefixCI(dir, pf)) {
+        return false;
+    }
+    const std::wstring pf86 = readEnvVarLocal(L"ProgramFiles(x86)");
+    if (!pf86.empty() && startsWithPathPrefixCI(dir, pf86)) {
+        return false;
+    }
+    return true;
+}
+
 // ----------------------------------------------------------------------------
 // [SECTION:ASSOCIATION_SYNC] Shell Registration Reconciliation & Explorer Notification
 // ----------------------------------------------------------------------------
@@ -350,15 +438,24 @@ FileAssociationResult ensureMarkdownFileAssociations(
     const std::wstring fileIconLoc = formatShellIconLocation(exePath, -kMarkdownFileIconResourceId);
     const std::wstring openCommand = formatShellOpenCommand(exePath);
 
+    if (options.skipInPortableMode && isPortableExecutablePath(exePath)) {
+        result.ok = true;
+        result.changed = false;
+        return result;
+    }
+
     if (options.skipIfMachineUpToDate &&
         options.targetRoot == HKEY_CURRENT_USER &&
-        options.rootPrefix.empty()) {
-        if (isMachineFileAssociationDisabled()) {
+        (options.rootPrefix.empty() || !options.machineRootPrefix.empty())) {
+        if (isMachineFileAssociationDisabled(options.machineRoot, options.machineRootPrefix)) {
             result.ok = true;
             result.changed = false;
             return result;
         }
-        if (isMachineRegistrationUpToDate(exeFileName, fileIconLoc, appIconLoc, openCommand)) {
+        if (isMachineRegistrationUpToDate(
+                options.targetRoot, options.rootPrefix,
+                options.machineRoot, options.machineRootPrefix,
+                exeFileName, fileIconLoc, appIconLoc, openCommand)) {
             result.ok = true;
             result.changed = false;
             result.usedMachineRegistration = true;
@@ -432,6 +529,8 @@ FileAssociationResult ensureCurrentUserMarkdownFileAssociations(bool englishUi) 
     }
     FileAssociationOptions options{};
     options.englishUi = englishUi;
+    // Avoid polluting HKCU with dead paths when running a portable build from USB/Downloads.
+    options.skipInPortableMode = true;
     return ensureMarkdownFileAssociations(exePath, options);
 }
 

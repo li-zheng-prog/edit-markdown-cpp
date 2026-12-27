@@ -31,7 +31,7 @@ inline std::vector<ScrollAnchor> normalizeScrollAnchors(
     int totalSourceLines,
     double contentScrollEndY) {
     const double maxLine = static_cast<double>(std::max(1, totalSourceLines));
-    const double maxY = std::max(0.0, contentScrollEndY);
+    const double maxY = (std::isfinite(contentScrollEndY) && contentScrollEndY > 0.0) ? contentScrollEndY : 0.0;
 
     std::vector<ScrollAnchor> cleaned;
     cleaned.reserve(raw.size());
@@ -69,7 +69,7 @@ inline std::vector<ScrollAnchor> normalizeScrollAnchors(
 
 // Piecewise-linear interpolation from 0-based source line to preview Y (px).
 inline double interpLineToY(const std::vector<ScrollAnchor>& anchors, double docLine) {
-    if (anchors.empty()) return 0.0;
+    if (anchors.empty() || !std::isfinite(docLine)) return 0.0;
     if (anchors.size() == 1 || docLine <= anchors.front().docLine) {
         return anchors.front().previewY;
     }
@@ -92,7 +92,7 @@ inline double interpLineToY(const std::vector<ScrollAnchor>& anchors, double doc
 // Inverse piecewise-linear interpolation from preview Y (px) to 0-based source
 // line; skips zero-height horizontal plateaus to prevent division by zero.
 inline double interpYToLine(const std::vector<ScrollAnchor>& anchors, double previewY) {
-    if (anchors.empty()) return 0.0;
+    if (anchors.empty() || !std::isfinite(previewY)) return 0.0;
     if (anchors.size() == 1 || previewY <= anchors.front().previewY) {
         return anchors.front().docLine;
     }
@@ -128,7 +128,7 @@ inline TailBlendWindow computeTailBlendWindow(
     double edMaxTopDocLine,
     double pvMaxScrollY) {
     TailBlendWindow w{};
-    if (pvMaxScrollY <= 0.5 || anchors.size() < 2 ||
+    if (!std::isfinite(pvMaxScrollY) || pvMaxScrollY <= 0.5 || anchors.size() < 2 ||
         !std::isfinite(edMaxTopDocLine) || edMaxTopDocLine <= 0.0) {
         return w;
     }
@@ -171,7 +171,7 @@ inline double previewYForSourceLine(
     double docLine,
     double edMaxTopDocLine,
     double pvMaxScrollY) {
-    if (pvMaxScrollY <= 0.5 || anchors.size() < 2 ||
+    if (!std::isfinite(pvMaxScrollY) || pvMaxScrollY <= 0.5 || anchors.size() < 2 ||
         !std::isfinite(docLine) || docLine <= 0.0) {
         return 0.0;
     }
@@ -201,7 +201,7 @@ inline double sourceLineForPreviewY(
     double previewY,
     double edMaxTopDocLine,
     double pvMaxScrollY) {
-    if (pvMaxScrollY <= 0.5 || anchors.size() < 2 ||
+    if (!std::isfinite(pvMaxScrollY) || pvMaxScrollY <= 0.5 || anchors.size() < 2 ||
         !std::isfinite(previewY) || previewY <= 0.0) {
         return 0.0;
     }

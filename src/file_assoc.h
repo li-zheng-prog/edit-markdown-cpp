@@ -47,7 +47,10 @@ inline constexpr std::array<const wchar_t*, 4> kMarkdownFileExtensions = {
 struct FileAssociationOptions {
     HKEY targetRoot = HKEY_CURRENT_USER;
     std::wstring rootPrefix; // Optional registry path prepended to every relative subkey (test isolation).
+    HKEY machineRoot = HKEY_LOCAL_MACHINE;
+    std::wstring machineRootPrefix; // Optional registry prefix for machine registration checks (test isolation).
     bool skipIfMachineUpToDate = true; // Skip HKCU writes when HKLM already matches and has no HKCU shadow.
+    bool skipInPortableMode = false;   // When true, avoid writing HKCU associations for portable (non-installed) runs.
     bool notifyShell = true; // Broadcast SHCNE_ASSOCCHANGED when at least one registry value changed.
     bool englishUi = false; // Controls localized ProgID and Capabilities description strings.
 };
@@ -71,6 +74,12 @@ std::wstring formatShellIconLocation(std::wstring_view exePath, int iconIndexOrN
 
 // Formats `"<exePath>" "%1"` for shell open\command entries; returns empty string when exePath is empty.
 std::wstring formatShellOpenCommand(std::wstring_view exePath);
+
+// Compares two shell icon location strings ("<path>,<id>" or "\"<path>\",<id>") ignoring outer quotes and ASCII case.
+bool shellIconLocationsMatch(std::wstring_view a, std::wstring_view b);
+
+// Returns true when exePath appears to be running in portable mode (not under Program Files and no sibling uninstall.exe).
+bool isPortableExecutablePath(std::wstring_view exePath);
 
 // Returns true when HKLM\Software\Edit Markdown\RegisterFileAssoc explicitly disables registration (== 0).
 bool isMachineFileAssociationDisabled(

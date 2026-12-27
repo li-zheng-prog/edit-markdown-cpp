@@ -213,18 +213,25 @@ bool readDocument(const std::wstring& path, Document& out, std::wstring& error) 
             data.utf8.resize(totalRead);
         }
 
-        std::string extraBuf;
-        constexpr size_t kExtraChunk = 1024u * 1024u;
-        while (true) {
-            if (extraBuf.empty()) {
-                extraBuf.resize(kExtraChunk);
+        // Probe EOF with a small stack buffer first so small files avoid allocating a 1 MiB drain buffer.
+        char probe[4096];
+        DWORD probeBytes = 0;
+        if (!ReadFile(file.handle, probe, static_cast<DWORD>(sizeof(probe)), &probeBytes, nullptr)) {
+            return fail(error);
+        }
+        if (probeBytes > 0) {
+            data.utf8.append(probe, static_cast<size_t>(probeBytes));
+            std::string extraBuf;
+            constexpr size_t kExtraChunk = 256u * 1024u;
+            extraBuf.resize(kExtraChunk);
+            while (true) {
+                DWORD bytes = 0;
+                if (!ReadFile(file.handle, extraBuf.data(), static_cast<DWORD>(extraBuf.size()), &bytes, nullptr)) {
+                    return fail(error);
+                }
+                if (bytes == 0) break;
+                data.utf8.append(extraBuf.data(), static_cast<size_t>(bytes));
             }
-            DWORD bytes = 0;
-            if (!ReadFile(file.handle, extraBuf.data(), static_cast<DWORD>(extraBuf.size()), &bytes, nullptr)) {
-                return fail(error);
-            }
-            if (bytes == 0) break;
-            data.utf8.append(extraBuf.data(), static_cast<size_t>(bytes));
         }
     } catch (const std::bad_alloc&) {
         return fail(error, ERROR_NOT_ENOUGH_MEMORY);

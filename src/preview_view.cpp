@@ -56,6 +56,7 @@
 #include "mindmap.h"
 #include "incremental_reflow.h"
 #include "pixel_draw.h"
+#include "preview_link.h"
 #include "scroll_sync.h"
 #include "syntax.h"
 #include "vsync_clock.h"
@@ -69,6 +70,7 @@ extern "C" {
 #include <documenttarget.h>
 #include <dwrite_3.h>
 #include <dxgi1_2.h>
+#include <objbase.h>
 #include <ocidl.h>
 #include <shellapi.h>
 #include <uxtheme.h>
@@ -2969,8 +2971,10 @@ struct MarkdownPreview::Impl {
     }
     std::function<void()> scrollCallback;
     std::function<void()> userScrollInputCallback;
+    std::function<void(double)> overscrollCallback;
     std::function<void(bool)> scrollMetricsCallback;
     std::function<void(int)> sourceLineCallback;
+    std::function<void(std::wstring_view, std::wstring_view)> relativeLinkCallback;
     std::function<void()> frameWakeCallback;
 
     ComPtr<ID2D1Factory> d2dFactory;
@@ -3545,7 +3549,7 @@ struct MarkdownPreview::Impl {
             discardHardwareResources();
             SharedDxDevice dx{};
             if (!createSharedDxDevice(dx, d2dFactory1.get(), true)) {
-                hardwareBackendDisabled = true;
+                // Allow caller's consecutive-failure backoff (3 retries) to handle transient GPU TDR.
                 return false;
             }
             d3dDevice = std::move(dx.d3dDevice);
@@ -3619,7 +3623,6 @@ struct MarkdownPreview::Impl {
             }
             if (!swapChain) {
                 discardHardwareResources();
-                hardwareBackendDisabled = true;
                 return false;
             }
             if (!bindSwapChainBackBuffer(curW, curH)) {
@@ -6851,19 +6854,30 @@ struct MarkdownPreview::Impl {
             textBoxBins.clear();
             return;
         }
-        const int numBins = std::max(1, static_cast<int>(std::ceil(contentHeightPx / kSpatialBinH)) + 1);
+        const float safeContentH = (std::isfinite(contentHeightPx) && contentHeightPx > 0.0f)
+            ? std::min(contentHeightPx, 1e8f) : 0.0f;
+        const int numBins = std::max(1, static_cast<int>(std::ceil(safeContentH / kSpatialBinH)) + 1);
         visualBins.assign(static_cast<size_t>(numBins), {});
         textBoxBins.assign(static_cast<size_t>(numBins), {});
         drawStampGen = 0;
 
         constexpr float kBinPad = 4.0f;
+        auto binRange = [&](float rawTop, float rawBot, int& outB0, int& outB1) -> bool {
+            if (!std::isfinite(rawTop) || !std::isfinite(rawBot)) return false;
+            const float top = std::min(rawTop, rawBot);
+            const float bot = std::max(rawTop, rawBot);
+            const float f0 = std::floor((top - kBinPad) / kSpatialBinH);
+            const float f1 = std::floor((bot + kBinPad) / kSpatialBinH);
+            if (!std::isfinite(f0) || !std::isfinite(f1)) return false;
+            outB0 = std::clamp(static_cast<int>(std::clamp(f0, 0.0f, static_cast<float>(numBins - 1))), 0, numBins - 1);
+            outB1 = std::clamp(static_cast<int>(std::clamp(f1, static_cast<float>(outB0), static_cast<float>(numBins - 1))), outB0, numBins - 1);
+            return true;
+        };
         for (size_t i = 0; i < visuals.size(); ++i) {
             auto& item = visuals[i];
             item.lastDrawStamp = 0;
-            const float top = std::min(item.rect.top, item.rect.bottom);
-            const float bot = std::max(item.rect.top, item.rect.bottom);
-            const int b0 = std::clamp(static_cast<int>(std::floor((top - kBinPad) / kSpatialBinH)), 0, numBins - 1);
-            const int b1 = std::clamp(static_cast<int>(std::floor((bot + kBinPad) / kSpatialBinH)), b0, numBins - 1);
+            int b0 = 0, b1 = 0;
+            if (!binRange(item.rect.top, item.rect.bottom, b0, b1)) continue;
             for (int b = b0; b <= b1; ++b) {
                 visualBins[static_cast<size_t>(b)].push_back(static_cast<uint32_t>(i));
             }
@@ -6873,10 +6887,10 @@ struct MarkdownPreview::Impl {
                 if ((item.kind == VisualItem::Kind::TextBoxRef || item.kind == VisualItem::Kind::MathBlockCard) &&
                     item.textBoxIndex < textBoxes.size()) {
                     const auto& tb = textBoxes[item.textBoxIndex];
-                    const float top = tb.hasHitRect ? std::min(tb.hitRect.top, tb.hitRect.bottom) : tb.y;
-                    const float bot = tb.hasHitRect ? std::max(tb.hitRect.top, tb.hitRect.bottom) : (tb.y + tb.height);
-                    const int b0 = std::clamp(static_cast<int>(std::floor((top - kBinPad) / kSpatialBinH)), 0, numBins - 1);
-                    const int b1 = std::clamp(static_cast<int>(std::floor((bot + kBinPad) / kSpatialBinH)), b0, numBins - 1);
+                    const float top = tb.hasHitRect ? tb.hitRect.top : tb.y;
+                    const float bot = tb.hasHitRect ? tb.hitRect.bottom : (tb.y + tb.height);
+                    int b0 = 0, b1 = 0;
+                    if (!binRange(top, bot, b0, b1)) continue;
                     for (int b = b0; b <= b1; ++b) {
                         textBoxBins[static_cast<size_t>(b)].push_back(static_cast<uint32_t>(item.textBoxIndex));
                     }
@@ -6885,10 +6899,10 @@ struct MarkdownPreview::Impl {
         } else {
             for (size_t i = 0; i < textBoxes.size(); ++i) {
                 const auto& tb = textBoxes[i];
-                const float top = tb.hasHitRect ? std::min(tb.hitRect.top, tb.hitRect.bottom) : tb.y;
-                const float bot = tb.hasHitRect ? std::max(tb.hitRect.top, tb.hitRect.bottom) : (tb.y + tb.height);
-                const int b0 = std::clamp(static_cast<int>(std::floor((top - kBinPad) / kSpatialBinH)), 0, numBins - 1);
-                const int b1 = std::clamp(static_cast<int>(std::floor((bot + kBinPad) / kSpatialBinH)), b0, numBins - 1);
+                const float top = tb.hasHitRect ? tb.hitRect.top : tb.y;
+                const float bot = tb.hasHitRect ? tb.hitRect.bottom : (tb.y + tb.height);
+                int b0 = 0, b1 = 0;
+                if (!binRange(top, bot, b0, b1)) continue;
                 for (int b = b0; b <= b1; ++b) {
                     textBoxBins[static_cast<size_t>(b)].push_back(static_cast<uint32_t>(i));
                 }
@@ -7046,7 +7060,14 @@ struct MarkdownPreview::Impl {
                 smoothTargetY = smoothCurrentY;
             }
         }
-        smoothScrollTo(smoothTargetY + deltaY, touchpadLike, true);
+        const double desiredTarget = smoothTargetY + deltaY;
+        const double maxS = static_cast<double>(maxScrollPx());
+        if (overscrollCallback &&
+            ((deltaY > 0.0 && desiredTarget > maxS + 0.5) ||
+             (deltaY < 0.0 && desiredTarget < -0.5))) {
+            overscrollCallback(deltaY);
+        }
+        smoothScrollTo(desiredTarget, touchpadLike, true);
     }
 
     // Advances smooth scroll with QPC frame-rate-independent exponential decay (faster lambda for touchpad).
@@ -9893,7 +9914,12 @@ struct MarkdownPreview::Impl {
 
             const int nextCopy = hitTestCopyButton(xPx, yPx);
             std::wstring href;
-            if (nextCopy < 0) hitTestDoc(xPx, yPx, &href);
+            if (nextCopy < 0) {
+                hitTestDoc(xPx, yPx, &href);
+                if (!href.empty() && classifyPreviewLink(href).kind == PreviewLinkKind::Invalid) {
+                    href.clear();
+                }
+            }
 
             if (!trackingMouseLeave) {
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, wnd, 0};
@@ -9968,28 +9994,22 @@ struct MarkdownPreview::Impl {
                 const float yPx = static_cast<float>(GET_Y_LPARAM(lParam)) + scrollYPx;
                 std::wstring href;
                 hitTestDoc(xPx, yPx, &href);
-                while (!href.empty() && (href.front() == L' ' || href.front() == L'\t')) href.erase(href.begin());
-                while (!href.empty() && (href.back() == L' ' || href.back() == L'\t')) href.pop_back();
-                // Security: allow only http/https/mailto schemes (plus www./email shorthand) before ShellExecuteW.
-                if (!href.empty()) {
-                    const bool hasHttp = (_wcsnicmp(href.c_str(), L"http://", 7) == 0 ||
-                                          _wcsnicmp(href.c_str(), L"https://", 8) == 0 ||
-                                          _wcsnicmp(href.c_str(), L"mailto:", 7) == 0);
-                    if (!hasHttp) {
-                        if (_wcsnicmp(href.c_str(), L"www.", 4) == 0) {
-                            href = L"https://" + href;
-                        } else if (href.find(L'@') != std::wstring::npos &&
-                                   href.find(L"://") == std::wstring::npos &&
-                                   href.front() != L'/' && href.front() != L'.' &&
-                                   href.find(L' ') == std::wstring::npos) {
-                            href = L"mailto:" + href;
-                        } else {
-                            href.clear();
-                        }
+                const ClassifiedPreviewLink link = classifyPreviewLink(href);
+                switch (link.kind) {
+                case PreviewLinkKind::ExternalUrl:
+                    ShellExecuteW(wnd, L"open", link.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    break;
+                case PreviewLinkKind::HeadingAnchor:
+                    scrollToHeadingAnchorImpl(link.target, true);
+                    break;
+                case PreviewLinkKind::RelativeMarkdown:
+                    if (relativeLinkCallback) {
+                        relativeLinkCallback(link.target, link.fragment);
                     }
-                    if (!href.empty()) {
-                        ShellExecuteW(wnd, L"open", href.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                    }
+                    break;
+                case PreviewLinkKind::Invalid:
+                default:
+                    break;
                 }
             }
             return 0;
@@ -10112,6 +10132,43 @@ struct MarkdownPreview::Impl {
         if (hwnd && GetCapture() == hwnd) {
             ReleaseCapture();
         }
+    }
+
+    bool scrollToHeadingAnchorImpl(std::wstring_view anchor, bool animate) {
+        if (anchor.empty()) return false;
+        syncLayoutAndScrollBar();
+        std::unordered_map<std::wstring, int> slugCounts;
+        for (const auto& b : preparedBlocks) {
+            if (b.kind != BlockKind::Heading || b.textBoxIndex >= textBoxes.size()) continue;
+            const auto& tb = textBoxes[b.textBoxIndex];
+            const std::wstring headingText = tb.extractRange(0, static_cast<uint32_t>(tb.displayText.size()));
+            const std::wstring baseSlug = slugifyHeadingText(headingText);
+            int dupIdx = 0;
+            if (!baseSlug.empty()) {
+                auto [it, inserted] = slugCounts.emplace(baseSlug, 0);
+                if (!inserted) {
+                    dupIdx = ++(it->second);
+                }
+            }
+            if (headingMatchesAnchor(headingText, anchor, dupIdx)) {
+                const float rawY = (!partialVisualsActive && tb.y > 0.0f) ? tb.y : b.cachedBlockTopY;
+                const float marginPx = 16.0f * (static_cast<float>(currentDpi()) / 96.0f);
+                const double targetY = std::clamp(
+                    static_cast<double>(std::max(0.0f, rawY - marginPx)),
+                    0.0,
+                    static_cast<double>(maxScrollPx()));
+                notifyUserScrollInput();
+                if (animate) {
+                    smoothScrollTo(targetY, false, true);
+                } else {
+                    cancelSmoothScroll();
+                    setScrollYPx(static_cast<float>(targetY), true);
+                }
+                if (frameWakeCallback) frameWakeCallback();
+                return true;
+            }
+        }
+        return false;
     }
 
     // Applies new UTF-8 Markdown (with optional off-thread ParsedDocument), short-circuiting on identical
@@ -10385,6 +10442,7 @@ void MarkdownPreview::setLoadingPlaceholder(bool loading) {
 void MarkdownPreview::setTheme(const MaterialPalette& palette) {
     if (!impl_) return;
     impl_->palette = palette;
+    impl_->resetInteractionState();
     impl_->syncSwapChainBackgroundColor();
     impl_->clearSharedEffects();
     impl_->blocksDirty = true;
@@ -10444,6 +10502,7 @@ void MarkdownPreview::setFontSizePt(int pt) {
     const int clamped = std::clamp(pt, 9, 22);
     if (impl_->baseFontPt == clamped) return;
     impl_->baseFontPt = clamped;
+    impl_->resetInteractionState();
     impl_->textFormatPool.clear();
     impl_->clearSharedEffects();
     impl_->blocksDirty = true;
@@ -10459,6 +10518,7 @@ void MarkdownPreview::setFontSizePt(int pt) {
 void MarkdownPreview::setFonts(const ResolvedFonts& fonts) {
     if (!impl_ || impl_->fonts == fonts) return;
     impl_->fonts = fonts;
+    impl_->resetInteractionState();
     impl_->textFormatPool.clear();
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
@@ -10478,12 +10538,24 @@ void MarkdownPreview::setUserScrollInputCallback(std::function<void()> cb) {
     if (impl_) impl_->userScrollInputCallback = std::move(cb);
 }
 
+void MarkdownPreview::setOverscrollCallback(std::function<void(double deltaPx)> cb) {
+    if (impl_) impl_->overscrollCallback = std::move(cb);
+}
+
 void MarkdownPreview::setScrollMetricsCallback(std::function<void(bool userActivity)> cb) {
     if (impl_) impl_->scrollMetricsCallback = std::move(cb);
 }
 
 void MarkdownPreview::setSourceLineCallback(std::function<void(int)> cb) {
     if (impl_) impl_->sourceLineCallback = std::move(cb);
+}
+
+void MarkdownPreview::setRelativeLinkCallback(std::function<void(std::wstring_view, std::wstring_view)> cb) {
+    if (impl_) impl_->relativeLinkCallback = std::move(cb);
+}
+
+bool MarkdownPreview::scrollToHeadingAnchor(std::wstring_view anchor, bool animate) {
+    return impl_ ? impl_->scrollToHeadingAnchorImpl(anchor, animate) : false;
 }
 
 double MarkdownPreview::scrollRatio() const {
@@ -10562,6 +10634,33 @@ void MarkdownPreview::setScrollYPx(float yPx, bool animate) {
     impl_->suppressScrollCb = false;
 }
 
+double MarkdownPreview::remainingSmoothScrollDeltaPx() const {
+    if (!impl_ || !impl_->smoothActive) return 0.0;
+    return impl_->smoothTargetY - impl_->smoothCurrentY;
+}
+
+void MarkdownPreview::continueSmoothScrollAt(float yPx, double remainingDeltaPx) {
+    if (!impl_) return;
+    impl_->savedScrollRatio = -1.0;
+    impl_->syncLayoutAndScrollBar();
+    const float maxS = impl_->maxScrollPx();
+    const float clampedY = std::clamp(yPx, 0.0f, maxS);
+    const bool wasFast = impl_->smoothFast;
+    const bool keepSmooth = std::isfinite(remainingDeltaPx) && std::abs(remainingDeltaPx) > 1.0 &&
+                            impl_->hwnd && IsWindowVisible(impl_->hwnd);
+    impl_->cancelSmoothScroll();
+    impl_->suppressScrollCb = true;
+    impl_->setScrollYPx(clampedY, false);
+    impl_->suppressScrollCb = false;
+    if (keepSmooth) {
+        const double nextTarget = std::clamp(
+            static_cast<double>(clampedY) + remainingDeltaPx, 0.0, static_cast<double>(maxS));
+        if (std::abs(nextTarget - static_cast<double>(clampedY)) > 1.0) {
+            impl_->smoothScrollTo(nextTarget, wasFast, true);
+        }
+    }
+}
+
 void MarkdownPreview::cancelSmoothScroll() {
     if (!impl_) return;
     const bool wasActive = impl_->smoothActive;
@@ -10582,6 +10681,7 @@ void MarkdownPreview::resetScroll() {
 
 void MarkdownPreview::onDpiChanged() {
     if (!impl_ || !impl_->hwnd) return;
+    impl_->resetInteractionState();
     impl_->cachedFrameIntervalMs = 0;
     impl_->cachedRefreshHz = 0.0;
     impl_->textFormatPool.clear();
@@ -10997,6 +11097,7 @@ struct ScopedModule {
 };
 
 using ShCreateMemStreamFn = IStream*(WINAPI*)(const BYTE*, UINT);
+using ShCreateStreamOnFileExFn = HRESULT(WINAPI*)(LPCWSTR, DWORD, DWORD, BOOL, IStream*, IStream**);
 
 bool writeAllToHandle(HANDLE file, const void* data, size_t size, DWORD& errOut) {
     const auto* ptr = static_cast<const uint8_t*>(data);
@@ -11273,6 +11374,7 @@ static bool exportPdfViaD2DPrintControl(
     ScopedModule shlwapiMod{LoadLibraryExW(L"shlwapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
     const auto createD3D11Device = loadSystemProc<PFN_D3D11_CREATE_DEVICE>(d3d11Mod.h, "D3D11CreateDevice");
     const auto createMemStream = loadSystemProc<ShCreateMemStreamFn>(shlwapiMod.h, "SHCreateMemStream");
+    const auto createStreamOnFileEx = loadSystemProc<ShCreateStreamOnFileExFn>(shlwapiMod.h, "SHCreateStreamOnFileEx");
     if (!createD3D11Device) return false;
 
     bool ok = false;
@@ -11342,14 +11444,33 @@ static bool exportPdfViaD2DPrintControl(
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         ComPtr<IStream> outputStream;
-        hr = CreateStreamOnHGlobal(nullptr, TRUE, outputStream.put());
-        if (FAILED(hr) || !outputStream) return false;
+        bool usingFileStream = false;
+        if (createStreamOnFileEx) {
+            hr = createStreamOnFileEx(
+                tempPath.c_str(),
+                STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_FAILIFTHERE,
+                FILE_ATTRIBUTE_NORMAL,
+                TRUE,
+                nullptr,
+                outputStream.put());
+            if (SUCCEEDED(hr) && outputStream) {
+                usingFileStream = true;
+            }
+        }
+        if (!outputStream) {
+            hr = CreateStreamOnHGlobal(nullptr, TRUE, outputStream.put());
+            if (FAILED(hr) || !outputStream) return false;
+        }
 
         ComPtr<IPrintDocumentPackageTargetFactory> targetFactory;
         hr = CoCreateInstance(
             kClsidPrintDocPkgFactory, nullptr, CLSCTX_INPROC_SERVER,
             __uuidof(IPrintDocumentPackageTargetFactory), reinterpret_cast<void**>(targetFactory.put()));
-        if (FAILED(hr) || !targetFactory) return false;
+        if (FAILED(hr) || !targetFactory) {
+            outputStream.reset();
+            if (usingFileStream) DeleteFileW(tempPath.c_str());
+            return false;
+        }
 
         auto jobTicket = createA4PrintTicketStream(createMemStream);
         const std::wstring jobTitle = options.documentTitle.empty() ? L"Edit Markdown" : options.documentTitle;
@@ -11360,19 +11481,44 @@ static bool exportPdfViaD2DPrintControl(
             outputStream.get(),
             jobTicket.get(),
             docTarget.put());
-        if (FAILED(hr) || !docTarget) return false;
+        if (FAILED(hr) || !docTarget) {
+            outputStream.reset();
+            if (usingFileStream) DeleteFileW(tempPath.c_str());
+            return false;
+        }
 
         ComPtr<PrintPackageStatusSink> statusSink;
         statusSink.reset(new PrintPackageStatusSink());
+        if (!statusSink->eventHandle()) {
+            docTarget->Cancel();
+            docTarget.reset();
+            outputStream.reset();
+            if (usingFileStream) DeleteFileW(tempPath.c_str());
+            return false;
+        }
+
         ComPtr<IConnectionPoint> connPoint;
         DWORD connCookie = 0;
+        bool advised = false;
         {
             ComPtr<IConnectionPointContainer> cpc;
             if (SUCCEEDED(docTarget->QueryInterface(__uuidof(IConnectionPointContainer), reinterpret_cast<void**>(cpc.put()))) && cpc) {
                 if (SUCCEEDED(cpc->FindConnectionPoint(__uuidof(IPrintDocumentPackageStatusEvent), connPoint.put())) && connPoint) {
-                    connPoint->Advise(static_cast<IPrintDocumentPackageStatusEvent*>(statusSink.get()), &connCookie);
+                    const HRESULT advHr = connPoint->Advise(
+                        static_cast<IPrintDocumentPackageStatusEvent*>(statusSink.get()), &connCookie);
+                    advised = SUCCEEDED(advHr) && connCookie != 0;
                 }
             }
+        }
+        // Invariant: Never proceed without a valid status event subscription; reading outputStream
+        // without awaiting spooler completion races with the Print Spooler background writer.
+        if (!advised) {
+            docTarget->Cancel();
+            connPoint.reset();
+            docTarget.reset();
+            outputStream.reset();
+            if (usingFileStream) DeleteFileW(tempPath.c_str());
+            return false;
         }
 
         D2D1_PRINT_CONTROL_PROPERTIES printProps{};
@@ -11383,7 +11529,11 @@ static bool exportPdfViaD2DPrintControl(
         ComPtr<ID2D1PrintControl> printControl;
         hr = d2dDevice->CreatePrintControl(wicFactory.get(), docTarget.get(), &printProps, printControl.put());
         if (FAILED(hr) || !printControl) {
+            docTarget->Cancel();
             if (connPoint && connCookie) connPoint->Unadvise(connCookie);
+            docTarget.reset();
+            outputStream.reset();
+            if (usingFileStream) DeleteFileW(tempPath.c_str());
             return false;
         }
 
@@ -11441,24 +11591,73 @@ static bool exportPdfViaD2DPrintControl(
             }
         }
 
-        const HRESULT closeHr = printControl->Close();
-        printControl.reset();
-
-        if (allPagesOk && SUCCEEDED(closeHr) && connPoint && connCookie && statusSink->eventHandle()) {
-            HANDLE h = statusSink->eventHandle();
-            DWORD waitIdx = 0;
-            const HRESULT waitHr = CoWaitForMultipleHandles(0, 20000, 1, &h, &waitIdx);
-            if (FAILED(waitHr) ||
-                statusSink->completion() != PrintDocumentPackageCompletion_Completed) {
+        HRESULT closeHr = E_FAIL;
+        if (allPagesOk) {
+            closeHr = printControl->Close();
+            printControl.reset();
+            if (SUCCEEDED(closeHr)) {
+                HANDLE h = statusSink->eventHandle();
+                DWORD waitIdx = 0;
+                const HRESULT waitHr = CoWaitForMultipleHandles(0, 20000, 1, &h, &waitIdx);
+                if (FAILED(waitHr) ||
+                    statusSink->completion() != PrintDocumentPackageCompletion_Completed) {
+                    docTarget->Cancel();
+                    allPagesOk = false;
+                }
+            } else {
+                docTarget->Cancel();
                 allPagesOk = false;
             }
+        } else {
+            docTarget->Cancel();
+            printControl.reset();
         }
 
         if (connPoint && connCookie) connPoint->Unadvise(connCookie);
         docTarget.reset();
         jobTicket.reset();
 
-        if (allPagesOk && SUCCEEDED(closeHr)) {
+        if (usingFileStream) {
+            if (allPagesOk && SUCCEEDED(closeHr)) {
+                outputStream->Commit(STGC_DEFAULT);
+            }
+            outputStream.reset();
+            if (allPagesOk && SUCCEEDED(closeHr)) {
+                HANDLE verifyFile = CreateFileW(tempPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                bool validPdf = false;
+                if (verifyFile != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER fsz{};
+                    if (GetFileSizeEx(verifyFile, &fsz) && fsz.QuadPart >= 128) {
+                        char head[5]{};
+                        DWORD headRead = 0;
+                        const bool headOk = ReadFile(verifyFile, head, 5, &headRead, nullptr) &&
+                            headRead == 5 && std::memcmp(head, "%PDF-", 5) == 0;
+                        if (headOk) {
+                            const LONGLONG tailSize = std::min<LONGLONG>(128, fsz.QuadPart);
+                            LARGE_INTEGER seekPos{};
+                            seekPos.QuadPart = fsz.QuadPart - tailSize;
+                            char tail[128]{};
+                            DWORD tailRead = 0;
+                            if (SetFilePointerEx(verifyFile, seekPos, nullptr, FILE_BEGIN) &&
+                                ReadFile(verifyFile, tail, static_cast<DWORD>(tailSize), &tailRead, nullptr) &&
+                                tailRead > 0 &&
+                                std::string_view(tail, tailRead).find("%%EOF") != std::string_view::npos) {
+                                validPdf = true;
+                            }
+                        }
+                    }
+                    CloseHandle(verifyFile);
+                }
+                if (validPdf) {
+                    ok = true;
+                } else {
+                    DeleteFileW(tempPath.c_str());
+                }
+            } else {
+                DeleteFileW(tempPath.c_str());
+            }
+        } else if (allPagesOk && SUCCEEDED(closeHr)) {
             STATSTG stat{};
             if (SUCCEEDED(outputStream->Stat(&stat, STATFLAG_NONAME)) &&
                 stat.cbSize.QuadPart >= 128 && stat.cbSize.QuadPart <= 256ll * 1024 * 1024) {
@@ -11467,7 +11666,7 @@ static bool exportPdfViaD2DPrintControl(
                 outputStream->Seek(zero, STREAM_SEEK_SET, nullptr);
 
                 HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (file != INVALID_HANDLE_VALUE) {
                     char buf[65536];
                     char head[5]{};
@@ -11586,7 +11785,7 @@ static bool encodeBgraToJpeg(
     if (FAILED(frame->SetSize(static_cast<UINT>(width), static_cast<UINT>(height)))) return false;
 
     WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
-    if (FAILED(frame->SetPixelFormat(&pf))) return false;
+    if (FAILED(frame->SetPixelFormat(&pf)) || !IsEqualGUID(pf, GUID_WICPixelFormat24bppBGR)) return false;
 
     const UINT bgrStride = static_cast<UINT>(((width * 3 + 3) / 4) * 4);
     std::vector<uint8_t> bgr(static_cast<size_t>(bgrStride) * static_cast<size_t>(height), 255u);
@@ -11684,7 +11883,7 @@ static bool exportPdfViaWicJpegFallback(
     }
 
     HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         errorOut = formatWin32ErrorMsg(GetLastError(), options.englishUi);
         return false;
@@ -11839,27 +12038,45 @@ bool exportMarkdownToPdf(std::string_view utf8, const PdfExportOptions& options,
         return false;
     }
 
+    struct ScopedComInit {
+        bool needUninit = false;
+        ScopedComInit() {
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            needUninit = (hr == S_OK || hr == S_FALSE);
+        }
+        ~ScopedComInit() {
+            if (needUninit) CoUninitialize();
+        }
+    } comGuard;
+
     MaterialPalette printPalette = buildMaterialPalette(options.accentSeed, false);
     printPalette.cardBg = RGB(255, 255, 255);
     printPalette.surfaceContainerLowest = RGB(255, 255, 255);
 
-    static std::atomic<uint32_t> tempSeq{0};
-    const uint32_t seq = tempSeq.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t stamp = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
-                           static_cast<uint64_t>(GetTickCount64()) ^
-                           (static_cast<uint64_t>(seq) << 16);
-    static constexpr wchar_t kHex[] = L"0123456789abcdef";
-    std::wstring tempName = L".m-";
-    tempName.reserve(28);
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        tempName.push_back(kHex[(stamp >> shift) & 0xFu]);
+    GUID id{};
+    if (FAILED(CoCreateGuid(&id))) {
+        errorOut = options.englishUi ? L"Failed to generate temporary PDF filename."
+                                     : L"\u65E0\u6CD5\u751F\u6210\u4E34\u65F6 PDF \u6587\u4EF6\u540D\u3002";
+        return false;
     }
-    tempName += L".pdf.tmp";
+    wchar_t hexId[36]{};
+    std::swprintf(hexId, std::size(hexId), L"%08x%04x%04x%02x%02x%02x%02x%02x%02x%02x%02x",
+        static_cast<unsigned>(id.Data1),
+        static_cast<unsigned>(id.Data2),
+        static_cast<unsigned>(id.Data3),
+        static_cast<unsigned>(id.Data4[0]),
+        static_cast<unsigned>(id.Data4[1]),
+        static_cast<unsigned>(id.Data4[2]),
+        static_cast<unsigned>(id.Data4[3]),
+        static_cast<unsigned>(id.Data4[4]),
+        static_cast<unsigned>(id.Data4[5]),
+        static_cast<unsigned>(id.Data4[6]),
+        static_cast<unsigned>(id.Data4[7]));
+    const std::wstring tempName = std::wstring(L".m-") + hexId + L".pdf.tmp";
     const size_t slash = options.outputPath.find_last_of(L"\\/");
     const std::wstring tempPath = (slash != std::wstring::npos)
         ? (options.outputPath.substr(0, slash + 1) + tempName)
         : tempName;
-    DeleteFileW(tempPath.c_str());
 
     bool exported = false;
     std::wstring primaryErr;

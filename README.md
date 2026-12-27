@@ -38,7 +38,7 @@ Get the latest Windows x64 builds from [**GitHub Releases**](https://github.com/
 | Distribution | Best For | Installation & System Footprint |
 | --- | --- | --- |
 | **Windows Installer** (`*-win64-setup.exe`) | Daily Windows use & Explorer integration | Installs globally for all users into `C:\Program Files\Edit Markdown` (requires administrator privileges). Uses native Windows Default Apps registration (`HKLM`) with a dedicated Markdown file icon (`MoyingFile.ico`) for `.md`, `.markdown`, `.mdown`, and `.mkd` so double-clicking lets Windows prompt and remember your default editor and lists Edit Markdown in **Settings → Apps → Default apps**, with complete registry cleanup on uninstall (and an optional prompt to remove personal settings/cache). Custom hotkeys are stored in `%APPDATA%\Edit Markdown\hotkeys.json`. |
-| **Portable Build** | USB drives, zero-install, or clean evaluation | Run directly with **no installation**; automatically syncs non-intrusive per-user (`HKCU`) **Open With** / Default Apps capabilities and the dedicated Markdown file icon without overriding existing user defaults. Custom hotkeys stay local in `hotkeys.json` alongside the executable. |
+| **Portable Build** (`*-win64-portable.exe`) | USB drives, zero-install, or clean evaluation | Single self-contained executable requiring **no installation**; skips `HKCU` file-association writes in portable mode (`portable.txt` or outside `Program Files` without `uninstall.exe`) to avoid leaving stale registry paths. Custom hotkeys stay local in `hotkeys.json` alongside the executable. |
 
 ### System Requirements
 
@@ -67,7 +67,7 @@ Get the latest Windows x64 builds from [**GitHub Releases**](https://github.com/
 
 ### Rich Markdown, Native Math & Interactive Diagrams
 
-Powered by **Scintilla** for source editing and **MD4C + Direct2D / DirectWrite** for live preview — including bidirectional proportional scroll sync, mouse text selection, `Ctrl+C` copy, clickable `http`/`https` links, CommonMark, GFM tables, task lists, nested blockquotes, and GitHub Callouts.
+Powered by **Scintilla** for source editing and **MD4C + Direct2D / DirectWrite** for live preview — including bidirectional proportional scroll sync, mouse text selection, `Ctrl+C` copy, clickable `http`/`https`/`mailto:` links, in-document `#heading` anchors, relative `.md` file navigation, CommonMark, GFM tables, task lists, nested blockquotes, and GitHub Callouts.
 
 | Content Type | Syntax / Fence Languages | Native Capabilities |
 | --- | --- | --- |
@@ -174,10 +174,10 @@ Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.9.0-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.10.0-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.9.0-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.10.0-win64-setup.exe`.
 
 </details>
 
@@ -189,7 +189,6 @@ The generated installer is written to `dist\EditMarkdown-2.9.0-win64-setup.exe`.
 ├── CMakeLists.txt                        # CMake build and CTest configuration
 ├── LICENSE                               # GNU General Public License v3.0
 ├── README.md                             # Project documentation
-├── files_icon/                           # Source artwork for dedicated Markdown file icon
 ├── icon/                                 # Application icon assets & generator script
 ├── installer/
 │   └── Moying.nsi                        # Per-machine (HKLM) NSIS installer & zero-residue uninstaller
@@ -201,6 +200,7 @@ The generated installer is written to `dist\EditMarkdown-2.9.0-win64-setup.exe`.
 │   ├── dx_loader.h, dx_loader.cpp        # Dynamic Direct2D / DirectWrite / D3D11 / DXGI / DComp system DLL loader
 │   ├── file_assoc.h, file_assoc.cpp      # Per-user (HKCU) Markdown file icon & Open With sync
 │   ├── flowchart.h, flowchart.cpp        # Native Mermaid flowchart parser & 2D layout engine
+│   ├── font_preview_surface.h, .cpp      # Software Direct2D/DirectWrite live font preview card
 │   ├── fonts.h, fonts.cpp                # 4-category font catalog, presets & CJK/Latin fallback
 │   ├── hotkeys.h, hotkeys.cpp            # Obsidian-style hotkeys, conflict resolver & hotkeys.json
 │   ├── incremental_reflow.h              # Viewport-priority incremental reflow & reading-anchor math
@@ -211,8 +211,11 @@ The generated installer is written to `dist\EditMarkdown-2.9.0-win64-setup.exe`.
 │   ├── mindmap.h, mindmap.cpp            # Markmap & Mermaid mind-map parser & layout engine
 │   ├── pixel_dialog.h, pixel_dialog.cpp  # Custom frameless confirmation & feedback dialogs
 │   ├── pixel_draw.h, pixel_draw.cpp      # Custom GDI+/Direct2D controls & vector icons
+│   ├── preview_link.h                    # Link sanitization, heading anchor slugging & relative link classifier
 │   ├── preview_view.h, preview_view.cpp  # Live GPU Direct2D 1.1 Markdown preview & A4 PDF exporter
 │   ├── single_instance.h, single_instance.cpp # Startup mutex, CLI parser & WM_COPYDATA IPC
+│   ├── split_drag_overlay.h, .cpp        # DirectComposition + DXGI Flip-Model split-drag overlay
+│   ├── spring_value.h                    # Shared damped-spring animation integrator
 │   ├── syntax.h, syntax.cpp              # 30+ language lexer & VS Code Dark+/Light+ palettes
 │   ├── tab_bar.h, tab_bar.cpp            # Tab geometry, overflow scroll, drag reorder & disambiguation
 │   ├── theme.h, theme.cpp                # Material You (OKLCH) palette & registry settings
@@ -224,6 +227,7 @@ The generated installer is written to `dist\EditMarkdown-2.9.0-win64-setup.exe`.
 ├── tests/
 │   └── core.cpp                          # Core unit tests (I/O, math, diagrams, fonts, hotkeys, tabs, IPC)
 └── third_party/
+    ├── PATCHES.md                        # Upstream baselines and local patch inventory
     ├── md4c/                             # MD4C source and MIT license
     └── scintilla/                        # Scintilla source and license
 ```

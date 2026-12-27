@@ -316,26 +316,55 @@ struct JsonCursor {
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u': {
-                    // Decodes BMP \uXXXX escapes to UTF-8 (sufficient for ASCII hotkey IDs/chords and skipped fields).
-                    if (pos + 4 > src.size()) return false;
+                    // Decodes BMP \uXXXX and UTF-16 surrogate pairs \uD800-\uDBFF + \uDC00-\uDFFF into valid UTF-8.
+                    auto parseHex4 = [&](unsigned& outVal) -> bool {
+                        if (pos + 4 > src.size()) return false;
+                        unsigned v = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const char h = src[pos++];
+                            v <<= 4;
+                            if (h >= '0' && h <= '9') v |= static_cast<unsigned>(h - '0');
+                            else if (h >= 'a' && h <= 'f') v |= static_cast<unsigned>(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') v |= static_cast<unsigned>(h - 'A' + 10);
+                            else return false;
+                        }
+                        outVal = v;
+                        return true;
+                    };
                     unsigned code = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        const char h = src[pos++];
-                        code <<= 4;
-                        if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
-                        else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(h - 'a' + 10);
-                        else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(h - 'A' + 10);
-                        else return false;
+                    if (!parseHex4(code)) return false;
+                    uint32_t cp = code;
+                    if (code >= 0xD800u && code <= 0xDBFFu) {
+                        if (pos + 6 <= src.size() && src[pos] == '\\' && src[pos + 1] == 'u') {
+                            const size_t savedPos = pos;
+                            pos += 2;
+                            unsigned low = 0;
+                            if (parseHex4(low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                                cp = 0x10000u + (((code - 0xD800u) << 10) | (low - 0xDC00u));
+                            } else {
+                                pos = savedPos;
+                                cp = 0xFFFDu;
+                            }
+                        } else {
+                            cp = 0xFFFDu;
+                        }
+                    } else if (code >= 0xDC00u && code <= 0xDFFFu) {
+                        cp = 0xFFFDu;
                     }
-                    if (code < 0x80) {
-                        out.push_back(static_cast<char>(code));
-                    } else if (code < 0x800) {
-                        out.push_back(static_cast<char>(0xC0 | (code >> 6)));
-                        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    if (cp < 0x80u) {
+                        out.push_back(static_cast<char>(cp));
+                    } else if (cp < 0x800u) {
+                        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    } else if (cp < 0x10000u) {
+                        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                     } else {
-                        out.push_back(static_cast<char>(0xE0 | (code >> 12)));
-                        out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-                        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                     }
                     break;
                 }
@@ -1071,8 +1100,8 @@ bool HotkeyManager::loadFromJson(std::string_view json) {
             std::string key;
             if (!cur.parseString(key)) return false;
             if (!cur.consume(':')) return false;
-            if (key == "bindings" && cur.peek() == '{') {
-                if (!parseBindingsObject(cur)) return false;
+            if (key == "bindings") {
+                if (cur.peek() != '{' || !parseBindingsObject(cur)) return false;
             } else if (cur.peek() == '"') {
                 std::string val;
                 if (!cur.parseString(val)) return false;
@@ -1103,7 +1132,28 @@ bool HotkeyManager::loadFromJson(std::string_view json) {
 }
 
 bool HotkeyManager::loadFromFile(const std::wstring& path) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+    if (path.empty()) return false;
+    std::wstring ioPath = path;
+    const bool hasExtended = (ioPath.compare(0, 4, L"\\\\?\\") == 0 || ioPath.compare(0, 4, L"\\\\.\\") == 0);
+    if (!hasExtended) {
+        const DWORD needed = GetFullPathNameW(ioPath.c_str(), 0, nullptr, nullptr);
+        if (needed > 0) {
+            std::wstring full(static_cast<size_t>(needed), L'\0');
+            const DWORD len = GetFullPathNameW(ioPath.c_str(), needed, full.data(), nullptr);
+            if (len > 0 && len < needed) {
+                full.resize(static_cast<size_t>(len));
+                ioPath = std::move(full);
+            }
+        }
+        if (ioPath.size() >= 230u) {
+            if (ioPath.size() >= 2 && ioPath[0] == L'\\' && ioPath[1] == L'\\') {
+                ioPath = L"\\\\?\\UNC\\" + ioPath.substr(2);
+            } else if (ioPath.size() >= 3 && ioPath[1] == L':' && ioPath[2] == L'\\') {
+                ioPath = L"\\\\?\\" + ioPath;
+            }
+        }
+    }
+    HANDLE file = CreateFileW(ioPath.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;

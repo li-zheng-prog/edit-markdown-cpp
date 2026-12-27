@@ -50,11 +50,15 @@
 #include "pixel_draw.h"
 #include "preview_view.h"
 #include "single_instance.h"
+#include "spring_value.h"
 #include "tab_bar.h"
 #include "theme.h"
 #include "vsync_clock.h"
 
 namespace moying {
+
+struct FontPreviewSurface;
+struct SplitDragOverlay;
 
 // ----------------------------------------------------------------------------
 // [SECTION:PUBLIC_API] Application lifecycle entry points
@@ -94,6 +98,7 @@ private:
         Document document;               // UTF-8 text mirror (emptied when backed by sciDoc to save RAM).
         intptr_t sciDoc = 0;             // Refcounted Scintilla document pointer (0 if unbound).
         bool dirty = false;              // True when Scintilla savepoint differs from disk/initial state.
+        bool savepointInvalid = false;   // True when restored from a dirty snapshot so Ctrl+Z to initial state cannot clear dirty.
         bool reusablePlaceholder = false; // Untouched initial blank tab eligible for silent reuse on open.
         bool needsRestyle = false;       // True when tab's sciDoc lacks up-to-date syntax style bytes.
         intptr_t caretPos = 0;           // Saved Scintilla caret offset in UTF-8 bytes.
@@ -103,6 +108,8 @@ private:
         bool hasSavedTopDocLine = false; // True when editorTopDocLine holds a valid snapshot.
         int editorXOffset = 0;           // Saved horizontal pixel scroll offset in Scintilla.
         double previewScrollRatio = 0.0; // Saved normalized [0.0, 1.0] scroll ratio in MarkdownPreview.
+        double previewTopDocLine = 0.0;  // Saved 0-based global source line in windowed large-doc preview.
+        bool hasSavedPreviewTopDocLine = false;
         size_t approxBytes = 0;          // Last known UTF-8 byte length for large-doc close compaction.
         bool largeFileNotified = false;  // True once large-file protection toast was shown for this tab.
         std::wstring cachedLabel;        // Disambiguated display label built by buildTabDisplayLabels().
@@ -140,6 +147,8 @@ private:
         std::wstring path;               // Non-empty tabs reload from disk if unmodified on close.
         std::wstring untitledName;
         Document document;               // Populated only for untitled or dirty tabs (capped to 4 MiB total).
+        bool dirty = false;              // True if tab had unsaved edits when closed.
+        bool hasSnapshot = false;        // True if document.utf8 holds a valid unsaved snapshot (even if empty).
         intptr_t caretPos = 0;
         intptr_t anchorPos = 0;
         int editorScrollPx = 0;
@@ -197,11 +206,6 @@ private:
         UINT id = 0;
         RECT rowRect{};
     };
-
-    // Opaque software Direct2D/DirectWrite surface for the Settings -> Font live preview card.
-    struct FontPreviewSurface;
-    // Hardware DirectComposition + DXGI Flip-Model overlay presenting atomic split-drag frames.
-    struct SplitDragOverlay;
 
     // Generic clickable control metadata in client physical pixels.
     struct HitItem {
@@ -273,6 +277,7 @@ private:
     bool editorSmoothActive_ = false;
     bool needSyncEditorFromPreview_ = false;
     bool needSyncPreviewFromEditor_ = false;
+    bool needWindowedPreviewCheckFromPreview_ = false;
     bool tabDragDirty_ = false;
     bool scrollbarDragPending_ = false;
     int scrollbarDragPaneId_ = -1;
@@ -924,13 +929,31 @@ private:
     int previewWindowStartLine_ = 0;     // Inclusive 0-based source line of active preview slice.
     int previewWindowEndLine_ = 0;       // Exclusive 0-based source line of active preview slice.
     int previewWindowTotalLines_ = 1;
+    int previewWindowPrefixLines_ = 0;   // Synthetic opening fence/math header lines prepended to active slice.
     uint64_t previewWindowTabId_ = 0;
     bool previewWindowTruncTop_ = false;
     bool previewWindowTruncBot_ = false;
+    size_t previewWindowByteStart_ = 0;
+    size_t previewWindowByteEnd_ = 0;
+    double previewWindowLastAnchoredLine_ = -1.0;
+    BlockScanState previewWindowEnterState_{};
+    WindowedSlideScheduler previewSlideScheduler_;
+    uint64_t previewWindowSliceSeq_ = 0;
+    uint64_t previewWindowActiveSlideSeq_ = 0;
+    enum class PendingWindowedEditKind {
+        None,
+        UpstreamOnly,
+        DirectOverlap,
+    };
+    PendingWindowedEditKind pendingWindowedEditKind_ = PendingWindowedEditKind::None;
+    bool previewWindowHasInFlightDragTarget_ = false;
+    double previewWindowInFlightDragTargetLine_ = 0.0;
+    BlockStateCheckpointCache blockStateCache_;
 
     // Single-slot background Markdown parse worker for large live edits.
     struct PreviewParseJob {
         uint64_t gen = 0;
+        uint64_t slideSeq = 0;
         uint64_t tabId = 0;
         size_t len = 0;
         uint64_t hash = 0;
@@ -938,13 +961,21 @@ private:
         bool isWindowed = false;
         int windowStartLine = 0;
         int windowEndLine = 0;
+        size_t windowByteStart = 0;
+        size_t windowByteEnd = 0;
         int windowTotalLines = 1;
+        int windowPrefixLines = 0;
         bool windowTruncTop = false;
         bool windowTruncBot = false;
+        BlockScanState windowEnterState{};
+        double anchorDocLine = 0.0;
+        bool anchorFromDrag = false;
+        bool anchorFromOverscroll = false;
         std::string utf8;
     };
     struct PreviewParseResult {
         uint64_t gen = 0;
+        uint64_t slideSeq = 0;
         uint64_t tabId = 0;
         size_t len = 0;
         uint64_t hash = 0;
@@ -952,9 +983,16 @@ private:
         bool isWindowed = false;
         int windowStartLine = 0;
         int windowEndLine = 0;
+        size_t windowByteStart = 0;
+        size_t windowByteEnd = 0;
         int windowTotalLines = 1;
+        int windowPrefixLines = 0;
         bool windowTruncTop = false;
         bool windowTruncBot = false;
+        BlockScanState windowEnterState{};
+        double anchorDocLine = 0.0;
+        bool anchorFromDrag = false;
+        bool anchorFromOverscroll = false;
         std::string sliceUtf8;
         ParsedMarkdownDoc parsed;
     };
@@ -1062,6 +1100,7 @@ private:
     void beginSplitDragCompositing();
     void endSplitDragCompositing(bool restoreVisibility = true);
     bool renderAndPresentSplitDragOverlay(const RECT& client);
+    void fallbackSplitOverlayToGdi(bool& needMainWindowUpdate);
     void teardownSplitDragOverlay(bool destroyResources = false);
     void revealWorkspacePanesAtomically(bool wantPreview, bool wantEditor, bool restoreEditorFocus);
     void paintCompositedWorkspacePanes(HDC dc, const RECT& dirty);
@@ -1225,9 +1264,23 @@ private:
     void refreshPreview();
     void schedulePreviewRefresh();
     void flushPendingPreview();
+    void ensurePreviewParseWorkerLocked(HWND targetHwnd);
     void enqueueAsyncPreviewParse(uint64_t tabId, std::string_view mdView, uint64_t mdHash);
-    void enqueueWindowedPreviewParse(uint64_t tabId, double anchorDocLine);
-    void scheduleWindowedPreviewRecenterIfNeeded(double curTopDocLine);
+    void enqueueWindowedPreviewParse(
+        uint64_t tabId,
+        double anchorDocLine,
+        bool fromDrag = false,
+        bool fromOverscroll = false,
+        bool invalidateExisting = true);
+    void scheduleWindowedPreviewRecenterIfNeeded(
+        double curTopDocLine,
+        bool fromDrag = false,
+        bool fromOverscroll = false);
+    bool activePreviewWindowNeedsRecenter(double targetDocLine, bool checkPixelEdges = true) const;
+    BlockScanState scanBlockStateBeforeLine(int line, int totalLines, size_t docLen);
+    double previewCurrentGlobalDocLine() const;
+    float previewScrollYForGlobalDocLine(double globalDocLine) const;
+    void scrollPreviewToGlobalDocLine(double globalDocLine, bool animate = false);
     void resetLargeDocPreviewWindow();
     void maybeNotifyLargeFileProtection(TabState& tab, size_t docBytes);
     std::string readEditorByteRange(size_t byteStart, size_t byteEnd) const;
@@ -1281,6 +1334,17 @@ private:
     void startFontCatAnimation(int fromIndex, int targetIndex);
     void stepFontCatAnimation();
     void stopFontCatAnimation();
+    void stepSegmentedSpring(
+        bool& active,
+        double& pos,
+        double& vel,
+        double target,
+        LONGLONG& lastQpc,
+        int& fromIndex,
+        int settledIndex,
+        uint32_t vsyncMask,
+        const RECT& segRect,
+        bool subPageActive);
     std::wstring activeFontSchemeLabel() const;
     void applyFontSettings(std::wstring_view toastMsg = {});
     void paintFontLivePreview(HDC dc, const RECT& bounds, int dpi);
@@ -1343,6 +1407,7 @@ private:
     void syncPreviewToEditor(bool animate = false);
     void syncEditorToPreview();
     void jumpToSourceLine(int zeroBasedLine);
+    void openRelativeMarkdownLink(std::wstring_view relPath, std::wstring_view fragment);
     std::wstring displayFileName() const;
     void setContent(std::string_view content, bool reusablePlaceholder = false);
 };

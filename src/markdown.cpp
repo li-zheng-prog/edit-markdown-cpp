@@ -409,6 +409,7 @@ void paintInlineSpans(
     std::vector<size_t> noCloseLongTicks;
     bool noClosePercentComment = false;
     bool noDollarToEol = false;
+    bool noCloseParenMathToEol = false;
     bool noCloseHtmlComment = false;
     bool noGtToEol = false;
     bool noCloseBracketToEol = false;
@@ -429,6 +430,38 @@ void paintInlineSpans(
 
     for (size_t i = fromOffset; i < line.size();) {
         const char ch = line[i];
+
+        if (ch == '\\' && i + 1 < line.size() && line[i + 1] == '(' && !noCloseParenMathToEol) {
+            size_t j = i + 2;
+            size_t closeAt = line.npos;
+            while (j < line.size()) {
+                if (line[j] == '\\' && j + 1 < line.size()) {
+                    if (line[j + 1] == ')') {
+                        closeAt = j;
+                        break;
+                    }
+                    j = stepBackslashMd(line, j);
+                    continue;
+                }
+                j += utf8LenMd(line, j);
+            }
+            if (closeAt == line.npos) {
+                noCloseParenMathToEol = true;
+            } else {
+                const std::string_view body = line.substr(i + 2, closeAt - (i + 2));
+                bool hasNonSpace = false;
+                for (char bc : body) {
+                    if (!space(bc)) { hasNonSpace = true; break; }
+                }
+                if (hasNonSpace) {
+                    paint(i, i + 2, MathDelim);
+                    paintLatexSpan(styles, lineStart + i + 2, body);
+                    paint(closeAt, closeAt + 2, MathDelim);
+                    i = closeAt + 2;
+                    continue;
+                }
+            }
+        }
 
         if (ch == '\\' && i + 1 < line.size() && static_cast<unsigned char>(line[i + 1]) < 128) {
             i += 2;
@@ -951,6 +984,7 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
             }
             size_t closeIdx = lines.size();
             size_t closeCol = 0;
+            bool closeHasTrailingText = false;
             bool prevMathBlank = false;
             for (size_t k = li + 1; k < lines.size(); ++k) {
                 const std::string_view kl = source.substr(lines[k].start, lines[k].end - lines[k].start);
@@ -959,9 +993,10 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
                 const std::string_view kb = kl.substr(kp.firstNonSpace);
                 prevMathBlank = kb.empty();
                 if (kb.size() >= 2 && kb[0] == '$' && kb[1] == '$' &&
-                    kb.find_first_not_of(" \t", 2) == std::string_view::npos) {
+                    (kb.size() == 2 || kb[2] != '$')) {
                     closeIdx = k;
                     closeCol = kp.firstNonSpace;
+                    closeHasTrailingText = (kb.find_first_not_of(" \t", 2) != std::string_view::npos);
                     break;
                 }
                 const size_t tailInBody = findTrailingClosingDoubleDollar(kb);
@@ -1006,6 +1041,12 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
                         mathBuf.push_back('\n');
                     }
                     paintAbs(ks.start + closeCol, ks.start + closeCol + 2, MathDelim);
+                    if (closeHasTrailingText && closeCol + 2 < kl.size()) {
+                        if (kp.quoteDepth > 0) {
+                            paintAbs(ks.start + closeCol + 2, ks.end, Quote);
+                        }
+                        paintInlineSpans(styles, ks.start, kl, closeCol + 2, false, kp.quoteDepth > 0 ? Quote : Normal);
+                    }
                 } else {
                     const size_t bodyOff = ks.start + kp.afterQuotes;
                     const size_t bodyLen = ks.end - bodyOff;
@@ -1043,6 +1084,266 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
                 }
             }
 
+            li = closeIdx;
+            prevBlankOrIndentedCode = false;
+            prevWasBlankLine = false;
+            inTable = false;
+            paraStartLine = lines.size();
+            return true;
+        };
+
+        auto isEscapedSlashes = [](std::string_view s, size_t pos) -> bool {
+            size_t cnt = 0;
+            while (pos > 0 && s[pos - 1] == '\\') { ++cnt; --pos; }
+            return (cnt & 1u) != 0u;
+        };
+
+        // Highlights single-line and multi-line \[ ... \] display math blocks matching math_ast.cpp form 2.
+        auto handleBracketMathBlock = [&](size_t mathCol) -> bool {
+            const std::string_view afterOpen = line.substr(mathCol + 2);
+            size_t sameClose = std::string_view::npos;
+            for (size_t j = 0; j + 1 < afterOpen.size(); ++j) {
+                if (afterOpen[j] == '\\' && afterOpen[j + 1] == ']' && !isEscapedSlashes(afterOpen, j)) {
+                    sameClose = j;
+                    break;
+                }
+            }
+            if (sameClose != std::string_view::npos) {
+                if (afterOpen.find_first_not_of(" \t", sameClose + 2) == std::string_view::npos) {
+                    paintAbs(ls.start + mathCol, ls.start + mathCol + 2, MathDelim);
+                    paintLatexSpan(styles, ls.start + mathCol + 2, afterOpen.substr(0, sameClose));
+                    paintAbs(ls.start + mathCol + 2 + sameClose, ls.start + mathCol + 4 + sameClose, MathDelim);
+                    prevBlankOrIndentedCode = false;
+                    prevWasBlankLine = false;
+                    inTable = false;
+                    paraStartLine = lines.size();
+                    return true;
+                }
+                return false;
+            }
+            size_t closeIdx = lines.size();
+            size_t closeCol = 0;
+            bool closeHasTrailingText = false;
+            bool prevMathBlank = false;
+            for (size_t k = li + 1; k < lines.size(); ++k) {
+                const std::string_view kl = source.substr(lines[k].start, lines[k].end - lines[k].start);
+                if (breaksBlockquoteMathContinuation(kl, q.depth, prevMathBlank)) break;
+                const auto kp = scanMathLinePrefix(kl, q.depth);
+                const std::string_view kb = kl.substr(kp.firstNonSpace);
+                prevMathBlank = kb.empty();
+                if (kb.size() >= 2 && kb[0] == '\\' && kb[1] == ']') {
+                    closeIdx = k;
+                    closeCol = kp.firstNonSpace;
+                    closeHasTrailingText = (kb.find_first_not_of(" \t", 2) != std::string_view::npos);
+                    break;
+                }
+                size_t end = kb.size();
+                while (end > 0 && space(kb[end - 1])) --end;
+                if (end >= 2 && kb[end - 2] == '\\' && kb[end - 1] == ']' && !isEscapedSlashes(kb, end - 2)) {
+                    closeIdx = k;
+                    closeCol = kp.firstNonSpace + end - 2;
+                    break;
+                }
+            }
+            if (closeIdx >= lines.size()) return false;
+
+            struct MathLineMap {
+                size_t srcStart = 0;
+                size_t srcLen = 0;
+                size_t bufStart = 0;
+            };
+            std::vector<MathLineMap> mapLines;
+            std::string mathBuf;
+
+            paintAbs(ls.start + mathCol, ls.start + mathCol + 2, MathDelim);
+            if (mathCol + 2 < line.size()) {
+                const size_t openBodyOff = ls.start + mathCol + 2;
+                const size_t openBodyLen = ls.end - openBodyOff;
+                mapLines.push_back({openBodyOff, openBodyLen, mathBuf.size()});
+                mathBuf.append(source.substr(openBodyOff, openBodyLen));
+                mathBuf.push_back('\n');
+            }
+            for (size_t k = li + 1; k <= closeIdx; ++k) {
+                const auto& ks = lines[k];
+                const std::string_view kl = source.substr(ks.start, ks.end - ks.start);
+                const auto kp = scanMathLinePrefix(kl, q.depth);
+                if (kp.quoteDepth > 0) {
+                    paintAbs(ks.start, ks.start + kp.afterQuotes, Quote);
+                }
+                if (k == closeIdx) {
+                    if (closeCol > kp.afterQuotes) {
+                        const size_t bodyOff = ks.start + kp.afterQuotes;
+                        const size_t bodyLen = closeCol - kp.afterQuotes;
+                        mapLines.push_back({bodyOff, bodyLen, mathBuf.size()});
+                        mathBuf.append(source.substr(bodyOff, bodyLen));
+                        mathBuf.push_back('\n');
+                    }
+                    paintAbs(ks.start + closeCol, ks.start + closeCol + 2, MathDelim);
+                    if (closeHasTrailingText && closeCol + 2 < kl.size()) {
+                        if (kp.quoteDepth > 0) paintAbs(ks.start + closeCol + 2, ks.end, Quote);
+                        paintInlineSpans(styles, ks.start, kl, closeCol + 2, false, kp.quoteDepth > 0 ? Quote : Normal);
+                    }
+                } else {
+                    const size_t bodyOff = ks.start + kp.afterQuotes;
+                    const size_t bodyLen = ks.end - bodyOff;
+                    mapLines.push_back({bodyOff, bodyLen, mathBuf.size()});
+                    mathBuf.append(source.substr(bodyOff, bodyLen));
+                    mathBuf.push_back('\n');
+                }
+            }
+            for (const auto& ml : mapLines) {
+                paintAbs(ml.srcStart, ml.srcStart + ml.srcLen, Math);
+            }
+            const auto tokens = tokenizeCode(mathBuf, "latex");
+            size_t lineIdx = 0;
+            for (const auto& sp : tokens) {
+                const size_t tStart = sp.start;
+                const size_t tEnd = static_cast<size_t>(sp.start) + sp.length;
+                const Syntax syn = mathSyntaxFromCodeToken(sp.token);
+                while (lineIdx < mapLines.size() &&
+                       mapLines[lineIdx].bufStart + mapLines[lineIdx].srcLen <= tStart) {
+                    ++lineIdx;
+                }
+                for (size_t m = lineIdx; m < mapLines.size(); ++m) {
+                    const size_t lBufStart = mapLines[m].bufStart;
+                    const size_t lBufEnd = lBufStart + mapLines[m].srcLen;
+                    if (lBufStart >= tEnd) break;
+                    const size_t ov0 = std::max(tStart, lBufStart);
+                    const size_t ov1 = std::min(tEnd, lBufEnd);
+                    if (ov1 > ov0) {
+                        paintAbs(mapLines[m].srcStart + (ov0 - lBufStart),
+                            mapLines[m].srcStart + (ov1 - lBufStart), syn);
+                    }
+                }
+            }
+            li = closeIdx;
+            prevBlankOrIndentedCode = false;
+            prevWasBlankLine = false;
+            inTable = false;
+            paraStartLine = lines.size();
+            return true;
+        };
+
+        // Highlights bare top-level \begin{align|equation|...} ... \end{...} display math blocks matching math_ast.cpp form 3.
+        auto handleBareEnvMathBlock = [&](size_t mathCol) -> bool {
+            const std::string_view rest = line.substr(mathCol);
+            if (rest.compare(0, 7, "\\begin{") != 0) return false;
+            const size_t rb = rest.find('}', 7);
+            if (rb == std::string_view::npos) return false;
+            const std::string_view envName = rest.substr(7, rb - 7);
+            if (!isBareMathEnvironmentName(envName)) return false;
+
+            const std::string beginTag = "\\begin{" + std::string(envName) + "}";
+            const std::string endTag = "\\end{" + std::string(envName) + "}";
+            auto scanEnvDepth = [&](std::string_view slice, int& depth) -> size_t {
+                for (size_t scan = 0; scan < slice.size();) {
+                    const size_t pB = slice.find(beginTag, scan);
+                    const size_t pE = slice.find(endTag, scan);
+                    if (pB == std::string_view::npos && pE == std::string_view::npos) break;
+                    if (pB != std::string_view::npos && (pE == std::string_view::npos || pB < pE)) {
+                        if (!isEscapedSlashes(slice, pB)) ++depth;
+                        scan = pB + beginTag.size();
+                    } else {
+                        if (!isEscapedSlashes(slice, pE) && --depth == 0) {
+                            return pE;
+                        }
+                        scan = pE + endTag.size();
+                    }
+                }
+                return std::string_view::npos;
+            };
+
+            int envDepth = 1;
+            const std::string_view sameRest = rest.substr(rb + 1);
+            const size_t sameEnd = scanEnvDepth(sameRest, envDepth);
+            if (envDepth == 0 && sameEnd != std::string_view::npos &&
+                sameRest.find_first_not_of(" \t", sameEnd + endTag.size()) == std::string_view::npos) {
+                paintLatexSpan(styles, ls.start + mathCol, rest.substr(0, rb + 1 + sameEnd + endTag.size()));
+                prevBlankOrIndentedCode = false;
+                prevWasBlankLine = false;
+                inTable = false;
+                paraStartLine = lines.size();
+                return true;
+            }
+            if (envDepth <= 0) return false;
+
+            size_t closeIdx = lines.size();
+            size_t closeEndCol = 0;
+            bool prevMathBlank = false;
+            for (size_t k = li + 1; k < lines.size(); ++k) {
+                const std::string_view kl = source.substr(lines[k].start, lines[k].end - lines[k].start);
+                if (breaksBlockquoteMathContinuation(kl, q.depth, prevMathBlank)) break;
+                const auto kp = scanMathLinePrefix(kl, q.depth);
+                const std::string_view kb = kl.substr(kp.firstNonSpace);
+                prevMathBlank = kb.empty();
+                const size_t matchedEnd = scanEnvDepth(kb, envDepth);
+                if (envDepth == 0) {
+                    if (matchedEnd != std::string_view::npos &&
+                        kb.find_first_not_of(" \t", matchedEnd + endTag.size()) == std::string_view::npos) {
+                        closeIdx = k;
+                        closeEndCol = kp.firstNonSpace + matchedEnd + endTag.size();
+                    }
+                    break;
+                }
+            }
+            if (closeIdx >= lines.size()) return false;
+
+            struct MathLineMap {
+                size_t srcStart = 0;
+                size_t srcLen = 0;
+                size_t bufStart = 0;
+            };
+            std::vector<MathLineMap> mapLines;
+            std::string mathBuf;
+
+            {
+                const size_t openOff = ls.start + mathCol;
+                const size_t openLen = ls.end - openOff;
+                mapLines.push_back({openOff, openLen, mathBuf.size()});
+                mathBuf.append(source.substr(openOff, openLen));
+                mathBuf.push_back('\n');
+            }
+            for (size_t k = li + 1; k <= closeIdx; ++k) {
+                const auto& ks = lines[k];
+                const std::string_view kl = source.substr(ks.start, ks.end - ks.start);
+                const auto kp = scanMathLinePrefix(kl, q.depth);
+                if (kp.quoteDepth > 0) {
+                    paintAbs(ks.start, ks.start + kp.afterQuotes, Quote);
+                }
+                const size_t bodyOff = ks.start + kp.afterQuotes;
+                const size_t bodyEnd = (k == closeIdx) ? (ks.start + closeEndCol) : ks.end;
+                if (bodyEnd > bodyOff) {
+                    const size_t bodyLen = bodyEnd - bodyOff;
+                    mapLines.push_back({bodyOff, bodyLen, mathBuf.size()});
+                    mathBuf.append(source.substr(bodyOff, bodyLen));
+                    mathBuf.push_back('\n');
+                }
+            }
+            for (const auto& ml : mapLines) {
+                paintAbs(ml.srcStart, ml.srcStart + ml.srcLen, Math);
+            }
+            const auto tokens = tokenizeCode(mathBuf, "latex");
+            size_t lineIdx = 0;
+            for (const auto& sp : tokens) {
+                const size_t tStart = sp.start;
+                const size_t tEnd = static_cast<size_t>(sp.start) + sp.length;
+                const Syntax syn = mathSyntaxFromCodeToken(sp.token);
+                while (lineIdx < mapLines.size() &&
+                       mapLines[lineIdx].bufStart + mapLines[lineIdx].srcLen <= tStart) {
+                    ++lineIdx;
+                }
+                for (size_t m = lineIdx; m < mapLines.size(); ++m) {
+                    const size_t lBufStart = mapLines[m].bufStart;
+                    const size_t lBufEnd = lBufStart + mapLines[m].srcLen;
+                    if (lBufStart >= tEnd) break;
+                    const size_t ov0 = std::max(tStart, lBufStart);
+                    const size_t ov1 = std::min(tEnd, lBufEnd);
+                    if (ov1 > ov0) {
+                        paintAbs(mapLines[m].srcStart + (ov0 - lBufStart),
+                            mapLines[m].srcStart + (ov1 - lBufStart), syn);
+                    }
+                }
+            }
             li = closeIdx;
             prevBlankOrIndentedCode = false;
             prevWasBlankLine = false;
@@ -1104,6 +1405,12 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
                 if (line.compare(inlineStart, 2, "$$") == 0 && handleDisplayMathBlock(inlineStart)) {
                     continue;
                 }
+                if (line.compare(inlineStart, 2, "\\[") == 0 && handleBracketMathBlock(inlineStart)) {
+                    continue;
+                }
+                if (line.compare(inlineStart, 7, "\\begin{") == 0 && handleBareEnvMathBlock(inlineStart)) {
+                    continue;
+                }
                 paintInlineSpans(styles, ls.start, line, inlineStart, false, q.depth > 0 ? Quote : Normal);
             }
             prevBlankOrIndentedCode = false;
@@ -1135,6 +1442,16 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
 
         if (relIndent <= 3 && c == '$' && first + 1 < line.size() && line[first + 1] == '$') {
             if (handleDisplayMathBlock(first)) {
+                continue;
+            }
+        }
+        if (relIndent <= 3 && c == '\\' && first + 1 < line.size() && line[first + 1] == '[') {
+            if (handleBracketMathBlock(first)) {
+                continue;
+            }
+        }
+        if (relIndent <= 3 && c == '\\' && line.compare(first, 7, "\\begin{") == 0) {
+            if (handleBareEnvMathBlock(first)) {
                 continue;
             }
         }

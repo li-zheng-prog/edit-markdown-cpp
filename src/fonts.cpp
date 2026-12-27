@@ -19,6 +19,7 @@
 // ============================================================================
 
 #include "fonts.h"
+#include "com_ptr.h"
 #include "dx_loader.h"
 #include "theme.h"
 #include <dwrite_1.h>
@@ -40,29 +41,9 @@ namespace {
 // [SECTION:INTERNAL_HELPERS] COM RAII wrapper, string matching, font capability probes, and UTF-16 helpers
 // ----------------------------------------------------------------------------
 
-// Minimal non-copyable COM smart pointer avoiding ATL/WRL header dependencies.
+// Minimal non-copyable COM smart pointer alias backed by ComPtr (safe swap-before-release).
 template <typename T>
-class LocalComPtr {
-public:
-    LocalComPtr() = default;
-    ~LocalComPtr() { reset(); }
-    LocalComPtr(const LocalComPtr&) = delete;
-    LocalComPtr& operator=(const LocalComPtr&) = delete;
-    void reset(T* p = nullptr) {
-        if (p_) p_->Release();
-        p_ = p;
-    }
-    T* get() const { return p_; }
-    T* operator->() const { return p_; }
-    explicit operator bool() const { return p_ != nullptr; }
-    T** put() {
-        reset();
-        return &p_;
-    }
-
-private:
-    T* p_ = nullptr;
-};
+using LocalComPtr = ComPtr<T>;
 
 bool iequals(std::wstring_view a, std::wstring_view b) {
     if (a.size() != b.size()) return false;
@@ -397,19 +378,37 @@ uint64_t g_prewarmGen = 0;
 bool g_prewarmReady = false;
 std::atomic<bool> g_prewarmRunning{false};
 std::atomic<bool> g_prewarmCancel{false};
-std::thread g_prewarmThread;
 
-// Invariant: caches AddRef'd (factory, fallback) pairs keyed by (factory, cjk, math); cleared on invalidation/shutdown.
+// RAII owner for the background prewarm thread so process teardown never hits std::terminate()
+// even if a caller forgets to invoke shutdownSystemFontPrewarm().
+struct PrewarmThreadOwner {
+    std::thread thread;
+    ~PrewarmThreadOwner() {
+        std::thread toJoin;
+        {
+            std::lock_guard<std::mutex> lock(g_prewarmMutex);
+            g_prewarmCancel.store(true, std::memory_order_release);
+            toJoin = std::move(thread);
+        }
+        g_prewarmCv.notify_all();
+        if (toJoin.joinable()) {
+            toJoin.join();
+        }
+    }
+};
+PrewarmThreadOwner g_prewarmThreadOwner;
+
+// Invariant: caches AddRef'd (factory, fallback) pairs keyed by (factory, cjk, math) via RAII ComPtr.
 struct FallbackEntry {
-    IDWriteFactory* factory = nullptr;
-    IDWriteFontFallback* obj = nullptr;
+    ComPtr<IDWriteFactory> factory;
+    ComPtr<IDWriteFontFallback> obj;
     std::wstring cjk;
     std::wstring math;
     uint64_t lastUsed = 0;
 
     void reset() {
-        if (obj) { obj->Release(); obj = nullptr; }
-        if (factory) { factory->Release(); factory = nullptr; }
+        obj.reset();
+        factory.reset();
         cjk.clear();
         math.clear();
         lastUsed = 0;
@@ -643,9 +642,11 @@ std::shared_ptr<const std::vector<InstalledFontInfo>> cachedSystemFonts() {
         if (g_fontCacheReady && g_fontCache) {
             return g_fontCache;
         }
-        if (g_prewarmRunning.load(std::memory_order_acquire)) {
+        if (g_prewarmRunning.load(std::memory_order_acquire) &&
+            !g_prewarmCancel.load(std::memory_order_acquire)) {
             g_prewarmCv.wait(lock, []() {
-                return !g_prewarmRunning.load(std::memory_order_acquire);
+                return !g_prewarmRunning.load(std::memory_order_acquire) ||
+                       g_prewarmCancel.load(std::memory_order_acquire);
             });
         }
         if (g_fontCacheReady && g_fontCache) {
@@ -690,8 +691,10 @@ void invalidateSystemFontCache() {
     g_fontCache.reset();
     g_fontCacheReady = false;
     ++g_catalogGen;
+    g_prewarmCancel.store(true, std::memory_order_release);
     g_prewarmedCatalog.clear();
     g_prewarmReady = false;
+    g_prewarmCv.notify_all();
 }
 
 void trimSystemFontCache() {
@@ -713,13 +716,13 @@ void prewarmSystemFontsAsync() {
     if (g_fontCacheReady) return;
     if (g_prewarmReady && g_prewarmGen == g_catalogGen) return;
     const uint64_t targetGen = g_catalogGen;
-    if (g_prewarmThread.joinable()) {
-        g_prewarmThread.join();
+    if (g_prewarmThreadOwner.thread.joinable()) {
+        g_prewarmThreadOwner.thread.join();
     }
     g_prewarmCancel.store(false, std::memory_order_release);
     g_prewarmRunning.store(true, std::memory_order_release);
     try {
-        g_prewarmThread = std::thread([targetGen]() {
+        g_prewarmThreadOwner.thread = std::thread([targetGen]() {
             // Win32: lower worker CPU priority without THREAD_MODE_BACKGROUND_BEGIN to avoid I/O priority inversion.
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             auto scanned = enumerateSystemFontsInternal(&g_prewarmCancel, targetGen > 1);
@@ -749,7 +752,7 @@ void shutdownSystemFontPrewarm() {
     {
         std::lock_guard<std::mutex> lock(g_prewarmMutex);
         g_prewarmCancel.store(true, std::memory_order_release);
-        toJoin = std::move(g_prewarmThread);
+        toJoin = std::move(g_prewarmThreadOwner.thread);
     }
     g_prewarmCv.notify_all();
     if (toJoin.joinable()) {
@@ -1231,12 +1234,11 @@ void applyFontFallback(
         {
             std::lock_guard<std::mutex> lock(g_fallbackMutex);
             for (auto& e : g_fallbackCache) {
-                if (e.obj && e.factory == dwriteFactory &&
+                if (e.obj && e.factory.get() == dwriteFactory &&
                     std::wstring_view(e.cjk) == cjkFamily &&
                     std::wstring_view(e.math) == mathFallbackFamily) {
                     e.lastUsed = ++g_fallbackStamp;
-                    e.obj->AddRef();
-                    cachedHit.reset(e.obj);
+                    cachedHit = e.obj;
                     break;
                 }
             }
@@ -1311,7 +1313,7 @@ void applyFontFallback(
         uint64_t minStamp = UINT64_MAX;
         for (size_t i = 0; i < g_fallbackCache.size(); ++i) {
             auto& e = g_fallbackCache[i];
-            if (e.obj && e.factory == dwriteFactory &&
+            if (e.obj && e.factory.get() == dwriteFactory &&
                 std::wstring_view(e.cjk) == cjkFamily &&
                 std::wstring_view(e.math) == mathFallbackFamily) {
                 e.lastUsed = ++g_fallbackStamp;
@@ -1331,10 +1333,9 @@ void applyFontFallback(
         if (!exists) {
             auto& slot = g_fallbackCache[victimIdx];
             slot.reset();
-            slot.factory = dwriteFactory;
-            slot.factory->AddRef();
-            slot.obj = customFallback.get();
-            slot.obj->AddRef();
+            dwriteFactory->AddRef();
+            slot.factory.reset(dwriteFactory);
+            slot.obj = customFallback;
             slot.cjk.assign(cjkFamily.data(), cjkFamily.size());
             slot.math.assign(mathFallbackFamily.data(), mathFallbackFamily.size());
             slot.lastUsed = ++g_fallbackStamp;

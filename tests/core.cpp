@@ -45,8 +45,10 @@
 #include "markdown.h"
 #include "math_ast.h"
 #include "mindmap.h"
+#include "preview_link.h"
 #include "scroll_sync.h"
 #include "single_instance.h"
+#include "spring_value.h"
 #include "syntax.h"
 #include "tab_bar.h"
 #include "theme.h"
@@ -2768,6 +2770,483 @@ int main() try {
 
             // Dynamic DirectComposition loader validates null out-pointer cleanly.
             REQUIRE(createDCompositionDeviceDynamic(nullptr, __uuidof(IUnknown), nullptr) == E_INVALIDARG);
+        }
+
+        // 7. v2.9.0 audit regressions: windowed preview scrollbars, fence/math parity checkpoints,
+        //    JS/flowchart DoS hardening, link sanitization & anchors, NSIS icon quoting & portable mode,
+        //    TOML/C#/Markdown-math/LaTeX-matrix/hotkeys fixes, NaN/Inf guards, and SpringValue.
+        {
+            // (a) Windowed preview global scrollbar coordinates (P0 #1).
+            const WindowedScrollbarMetrics wmMid = computeWindowedPreviewScrollbarMetrics(
+                8500.0, 8390, 8730, 10000, 1200.0, 3600.0, 900.0, true, true);
+            REQUIRE(std::isfinite(wmMid.ratio) && wmMid.ratio > 0.80 && wmMid.ratio < 0.90);
+            REQUIRE(std::isfinite(wmMid.thumbFrac) && wmMid.thumbFrac >= 0.02 && wmMid.thumbFrac <= 0.10);
+            const WindowedScrollbarMetrics wmTop = computeWindowedPreviewScrollbarMetrics(
+                0.0, 0, 340, 10000, 0.0, 3600.0, 900.0, false, true);
+            REQUIRE(wmTop.ratio == 0.0);
+            const WindowedScrollbarMetrics wmBot = computeWindowedPreviewScrollbarMetrics(
+                9999.0, 9660, 10000, 10000, 3600.0, 3600.0, 900.0, true, false);
+            REQUIRE(wmBot.ratio == 1.0);
+            const WindowedScrollbarMetrics wmNan = computeWindowedPreviewScrollbarMetrics(
+                std::numeric_limits<double>::quiet_NaN(), 0, 100, 1000,
+                std::numeric_limits<double>::infinity(), -5.0, 0.0, true, true);
+            REQUIRE(std::isfinite(wmNan.ratio) && std::isfinite(wmNan.thumbFrac));
+
+            // (b) CommonMark fence opener/closer rules + BlockStateCheckpointCache + mid-fence synthetic prefix (P0 #2).
+            char fc = 0;
+            size_t fl = 0;
+            REQUIRE(!detail::isFenceOpenerLine("```inline``` prose", fc, fl));
+            REQUIRE(detail::isFenceOpenerLine("```cpp", fc, fl) && fc == '`' && fl == 3u);
+            REQUIRE(detail::isFenceOpenerLine("~~~tilde~~~ info", fc, fl) && fc == '~' && fl == 3u);
+            REQUIRE(!detail::isFenceCloserLine("``` trailing text", '`', 3u));
+            REQUIRE(!detail::isFenceCloserLine("``", '`', 3u));
+            REQUIRE(detail::isFenceCloserLine("````   \t\r\n", '`', 3u));
+
+            std::vector<std::string> bigFenceDoc;
+            std::vector<size_t> bigStarts;
+            size_t bigOff = 0;
+            for (int i = 0; i < 2400; ++i) {
+                std::string ln;
+                if (i == 100) ln = "```cpp\n";
+                else if (i == 500) ln = "```\n";
+                else if (i == 505) ln = "# Real Heading After Code\n";
+                else if (i == 1400) ln = "$$\n";
+                else if (i == 1700) ln = "$$\n";
+                else if (i == 1705) ln = "Normal prose after math.\n";
+                else ln = "int line_" + std::to_string(i) + " = " + std::to_string(i) + "; // padding text for byte budget\n";
+                bigStarts.push_back(bigOff);
+                bigOff += ln.size();
+                bigFenceDoc.push_back(std::move(ln));
+            }
+            auto readBig = [&](int ln) -> std::string { return bigFenceDoc[static_cast<size_t>(ln)]; };
+            auto startBig = [&](int ln) -> size_t { return bigStarts[static_cast<size_t>(ln)]; };
+
+            BlockStateCheckpointCache cache;
+            cache.bindTab(42);
+            const BlockScanState stInCode = cache.stateBeforeLine(350, static_cast<int>(bigFenceDoc.size()), readBig);
+            REQUIRE(stInCode.inFence && stInCode.fenceChar == '`' && stInCode.fenceLen == 3u &&
+                    stInCode.fenceInfo == "cpp" && stInCode.openStartLine == 100);
+            const BlockScanState stAfterCode = cache.stateBeforeLine(505, static_cast<int>(bigFenceDoc.size()), readBig);
+            REQUIRE(!stAfterCode.inFence && !stAfterCode.inMath);
+            const BlockScanState stInMath = cache.stateBeforeLine(1550, static_cast<int>(bigFenceDoc.size()), readBig);
+            REQUIRE(!stInMath.inFence && stInMath.inMath && stInMath.openStartLine == 1400);
+            const BlockScanState stAfterMath = cache.stateBeforeLine(1705, static_cast<int>(bigFenceDoc.size()), readBig);
+            REQUIRE(!stAfterMath.inFence && !stAfterMath.inMath);
+            cache.invalidateFromLine(1200);
+            const BlockScanState stRequery = cache.stateBeforeLine(1550, static_cast<int>(bigFenceDoc.size()), readBig);
+            REQUIRE(stRequery.inMath && stRequery.openStartLine == 1400);
+
+            // Center deep inside the 400-line code block with tight maxBytes so sLine cannot expand to line 100:
+            // must synthesize ```cpp opener and NOT invert parity at line 500 closing fence.
+            const PreviewWindowSlice midFenceWin = computePreviewWindowSlice(
+                static_cast<int>(bigFenceDoc.size()), bigOff, 460, startBig, readBig,
+                40, 60, 4u * 1024u, 8u * 1024u, &cache);
+            REQUIRE(midFenceWin.startLine > 100);
+            REQUIRE(midFenceWin.syntheticPrefix == "```cpp\n");
+            REQUIRE(midFenceWin.syntheticPrefixLines == 1);
+            REQUIRE(midFenceWin.endLine <= 540); // Did not falsely extend +96 lines after line 500 closer!
+
+            // (c) Adversarial 240-byte JS template DoS and 1000-subgraph flowchart O(S) cap (P0 #4).
+            {
+                std::string evilJs = "const s = `";
+                for (int k = 0; k < 48; ++k) evilJs += "${`${";
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto jsToks = tokenizeCode(evilJs, "js");
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                REQUIRE(!jsToks.empty());
+                REQUIRE(elapsedMs < 500);
+            }
+            {
+                std::string deepFlow = "flowchart TD\n";
+                for (int k = 0; k < 900; ++k) {
+                    deepFlow += "subgraph G" + std::to_string(k) + "\n";
+                }
+                deepFlow += "A --> B\n";
+                for (int k = 0; k < 900; ++k) {
+                    deepFlow += "end\n";
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                const FlowGraph fg = parseFlowchart(deepFlow, "mermaid", 0);
+                REQUIRE(fg.subgraphs.size() == 512u);
+                const FlowLayout lf = layoutFlowchart(fg,
+                    [](const FlowNode&) -> FlowSizeF { return {80.0f, 32.0f}; });
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                REQUIRE(lf.nodes.size() == 2u);
+                REQUIRE(elapsedMs < 500);
+            }
+
+            // (d) Preview link sanitization, heading anchors, and relative Markdown links (P0 #5 + P3.3).
+            REQUIRE(classifyPreviewLink(L"javascript:alert(1)").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"file:///C:/Windows/win.ini").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"https://example.com\" --arg").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"https://example.com/a b").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"https://example.com\\path").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"https://example.com/\r\n").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"mailto:a@b.com%0d%0abcc:evil@x").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"https://").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"./evil.exe").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"\\\\server\\share\\doc.md").kind == PreviewLinkKind::Invalid);
+            REQUIRE(classifyPreviewLink(L"/etc/passwd.md").kind == PreviewLinkKind::Invalid);
+            {
+                const auto okUrl = classifyPreviewLink(L"  https://example.com/docs?q=1#top  ");
+                REQUIRE(okUrl.kind == PreviewLinkKind::ExternalUrl && okUrl.target == L"https://example.com/docs?q=1#top");
+                const auto wwwUrl = classifyPreviewLink(L"www.example.com");
+                REQUIRE(wwwUrl.kind == PreviewLinkKind::ExternalUrl && wwwUrl.target == L"https://www.example.com");
+                const auto mailUrl = classifyPreviewLink(L"user@example.com");
+                REQUIRE(mailUrl.kind == PreviewLinkKind::ExternalUrl && mailUrl.target == L"mailto:user@example.com");
+                const auto anchor = classifyPreviewLink(L"#%E4%B8%AD%E6%96%87-%E6%A0%87%E9%A2%98");
+                REQUIRE(anchor.kind == PreviewLinkKind::HeadingAnchor);
+                REQUIRE(headingMatchesAnchor(L"\u4E2D\u6587 \u6807\u9898", anchor.target, 0));
+                REQUIRE(headingMatchesAnchor(L"Overview & Goals", L"overview--goals", 0));
+                REQUIRE(headingMatchesAnchor(L"Section", L"section-1", 1));
+                const auto relMd = classifyPreviewLink(L"./docs/guide.markdown#install");
+                REQUIRE(relMd.kind == PreviewLinkKind::RelativeMarkdown);
+                REQUIRE(relMd.target == L"./docs/guide.markdown" && relMd.fragment == L"install");
+            }
+
+            // (e) NSIS quoted HKLM icon matching & portable HKCU skip (P1 #9).
+            REQUIRE(shellIconLocationsMatch(
+                L"\"C:\\Program Files\\Edit Markdown\\EditMarkdown.exe\",-102",
+                L"C:\\Program Files\\Edit Markdown\\EditMarkdown.exe,-102"));
+            REQUIRE(shellIconLocationsMatch(
+                L"\"c:\\program files\\edit markdown\\editmarkdown.exe\",0",
+                L"C:\\Program Files\\Edit Markdown\\EditMarkdown.exe,0"));
+            REQUIRE(!shellIconLocationsMatch(
+                L"\"C:\\Program Files\\Edit Markdown\\EditMarkdown.exe\",-102",
+                L"C:\\Program Files\\Edit Markdown\\EditMarkdown.exe,0"));
+            {
+                const std::wstring mockRoot = L"Software\\EditMarkdownNsisTest_" + testPid;
+                const std::wstring mockMachine = mockRoot + L"\\Machine";
+                const std::wstring mockUser = mockRoot + L"\\User";
+                struct MockRegGuard {
+                    std::wstring prefix;
+                    ~MockRegGuard() {
+                        if (!prefix.empty()) RegDeleteTreeW(HKEY_CURRENT_USER, prefix.c_str());
+                    }
+                } mockGuard{mockRoot};
+                RegDeleteTreeW(HKEY_CURRENT_USER, mockRoot.c_str());
+
+                const std::wstring instExe = L"C:\\Program Files\\Edit Markdown\\EditMarkdown.exe";
+                FileAssociationOptions seedOpts{};
+                seedOpts.targetRoot = HKEY_CURRENT_USER;
+                seedOpts.rootPrefix = mockMachine;
+                seedOpts.skipIfMachineUpToDate = false;
+                seedOpts.notifyShell = false;
+                const auto seeded = ensureMarkdownFileAssociations(instExe, seedOpts);
+                REQUIRE(seeded.ok && seeded.changed);
+
+                // Overwrite DefaultIcon / ApplicationIcon with NSIS-style quoted strings.
+                auto writeQuotedIcon = [&](const std::wstring& relKey, const wchar_t* valName, const std::wstring& val) {
+                    HKEY k = nullptr;
+                    const std::wstring full = mockMachine + L"\\" + relKey;
+                    REQUIRE(RegOpenKeyExW(HKEY_CURRENT_USER, full.c_str(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS);
+                    REQUIRE(RegSetValueExW(k, valName, 0, REG_SZ,
+                        reinterpret_cast<const BYTE*>(val.c_str()),
+                        static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+                    RegCloseKey(k);
+                };
+                const std::wstring qFileIcon = L"\"" + instExe + L"\",-102";
+                const std::wstring qAppIcon = L"\"" + instExe + L"\",0";
+                writeQuotedIcon(L"Software\\Classes\\EditMarkdown.Document\\DefaultIcon", nullptr, qFileIcon);
+                writeQuotedIcon(L"Software\\Classes\\EditMarkdown.Document\\Application", L"ApplicationIcon", qAppIcon);
+                writeQuotedIcon(L"Software\\Classes\\Applications\\EditMarkdown.exe\\DefaultIcon", nullptr, qFileIcon);
+                writeQuotedIcon(L"Software\\Edit Markdown\\Capabilities", L"ApplicationIcon", qAppIcon);
+
+                FileAssociationOptions checkOpts{};
+                checkOpts.targetRoot = HKEY_CURRENT_USER;
+                checkOpts.rootPrefix = mockUser;
+                checkOpts.machineRoot = HKEY_CURRENT_USER;
+                checkOpts.machineRootPrefix = mockMachine;
+                checkOpts.skipIfMachineUpToDate = true;
+                checkOpts.notifyShell = false;
+                const auto skipped = ensureMarkdownFileAssociations(instExe, checkOpts);
+                REQUIRE(skipped.ok && !skipped.changed && skipped.usedMachineRegistration);
+
+                // Portable path skips HKCU auto-registration when skipInPortableMode is enabled.
+                const std::filesystem::path portableDir = std::filesystem::temp_directory_path() / (L"moying-port-" + testPid);
+                const TempPathGuard portGuard{portableDir};
+                std::filesystem::create_directories(portableDir);
+                const std::wstring portExe = (portableDir / L"EditMarkdown.exe").wstring();
+                REQUIRE(isPortableExecutablePath(portExe));
+                FileAssociationOptions portOpts{};
+                portOpts.targetRoot = HKEY_CURRENT_USER;
+                portOpts.rootPrefix = mockUser;
+                portOpts.skipIfMachineUpToDate = false;
+                portOpts.skipInPortableMode = true;
+                portOpts.notifyShell = false;
+                const auto portRes = ensureMarkdownFileAssociations(portExe, portOpts);
+                REQUIRE(portRes.ok && !portRes.changed);
+            }
+
+            // (f) TOML multiline non-overlapping tokens & C# verbatim/interpolated strings (P2 #16).
+            {
+                const std::string tomlSrc = "k = \"\"\"\n    indented\n    line\"\"\"\n";
+                const auto toks = tokenizeCode(tomlSrc, "toml");
+                REQUIRE(!toks.empty());
+                uint32_t prevEnd = 0;
+                for (const auto& sp : toks) {
+                    REQUIRE(sp.start >= prevEnd);
+                    prevEnd = sp.start + sp.length;
+                }
+                const size_t indPos = tomlSrc.find("    indented");
+                REQUIRE(tokenAt(toks, indPos) == CodeToken::String);
+            }
+            {
+                const std::string csSrc = "var a = @\"a \"\"b\"\" @@\";\nvar b = $\"x={a == \"y\"}\";\n";
+                const auto toks = tokenizeCode(csSrc, "csharp");
+                const size_t dqPos = csSrc.find("\"\"b");
+                const size_t atAtPos = csSrc.find("@@");
+                const size_t lastBrace = csSrc.rfind('}');
+                const size_t lastQuote = csSrc.rfind('"');
+                REQUIRE(tokenAt(toks, dqPos) == CodeToken::Escape);
+                REQUIRE(tokenAt(toks, atAtPos) == CodeToken::String);
+                REQUIRE(tokenAt(toks, lastBrace) == CodeToken::Escape);
+                REQUIRE(tokenAt(toks, lastQuote) == CodeToken::String);
+            }
+
+            // (g) Editor Markdown math highlighting parity (\(...\), \[...\], bare \begin{align}, $$ trailing text) (P2 #16).
+            {
+                const std::string mdMath =
+                    "Inline \\(x^2 + 1\\) text\n\n"
+                    "\\[\n\\frac{a}{b}\n\\]\n\n"
+                    "\\begin{align}\na &= b\n\\end{align}\n\n"
+                    "$$\ny = 1\n$$ trailing **bold**\n";
+                const auto st = highlight(mdMath);
+                REQUIRE(st.size() == mdMath.size());
+                const size_t lpPos = mdMath.find("\\(");
+                const size_t rpPos = mdMath.find("\\)");
+                REQUIRE(st[lpPos] == MathDelim && st[rpPos] == MathDelim);
+                REQUIRE(isMathSyntax(st[lpPos + 2]));
+
+                const size_t lbPos = mdMath.find("\\[");
+                const size_t fracPos = mdMath.find("\\frac");
+                const size_t rbPos = mdMath.find("\\]");
+                REQUIRE(st[lbPos] == MathDelim && st[rbPos] == MathDelim);
+                REQUIRE(st[fracPos] == MathCommand);
+
+                const size_t alignPos = mdMath.find("\\begin{align}");
+                REQUIRE(isMathSyntax(st[alignPos]));
+                REQUIRE(isMathSyntax(st[mdMath.find("a &= b")]));
+
+                const size_t boldPos = mdMath.find("bold");
+                REQUIRE(st[boldPos] == Strong);
+            }
+
+            // (h) LaTeX matrix missing argument does not swallow '&', '\\', or '\end' (P2 #16).
+            {
+                const MathNode mat = parseLatexMath(
+                    L"\\begin{pmatrix} \\hat & \\mathbf \\\\ \\overset{a} & b \\end{pmatrix}");
+                REQUIRE(mat.kind == MathNodeKind::Matrix);
+                REQUIRE(mat.rows.size() == 2u);
+                REQUIRE(mat.rows[0].size() == 2u);
+                REQUIRE(mat.rows[1].size() == 2u);
+            }
+
+            // (i) Hotkeys JSON surrogate pairs and strict rejection of null/array bindings (P2 #16).
+            {
+                HotkeyManager hk;
+                const KeyChord custom{kModCtrl | kModAlt, 'K'};
+                hk.setChord(HotkeyAction::Save, custom);
+                REQUIRE(hk.chordFor(HotkeyAction::Save) == custom);
+                REQUIRE(!hk.loadFromJson("{\"version\":1,\"bindings\":null}"));
+                REQUIRE(hk.chordFor(HotkeyAction::Save) == custom);
+                REQUIRE(!hk.loadFromJson("{\"version\":1,\"bindings\":[]}"));
+                REQUIRE(hk.chordFor(HotkeyAction::Save) == custom);
+                REQUIRE(hk.loadFromJson("{\"version\":1,\"note\":\"\\uD83D\\uDE00\",\"bindings\":{\"file.save\":\"Ctrl+Alt+J\"}}"));
+                REQUIRE(hk.chordFor(HotkeyAction::Save) == (KeyChord{kModCtrl | kModAlt, 'J'}));
+            }
+
+            // (j) Non-finite guards in scroll_sync.h / incremental_reflow.h and SpringValue convergence (P2 #17 + P3.1).
+            {
+                const double dNan = std::numeric_limits<double>::quiet_NaN();
+                const float fNan = std::numeric_limits<float>::quiet_NaN();
+                const auto anchors = normalizeScrollAnchors({{dNan, 10.0}, {5.0, 50.0}}, 10, dNan);
+                REQUIRE(anchors.size() >= 2u);
+                REQUIRE(std::isfinite(interpLineToY(anchors, dNan)));
+                REQUIRE(std::isfinite(interpYToLine(anchors, dNan)));
+                REQUIRE(std::isfinite(previewYForSourceLine(anchors, 2.0, 10.0, dNan)));
+                REQUIRE(std::isfinite(sourceLineForPreviewY(anchors, 20.0, 10.0, dNan)));
+
+                const ResizeAnchor ra = captureResizeAnchor({{fNan, fNan, false}, {100.0f, 50.0f, false}}, fNan, fNan);
+                REQUIRE(ra.valid && std::isfinite(ra.frac));
+                REQUIRE(std::isfinite(resolveAnchoredScrollY(ra, fNan, fNan, fNan)));
+                REQUIRE(std::isfinite(estimateScaledBlockHeight(100.0f, 50.0f, fNan, fNan)));
+                const ExactReflowWindow ew = computeExactReflowWindow({fNan, 40.0f, 60.0f}, 1u, fNan);
+                REQUIRE(ew.start <= ew.end && ew.end <= 3u);
+
+                SpringValue sp;
+                sp.snap(0.0);
+                REQUIRE(sp.setTarget(1.0));
+                int steps = 0;
+                while (sp.active && steps < 200) {
+                    sp.step(0.016);
+                    ++steps;
+                }
+                REQUIRE(!sp.active && std::abs(sp.pos - 1.0) < 1e-6);
+                sp.pos = dNan;
+                sp.active = true;
+                REQUIRE(!sp.step(0.016));
+                REQUIRE(sp.pos == 1.0 && sp.vel == 0.0);
+            }
+
+            // (k) Large-doc continuous scroll non-starvation, tall-viewport pixel recenter,
+            // chunked block-state checkpoint scan, and sync-scroll-OFF edit impact isolation.
+            {
+                // 1. WindowedSlideScheduler: continuous 125 Hz scroll stream for 2 seconds across 50,000 lines
+                // must continuously dispatch slices (~28 Hz) without SetTimer reset starvation or parse preemption.
+                WindowedSlideScheduler sched;
+                int dispatches = 0;
+                double parseEndMs = -1.0;
+                double lastDispatchedAnchor = -1.0;
+                for (int tick = 0; tick < 250; ++tick) {
+                    const double nowMs = tick * 8.0; // 125 Hz wheel/VSync stream
+                    if (parseEndMs >= 0.0 && nowMs >= parseEndMs) {
+                        parseEndMs = -1.0;
+                        const auto follow = sched.onParseCompleted(nowMs, sched.hasPending());
+                        if (follow.action == WindowedSlideAction::DispatchNow) {
+                            WindowedSlideRequest r{};
+                            REQUIRE(sched.consumePendingForDispatch(nowMs, r));
+                            ++dispatches;
+                            lastDispatchedAnchor = r.anchorLine;
+                            parseEndMs = nowMs + 12.0;
+                        }
+                    }
+                    WindowedSlideRequest req{};
+                    req.anchorLine = static_cast<double>(tick * 200);
+                    req.outOfBounds = true;
+                    const auto dec = sched.request(req, nowMs);
+                    if (dec.action == WindowedSlideAction::DispatchNow) {
+                        WindowedSlideRequest r{};
+                        REQUIRE(sched.consumePendingForDispatch(nowMs, r));
+                        ++dispatches;
+                        lastDispatchedAnchor = r.anchorLine;
+                        parseEndMs = nowMs + 12.0;
+                    }
+                }
+                // Even without any WM_TIMER firing during the entire 2-second burst, leading-edge
+                // cadence dispatches continuously (>= 45 slices in 2000 ms at 35 ms throttle).
+                REQUIRE(dispatches >= 45);
+                REQUIRE(lastDispatchedAnchor >= 48000.0);
+
+                // Verify timer is NOT reset/extended when rapid ticks arrive before throttle deadline.
+                sched.resetAll();
+                auto d0 = sched.request({1000.0, false, false, true}, 0.0);
+                REQUIRE(d0.action == WindowedSlideAction::DispatchNow);
+                WindowedSlideRequest consumed{};
+                REQUIRE(sched.consumePendingForDispatch(0.0, consumed));
+                REQUIRE(sched.inFlight());
+                // Incoming ticks while in-flight coalesce without preemption.
+                REQUIRE(sched.request({1200.0, false, false, true}, 8.0).action == WindowedSlideAction::None);
+                REQUIRE(sched.request({1400.0, false, false, true}, 14.0).action == WindowedSlideAction::None);
+                // Parse finishes at 15 ms -> arms timer for remaining 20 ms (deadline 35 ms).
+                const auto dDone = sched.onParseCompleted(15.0, true);
+                REQUIRE(dDone.action == WindowedSlideAction::ArmTimer && dDone.timerDelayMs == 20u);
+                // Further ticks at 22 ms and 30 ms update anchor but MUST NOT re-arm/reset timer!
+                REQUIRE(sched.request({1600.0, false, false, true}, 22.0).action == WindowedSlideAction::None);
+                REQUIRE(sched.request({1800.0, false, false, true}, 30.0).action == WindowedSlideAction::None);
+                REQUIRE(sched.timerArmed());
+                REQUIRE(sched.onTimerFired(35.0, consumed));
+                REQUIRE(consumed.anchorLine == 1800.0);
+                // Slow parse (> 35 ms) immediately dispatches pending work on completion.
+                REQUIRE(sched.request({2500.0, false, false, true}, 55.0).action == WindowedSlideAction::None);
+                const auto dSlow = sched.onParseCompleted(95.0, true);
+                REQUIRE(dSlow.action == WindowedSlideAction::DispatchNow);
+
+                // 2. Pixel-aware previewWindowNeedsRecenter prevents tall-viewport deadlock at slice edges
+                // without oscillating on freshly centered slices (~32% scroll pos).
+                REQUIRE(!previewWindowNeedsRecenter(5270.0, 5000, 5340, 50000, 45)); // Line-only misses tall viewport
+                REQUIRE(previewWindowNeedsRecenter(5270.0, 5000, 5340, 50000, 2200.0, 2200.0, 1800.0, true, true, 45));
+                REQUIRE(!previewWindowNeedsRecenter(5110.0, 5000, 5340, 50000, 700.0, 2200.0, 1800.0, true, true, 45));
+                REQUIRE(previewWindowNeedsRecenter(5060.0, 5000, 5340, 50000, 100.0, 2200.0, 1800.0, true, true, 45));
+                REQUIRE(!previewWindowNeedsRecenter(10.0, 0, 340, 50000, 0.0, 2200.0, 1800.0, false, true, 45));
+                REQUIRE(!previewWindowNeedsRecenter(49930.0, 49660, 50000, 50000, 2200.0, 2200.0, 1800.0, true, false, 45));
+
+                // 3. Chunked BlockStateCheckpointCache matches per-line scan across 4,500 lines with CRLF/LF fences & math.
+                std::string bigDoc;
+                std::vector<size_t> lineStarts;
+                std::vector<std::string> lineTexts;
+                auto appendLine = [&](std::string text, const char* eol) {
+                    lineStarts.push_back(bigDoc.size());
+                    lineTexts.push_back(text);
+                    bigDoc.append(text);
+                    bigDoc.append(eol);
+                };
+                for (int i = 0; i < 4500; ++i) {
+                    if (i == 500) appendLine("```cpp", "\r\n");
+                    else if (i == 1600) appendLine("```", "\r\n");
+                    else if (i == 2200) appendLine("> $$", "\n");
+                    else if (i > 2200 && i < 3100) appendLine("> x_" + std::to_string(i) + " = 1", "\n");
+                    else if (i == 3100) appendLine("> $$", "\n");
+                    else if (i == 4000) appendLine("~~~~python", "\n");
+                    else appendLine("plain line " + std::to_string(i), (i % 2 == 0) ? "\r\n" : "\n");
+                }
+                const int totalLines = static_cast<int>(lineTexts.size());
+                BlockStateCheckpointCache refCache;
+                BlockStateCheckpointCache chunkCache;
+                refCache.bindTab(1);
+                chunkCache.bindTab(1);
+                int chunkCalls = 0;
+                int fallbackLineCalls = 0;
+                for (int probe : {0, 501, 1024, 1599, 1601, 2500, 3101, 4499}) {
+                    const BlockScanState sRef = refCache.stateBeforeLine(
+                        probe, totalLines, [&](int ln) { return lineTexts[static_cast<size_t>(ln)]; });
+                    const BlockScanState sChunk = chunkCache.stateBeforeLineChunked(
+                        probe, totalLines, bigDoc.size(),
+                        [&](int ln) -> size_t {
+                            return (ln < totalLines) ? lineStarts[static_cast<size_t>(ln)] : bigDoc.size();
+                        },
+                        [&](size_t b0, size_t b1) -> std::string {
+                            ++chunkCalls;
+                            return bigDoc.substr(b0, b1 - b0);
+                        },
+                        [&](int ln) -> std::string {
+                            ++fallbackLineCalls;
+                            return lineTexts[static_cast<size_t>(ln)];
+                        });
+                    REQUIRE(sameBlockContext(sRef, sChunk));
+                    REQUIRE(sRef.openStartLine == sChunk.openStartLine);
+                }
+                REQUIRE(fallbackLineCalls == 0);
+                REQUIRE(chunkCalls <= 16);
+                REQUIRE(chunkCache.stateBeforeLine(1200, totalLines,
+                    [&](int ln) { return lineTexts[static_cast<size_t>(ln)]; }).inFence);
+                REQUIRE(chunkCache.stateBeforeLine(2500, totalLines,
+                    [&](int ln) { return lineTexts[static_cast<size_t>(ln)]; }).inMath);
+                REQUIRE(chunkCache.stateBeforeLine(4499, totalLines,
+                    [&](int ln) { return lineTexts[static_cast<size_t>(ln)]; }).fenceInfo == "python");
+
+                // 4. classifyWindowedEditImpact & sameBlockContext (Sync-Scroll-OFF isolation).
+                REQUIRE(classifyWindowedEditImpact(1500, 0, 1000, 1340) == WindowedEditImpact::AfterWindow);
+                REQUIRE(classifyWindowedEditImpact(1341, 5, 1000, 1340) == WindowedEditImpact::AfterWindow);
+                REQUIRE(classifyWindowedEditImpact(1340, 0, 1000, 1340) == WindowedEditImpact::OverlapsWindow);
+                REQUIRE(classifyWindowedEditImpact(500, 10, 1000, 1340) == WindowedEditImpact::BeforeWindow);
+                REQUIRE(classifyWindowedEditImpact(990, -5, 1000, 1340) == WindowedEditImpact::BeforeWindow);
+                REQUIRE(classifyWindowedEditImpact(999, 0, 1000, 1340) == WindowedEditImpact::OverlapsWindow);
+                REQUIRE(classifyWindowedEditImpact(995, -10, 1000, 1340) == WindowedEditImpact::OverlapsWindow);
+                REQUIRE(classifyWindowedEditImpact(1100, 1, 1000, 1340) == WindowedEditImpact::OverlapsWindow);
+
+                BlockScanState ctxA{};
+                ctxA.inFence = true; ctxA.fenceChar = '`'; ctxA.fenceLen = 3; ctxA.fenceInfo = "cpp"; ctxA.openStartLine = 500;
+                BlockScanState ctxB = ctxA;
+                ctxB.openStartLine = 510; // Shifted by +10 lines inserted above; entering context unchanged!
+                REQUIRE(sameBlockContext(ctxA, ctxB));
+                ctxB.fenceInfo = "rust";
+                REQUIRE(!sameBlockContext(ctxA, ctxB));
+
+                // 5. Truncated mid-doc slice exact 1:1 anchor mapping when edMaxTopDocLine == 0.0 (no tail-blend warp).
+                const auto midAnchors = normalizeScrollAnchors(
+                    {{0.0, 0.0}, {100.0, 2000.0}, {200.0, 4000.0}, {340.0, 6800.0}},
+                    340, 6800.0);
+                const double pvMaxMid = 5900.0; // 900 px viewport -> bottom of scroll is line 295, NOT 340!
+                const double y250 = previewYForSourceLine(midAnchors, 250.0, 0.0, pvMaxMid);
+                REQUIRE(std::abs(y250 - 5000.0) < 1e-6);
+                const double rt250 = sourceLineForPreviewY(midAnchors, y250, 0.0, pvMaxMid);
+                REQUIRE(std::abs(rt250 - 250.0) < 1e-6);
+                const double rtBottom = sourceLineForPreviewY(midAnchors, pvMaxMid, 0.0, pvMaxMid);
+                REQUIRE(std::abs(rtBottom - 295.0) < 1e-6);
+            }
         }
     }
 #undef REQUIRE

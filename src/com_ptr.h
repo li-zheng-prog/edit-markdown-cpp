@@ -42,8 +42,9 @@ public:
         return *this;
     }
     void reset(T* p = nullptr) {
-        if (ptr_) ptr_->Release();
+        T* old = ptr_;
         ptr_ = p;
+        if (old) old->Release();
     }
     T* get() const noexcept { return ptr_; }
     T* operator->() const noexcept { return ptr_; }

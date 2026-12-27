@@ -11,15 +11,28 @@ Geometry (Apple iOS app-icon spec):
     (ink width stays 73 % of the side).
   * everything outside the squircle is transparent (alpha = 0).
 
-Usage: python make_icon.py
+Usage:
+  python make_icon.py [--src logo_src.png] [--out icon_1024_ios_squircle.png]
+                      [--preview icon_preview.png] [--zoom icon_corner_zoom.png]
 """
+import argparse
+from pathlib import Path
 import numpy as np
 from PIL import Image
 
-SRC = r"D:\Data\文档\deepseek-harness\default-workspace\logo_src.png"
-OUT = r"D:\Data\文档\deepseek-harness\default-workspace\icon_1024_ios_squircle.png"
-PREVIEW = r"D:\Data\文档\deepseek-harness\default-workspace\icon_preview.png"
-ZOOM = r"D:\Data\文档\deepseek-harness\default-workspace\icon_corner_zoom.png"
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+parser = argparse.ArgumentParser(description="Generate Apple-squircle 1024x1024 Edit Markdown app icon.")
+parser.add_argument("--src", type=Path, default=SCRIPT_DIR / "logo_src.png", help="Input 1824x1824 grayscale logo PNG")
+parser.add_argument("--out", type=Path, default=SCRIPT_DIR / "icon_1024_ios_squircle.png", help="Output 1024x1024 RGBA icon PNG")
+parser.add_argument("--preview", type=Path, default=SCRIPT_DIR / "icon_preview.png", help="Output contact-sheet preview PNG")
+parser.add_argument("--zoom", type=Path, default=SCRIPT_DIR / "icon_corner_zoom.png", help="Output corner zoom inspection PNG")
+args = parser.parse_args()
+
+SRC = args.src
+OUT = args.out
+PREVIEW = args.preview
+ZOOM = args.zoom
 
 S = 1024          # output side
 N_EXP = 5.0       # superellipse exponent (= Apple squircle)

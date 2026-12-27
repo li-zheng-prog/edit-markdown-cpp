@@ -1420,6 +1420,9 @@ void clearTransparent(HDC dc, const RECT& r) {
             return;
         }
         if (t_activeGraphics) {
+            if (t_activeBuffer) {
+                t_activeBuffer->flushGdiIfNeeded();
+            }
             Gdiplus::Graphics& g = *t_activeGraphics;
             const auto oldSmooth = g.GetSmoothingMode();
             const auto oldOffset = g.GetPixelOffsetMode();
@@ -1440,6 +1443,9 @@ void fillSolid(HDC dc, const RECT& r, COLORREF color) {
     if (r.right <= r.left || r.bottom <= r.top) return;
     // Win32: GDI ExtTextOutW(ETO_OPAQUE) zeroes alpha bytes on 32bpp DIBs; use GDI+ SourceCopy on alphaAware buffers.
     if (dc && dc == t_activeDc && t_activeGraphics && t_activeAlphaAware) {
+        if (t_activeBuffer) {
+            t_activeBuffer->flushGdiIfNeeded();
+        }
         Gdiplus::Graphics& g = *t_activeGraphics;
         const auto oldSmooth = g.GetSmoothingMode();
         const auto oldOffset = g.GetPixelOffsetMode();

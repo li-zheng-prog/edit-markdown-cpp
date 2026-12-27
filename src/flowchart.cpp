@@ -711,6 +711,7 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
     (void)lang;
     static constexpr size_t kMaxFlowNodes = 2000;
     static constexpr size_t kMaxFlowEdges = 8000;
+    static constexpr size_t kMaxFlowSubgraphs = 512;
     FlowGraph g{};
     std::unordered_map<std::string, uint32_t> idToIndex;
     std::vector<int> subgraphStack;
@@ -814,6 +815,11 @@ FlowGraph parseFlowchart(std::string_view codeUtf8, std::string_view lang, int b
             }
 
             if (startsWithCI(stmt, "subgraph") && (stmt.size() == 8 || isSpace(stmt[8]))) {
+                if (g.subgraphs.size() >= kMaxFlowSubgraphs) {
+                    // Preserve nesting stack balance so matching `end` closes the capped level cleanly.
+                    subgraphStack.push_back(subgraphStack.empty() ? -1 : subgraphStack.back());
+                    continue;
+                }
                 FlowSubgraph sg{};
                 sg.id = static_cast<int>(g.subgraphs.size());
                 sg.parentId = subgraphStack.empty() ? -1 : subgraphStack.back();
@@ -1161,18 +1167,35 @@ FlowLayout layoutFlowchart(
     if (!graph.subgraphs.empty()) {
         const size_t sgCount = graph.subgraphs.size();
         std::vector<int> sgDepth(sgCount, 0);
-        std::vector<uint8_t> visited(sgCount, 0);
+        // O(S) iterative 3-color memoized parent-chain depth (0=unvisited, 1=on-stack, 2=done).
+        std::vector<uint8_t> color(sgCount, 0);
+        std::vector<size_t> chain;
+        chain.reserve(32);
         for (size_t i = 0; i < sgCount; ++i) {
-            std::fill(visited.begin(), visited.end(), uint8_t{0});
-            visited[i] = 1;
-            int p = graph.subgraphs[i].parentId;
-            int d = 0;
-            while (p >= 0 && static_cast<size_t>(p) < sgCount && !visited[static_cast<size_t>(p)]) {
-                visited[static_cast<size_t>(p)] = 1;
-                ++d;
-                p = graph.subgraphs[static_cast<size_t>(p)].parentId;
+            if (color[i] == 2) continue;
+            chain.clear();
+            int cur = static_cast<int>(i);
+            int baseDepth = 0;
+            while (cur >= 0 && static_cast<size_t>(cur) < sgCount) {
+                const size_t u = static_cast<size_t>(cur);
+                if (color[u] == 2) {
+                    baseDepth = sgDepth[u] + 1;
+                    break;
+                }
+                if (color[u] == 1) {
+                    // Cycle guard: break cleanly without re-traversing.
+                    baseDepth = 0;
+                    break;
+                }
+                color[u] = 1;
+                chain.push_back(u);
+                cur = graph.subgraphs[u].parentId;
             }
-            sgDepth[i] = d;
+            for (size_t k = chain.size(); k > 0; --k) {
+                const size_t u = chain[k - 1];
+                sgDepth[u] = baseDepth++;
+                color[u] = 2;
+            }
         }
         std::vector<size_t> order(sgCount);
         std::iota(order.begin(), order.end(), 0);

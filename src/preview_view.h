@@ -86,10 +86,17 @@ public:
     // Called immediately on direct user vertical scroll input (wheel, keys, scrollbar, edge-select)
     // before smooth-scroll animation steps so the host can transfer scroll-sync leadership cleanly.
     void setUserScrollInputCallback(std::function<void()> cb);
+    // Called when user vertical scroll input attempts to scroll past [0, maxScrollPx()] (deltaPx < 0 at top, > 0 at bottom),
+    // allowing windowed large-document hosts to slide past a truncated slice boundary even when clamped at an edge.
+    void setOverscrollCallback(std::function<void(double deltaPx)> cb);
     // Called when scroll metrics (range/page/pos) change or on wheel activity; userActivity distinguishes input.
     void setScrollMetricsCallback(std::function<void(bool userActivity)> cb);
     // Called with a 0-based Markdown source line index when the user clicks a mindmap or flowchart node.
     void setSourceLineCallback(std::function<void(int)> cb);
+    // Called when the user clicks a safe relative Markdown link (e.g. ./other.md or docs/a.md#sec).
+    void setRelativeLinkCallback(std::function<void(std::wstring_view path, std::wstring_view fragment)> cb);
+    // Scrolls the preview to the heading matching a GitHub-style `#anchor` slug; returns true if found.
+    bool scrollToHeadingAnchor(std::wstring_view anchor, bool animate = true);
 
     // Returns normalized vertical scroll progress in [0.0, 1.0], or 0.0 when content fits without scrolling.
     double scrollRatio() const;
@@ -109,6 +116,10 @@ public:
     double sourceLineForScrollY(float yPx, double edMaxTopDocLine) const;
     // Scrolls directly to yPx (physical pixels), clearing savedScrollRatio without firing scrollCallback.
     void setScrollYPx(float yPx, bool animate = false);
+    // Returns remaining smooth-scroll distance (target - current) in physical pixels, or 0 if idle.
+    double remainingSmoothScrollDeltaPx() const;
+    // Repositions to yPx (suppressing callbacks) and continues active smooth-scroll momentum by remainingDeltaPx.
+    void continueSmoothScrollAt(float yPx, double remainingDeltaPx);
     // Immediately stops any active smooth-scroll animation without firing scrollCallback.
     void cancelSmoothScroll();
     // Cancels any active smooth scroll animation and jumps immediately to scrollYPx = 0 without firing scrollCallback.

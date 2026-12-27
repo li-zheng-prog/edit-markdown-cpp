@@ -231,22 +231,6 @@ std::string makeMathQuotePrefix(int depth, size_t indentCols) {
     return out;
 }
 
-bool isBareMathEnvironmentName(std::string_view env) {
-    static constexpr std::string_view kEnvs[] = {
-        "equation", "equation*",
-        "align", "align*", "aligned",
-        "gather", "gather*", "gathered",
-        "multline", "multline*",
-        "flalign", "flalign*",
-        "alignat", "alignat*",
-        "eqnarray", "eqnarray*",
-    };
-    for (auto name : kEnvs) {
-        if (env == name) return true;
-    }
-    return false;
-}
-
 bool looksLikeTableRow(std::string_view line, size_t from) {
     bool hasPipe = false;
     bool inCode = false;
@@ -589,6 +573,22 @@ std::string preprocessInlineMathOnLine(
 // ----------------------------------------------------------------------------
 // [SECTION:MARKDOWN_MATH_EXTRACTOR] Blockquote/delimiter helpers and multi-line Markdown extractor
 // ----------------------------------------------------------------------------
+
+bool isBareMathEnvironmentName(std::string_view env) {
+    static constexpr std::string_view kEnvs[] = {
+        "equation", "equation*",
+        "align", "align*", "aligned",
+        "gather", "gather*", "gathered",
+        "multline", "multline*",
+        "flalign", "flalign*",
+        "alignat", "alignat*",
+        "eqnarray", "eqnarray*",
+    };
+    for (auto name : kEnvs) {
+        if (env == name) return true;
+    }
+    return false;
+}
 
 MathLinePrefix scanMathLinePrefix(std::string_view line, int maxQuoteDepth) {
     MathLinePrefix info{};
@@ -2454,7 +2454,7 @@ private:
             }
 
             if (cmd == L"substack") {
-                MathNode inner = parseRequiredArg(depth + 1);
+                MathNode inner = parseRequiredArg(depth + 1, inMatrixCell);
                 if (inner.kind == MathNodeKind::Matrix) {
                     inner.isSmall = true;
                 }
@@ -2462,8 +2462,8 @@ private:
             }
 
             if (cmd == L"overset" || cmd == L"stackrel") {
-                MathNode over = parseRequiredArg(depth + 1);
-                MathNode base = parseRequiredArg(depth + 1);
+                MathNode over = parseRequiredArg(depth + 1, inMatrixCell);
+                MathNode base = parseRequiredArg(depth + 1, inMatrixCell);
                 MathNode n{};
                 n.kind = MathNodeKind::OverUnder;
                 n.children.push_back(std::move(base));
@@ -2472,8 +2472,8 @@ private:
                 return n;
             }
             if (cmd == L"underset") {
-                MathNode under = parseRequiredArg(depth + 1);
-                MathNode base = parseRequiredArg(depth + 1);
+                MathNode under = parseRequiredArg(depth + 1, inMatrixCell);
+                MathNode base = parseRequiredArg(depth + 1, inMatrixCell);
                 MathNode n{};
                 n.kind = MathNodeKind::OverUnder;
                 n.children.push_back(std::move(base));
@@ -2485,7 +2485,7 @@ private:
             if (cmd == L"xrightarrow" || cmd == L"xleftarrow" || cmd == L"xleftrightarrow" ||
                 cmd == L"xRightarrow" || cmd == L"xLeftarrow" || cmd == L"xLeftrightarrow") {
                 MathNode under = parseOptionalBracketArg(depth + 1);
-                MathNode over = parseRequiredArg(depth + 1);
+                MathNode over = parseRequiredArg(depth + 1, inMatrixCell);
                 MathNode n{};
                 n.kind = MathNodeKind::ExtArrow;
                 n.arrowKind = cmd;
@@ -2498,7 +2498,7 @@ private:
                 MathNode n{};
                 n.kind = MathNodeKind::Accent;
                 n.accent = ak;
-                n.children.push_back(parseRequiredArg(depth + 1));
+                n.children.push_back(parseRequiredArg(depth + 1, inMatrixCell));
                 return n;
             };
             if (cmd == L"hat") return makeAccent(MathAccentKind::Hat);
@@ -2542,55 +2542,55 @@ private:
             if (cmd == L"textit") return parseTextModeArg(MathStyle::Italic, depth + 1);
             if (cmd == L"texttt") return parseTextModeArg(MathStyle::Mono, depth + 1);
             if (cmd == L"mathtt" || cmd == L"tt") {
-                MathNode arg = parseRequiredArg(depth + 1);
+                MathNode arg = parseRequiredArg(depth + 1, inMatrixCell);
                 applyStyleRecursive(arg, MathStyle::Mono);
                 arg.explicitStyle = true;
                 return arg;
             }
             if (cmd == L"mathrm" || cmd == L"rm") {
-                MathNode arg = parseRequiredArg(depth + 1);
+                MathNode arg = parseRequiredArg(depth + 1, inMatrixCell);
                 applyStyleRecursive(arg, MathStyle::Roman);
                 arg.explicitStyle = true;
                 return arg;
             }
             if (cmd == L"mathbf" || cmd == L"bf") {
-                MathNode arg = parseRequiredArg(depth + 1);
+                MathNode arg = parseRequiredArg(depth + 1, inMatrixCell);
                 applyStyleRecursive(arg, MathStyle::Bold);
                 arg.explicitStyle = true;
                 return arg;
             }
             if (cmd == L"boldsymbol" || cmd == L"bm") {
-                MathNode arg = parseRequiredArg(depth + 1);
+                MathNode arg = parseRequiredArg(depth + 1, inMatrixCell);
                 applyStyleRecursive(arg, MathStyle::BoldItalic);
                 arg.explicitStyle = true;
                 return arg;
             }
             if (cmd == L"mathit" || cmd == L"it") {
-                MathNode arg = parseRequiredArg(depth + 1);
+                MathNode arg = parseRequiredArg(depth + 1, inMatrixCell);
                 applyStyleRecursive(arg, MathStyle::Italic);
                 arg.explicitStyle = true;
                 return arg;
             }
             if (cmd == L"mathsf" || cmd == L"sf") {
-                MathNode arg = parseRequiredArg(depth + 1);
+                MathNode arg = parseRequiredArg(depth + 1, inMatrixCell);
                 applyStyleRecursive(arg, MathStyle::Sans);
                 arg.explicitStyle = true;
                 return arg;
             }
             if (cmd == L"mathbb") {
-                MathNode arg = parseRequiredArg(depth + 1);
+                MathNode arg = parseRequiredArg(depth + 1, inMatrixCell);
                 applyStyleRecursive(arg, MathStyle::Blackboard);
                 arg.explicitStyle = true;
                 return arg;
             }
             if (cmd == L"mathcal" || cmd == L"mathscr" || cmd == L"cal") {
-                MathNode arg = parseRequiredArg(depth + 1);
+                MathNode arg = parseRequiredArg(depth + 1, inMatrixCell);
                 applyStyleRecursive(arg, MathStyle::Calligraphic);
                 arg.explicitStyle = true;
                 return arg;
             }
             if (cmd == L"mathfrak") {
-                MathNode arg = parseRequiredArg(depth + 1);
+                MathNode arg = parseRequiredArg(depth + 1, inMatrixCell);
                 applyStyleRecursive(arg, MathStyle::Fraktur);
                 arg.explicitStyle = true;
                 return arg;
@@ -2606,7 +2606,7 @@ private:
                 MathNode n{};
                 n.kind = MathNodeKind::Phantom;
                 n.phantomMode = (cmd == L"hphantom") ? 1 : (cmd == L"vphantom" ? 2 : 0);
-                n.children.push_back(parseRequiredArg(depth + 1));
+                n.children.push_back(parseRequiredArg(depth + 1, inMatrixCell));
                 return n;
             }
             if (cmd == L"smash") {
@@ -2615,7 +2615,7 @@ private:
                     (src_[pos_ + 1] == L't' || src_[pos_ + 1] == L'b')) {
                     pos_ += 3;
                 }
-                return parseRequiredArg(depth + 1);
+                return parseRequiredArg(depth + 1, inMatrixCell);
             }
             if (cmd == L"not") {
                 skipSpaces();
@@ -2667,7 +2667,7 @@ private:
                     pos_ = saved;
                 }
                 if (!eof() && depth + 1 < kMaxDepth) {
-                    MathNode target = parseAtom(depth + 1, true);
+                    MathNode target = parseAtom(depth + 1, true, inMatrixCell);
                     if (!target.isEmpty()) {
                         if (target.kind == MathNodeKind::Text && !target.text.empty()) {
                             target.text.push_back(L'\u0338');

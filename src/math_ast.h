@@ -89,6 +89,9 @@ size_t findTrailingClosingDoubleDollar(std::string_view s);
 // openQuoteDepth (e.g. fence opener, callout header, heading/HR, quote drop).
 bool breaksBlockquoteMathContinuation(std::string_view line, int openQuoteDepth, bool prevLineWasBlank = false);
 
+// Returns true when `env` is a bare top-level LaTeX display-math environment name (equation, align, gather, ...).
+bool isBareMathEnvironmentName(std::string_view env);
+
 // ----------------------------------------------------------------------------
 // [SECTION:MATH_AST_TYPES] LaTeX math AST enums, node tree, and parser entry
 // ----------------------------------------------------------------------------

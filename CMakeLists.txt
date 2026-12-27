@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(EditMarkdown VERSION 2.9.0 LANGUAGES C CXX RC)
+project(EditMarkdown VERSION 2.10.0 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Edit Markdown requires an x64 Windows toolchain.")
@@ -24,7 +24,7 @@ add_library(moying_core STATIC src/document.cpp src/dx_loader.cpp src/file_assoc
 target_include_directories(moying_core PUBLIC src)
 target_link_libraries(moying_core PUBLIC markdown ole32 advapi32 user32 gdi32 shell32 dwmapi)
 
-add_executable(EditMarkdown WIN32 src/app.cpp src/pixel_draw.cpp src/pixel_dialog.cpp src/preview_view.cpp src/math_render.cpp src/Moying.rc)
+add_executable(EditMarkdown WIN32 src/app.cpp src/font_preview_surface.cpp src/split_drag_overlay.cpp src/pixel_draw.cpp src/pixel_dialog.cpp src/preview_view.cpp src/math_render.cpp src/Moying.rc)
 target_link_libraries(EditMarkdown PRIVATE moying_core scintilla comctl32 dwmapi uxtheme shell32 advapi32 gdiplus windowscodecs)
 target_include_directories(EditMarkdown PRIVATE src)
 if(MSVC)

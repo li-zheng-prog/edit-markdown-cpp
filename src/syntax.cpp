@@ -1177,13 +1177,15 @@ private:
 
 // Finds the matching '}' for a template/format interpolation starting at openBracePos,
 // skipping quoted strings, optional comments, and nested backtick templates (capped at depthGuard < 16).
+// Fails fast when a nested interpolation is unclosed so adversarial inputs stay O(N) instead of exponential.
 size_t findMatchingInterpBrace(
     std::string_view code,
     size_t openBracePos,
     size_t end,
     bool allowNestedBacktick,
     bool allowComments,
-    int depthGuard = 0) {
+    int depthGuard = 0,
+    bool* outSawCloseBrace = nullptr) {
     int depth = 1;
     size_t j = openBracePos + 1;
     while (j < end && depth > 0) {
@@ -1206,11 +1208,14 @@ size_t findMatchingInterpBrace(
                     continue;
                 }
                 if (code[j] == '$' && j + 1 < end && code[j + 1] == '{') {
-                    const size_t nestedClose = findMatchingInterpBrace(code, j + 1, end, true, allowComments, depthGuard + 1);
+                    const size_t nestedClose = findMatchingInterpBrace(
+                        code, j + 1, end, true, allowComments, depthGuard + 1, outSawCloseBrace);
                     if (nestedClose != std::string_view::npos) {
                         j = nestedClose + 1;
                         continue;
                     }
+                    // Fail fast: an unclosed nested ${ consumes to `end`, avoiding exponential re-descent.
+                    return std::string_view::npos;
                 }
                 j += utf8CharLenAt(code, j);
             }
@@ -1231,6 +1236,7 @@ size_t findMatchingInterpBrace(
         }
         if (ch == '{') ++depth;
         else if (ch == '}') {
+            if (outSawCloseBrace) *outSawCloseBrace = true;
             --depth;
             if (depth == 0) return j;
         }
@@ -1259,6 +1265,8 @@ void emitStringWithEscapes(
         innerEnd = end - quoteLen;
     }
     size_t seg = start;
+    bool templateInterpExhausted = false;
+    bool formatBraceExhausted = false;
     for (size_t i = start; i < end;) {
         if (allowDoubledQuoteEscape && i >= start + quoteLen && i + 1 < innerEnd &&
             code[i] == openQuote && code[i + 1] == openQuote) {
@@ -1305,8 +1313,9 @@ void emitStringWithEscapes(
             seg = i;
             continue;
         }
-        if (allowTemplateInterp && code[i] == '$' && i + 1 < end && code[i + 1] == '{') {
-            const size_t closePos = findMatchingInterpBrace(code, i + 1, end, true, true);
+        if (allowTemplateInterp && !templateInterpExhausted && code[i] == '$' && i + 1 < end && code[i + 1] == '{') {
+            bool sawClose = false;
+            const size_t closePos = findMatchingInterpBrace(code, i + 1, end, true, true, 0, &sawClose);
             if (closePos != std::string_view::npos) {
                 out.push(seg, i - seg, CodeToken::String);
                 out.push(i, 2, CodeToken::Keyword);
@@ -1316,6 +1325,7 @@ void emitStringWithEscapes(
                 seg = i;
                 continue;
             }
+            if (!sawClose) templateInterpExhausted = true;
         }
         if (allowFormatBraces && code[i] == '}') {
             if (i + 1 < end && code[i + 1] == '}') {
@@ -1334,15 +1344,19 @@ void emitStringWithEscapes(
                 seg = i;
                 continue;
             }
-            const size_t closePos = findMatchingInterpBrace(code, i, end, false, false);
-            if (closePos != std::string_view::npos) {
-                out.push(seg, i - seg, CodeToken::String);
-                out.push(i, 1, CodeToken::Escape);
-                if (closePos > i + 1) out.push(i + 1, closePos - (i + 1), CodeToken::Variable);
-                out.push(closePos, 1, CodeToken::Escape);
-                i = closePos + 1;
-                seg = i;
-                continue;
+            if (!formatBraceExhausted) {
+                bool sawClose = false;
+                const size_t closePos = findMatchingInterpBrace(code, i, end, false, false, 0, &sawClose);
+                if (closePos != std::string_view::npos) {
+                    out.push(seg, i - seg, CodeToken::String);
+                    out.push(i, 1, CodeToken::Escape);
+                    if (closePos > i + 1) out.push(i + 1, closePos - (i + 1), CodeToken::Variable);
+                    out.push(closePos, 1, CodeToken::Escape);
+                    i = closePos + 1;
+                    seg = i;
+                    continue;
+                }
+                if (!sawClose) formatBraceExhausted = true;
             }
         }
         i += utf8CharLenAt(code, i);
@@ -1975,11 +1989,6 @@ void tokenizeYamlTomlIni(std::string_view code, const LangProfile& profile, Toke
 
         size_t i = lineStart;
         size_t lineIndent = 0;
-        while (i < lineEnd && (code[i] == ' ' || code[i] == '\t')) {
-            out.push(i, 1, CodeToken::Plain);
-            lineIndent += (code[i] == '\t') ? 2 : 1;
-            ++i;
-        }
 
         if (tomlMultilineQ != 0) {
             const char q = tomlMultilineQ;
@@ -2009,7 +2018,15 @@ void tokenizeYamlTomlIni(std::string_view code, const LangProfile& profile, Toke
                 }
                 break;
             }
-        } else if (profile.isYaml && inYamlBlockScalar) {
+        } else {
+            while (i < lineEnd && (code[i] == ' ' || code[i] == '\t')) {
+                out.push(i, 1, CodeToken::Plain);
+                lineIndent += (code[i] == '\t') ? 2 : 1;
+                ++i;
+            }
+        }
+
+        if (tomlMultilineQ == 0 && profile.isYaml && inYamlBlockScalar) {
             size_t trimmedEnd = lineEnd;
             while (trimmedEnd > i && code[trimmedEnd - 1] == '\r') --trimmedEnd;
             const bool isBlank = (i == trimmedEnd);
@@ -2220,6 +2237,7 @@ bool isValidCppRawDelimChar(char ch) {
 size_t scanPythonFStringBody(std::string_view code, size_t bodyStart, char q, bool isTriple, bool isFmt) {
     const size_t n = code.size();
     size_t j = bodyStart;
+    bool braceExhausted = false;
     while (j < n) {
         if (!isTriple && code[j] == '\n') break;
         if (code[j] == '\\' && j + 1 < n) {
@@ -2227,16 +2245,18 @@ size_t scanPythonFStringBody(std::string_view code, size_t bodyStart, char q, bo
             j = stepEscapedChar(code, j, n);
             continue;
         }
-        if (isFmt && code[j] == '{') {
+        if (isFmt && !braceExhausted && code[j] == '{') {
             if (j + 1 < n && code[j + 1] == '{') {
                 j += 2;
                 continue;
             }
-            const size_t closePos = findMatchingInterpBrace(code, j, n, false, false);
+            bool sawClose = false;
+            const size_t closePos = findMatchingInterpBrace(code, j, n, false, false, 0, &sawClose);
             if (closePos != std::string_view::npos) {
                 j = closePos + 1;
                 continue;
             }
+            if (!sawClose) braceExhausted = true;
         }
         if (isTriple) {
             if (j + 2 < n && code[j] == q && code[j + 1] == q && code[j + 2] == q) {
@@ -2254,17 +2274,20 @@ size_t scanPythonFStringBody(std::string_view code, size_t bodyStart, char q, bo
 
 size_t scanJsTemplateLiteral(std::string_view code, size_t openPos, size_t limit) {
     size_t j = openPos + 1;
+    bool interpExhausted = false;
     while (j < limit) {
         if (code[j] == '\\' && j + 1 < limit) {
             j = stepEscapedChar(code, j, limit);
             continue;
         }
-        if (code[j] == '$' && j + 1 < limit && code[j + 1] == '{') {
-            const size_t closePos = findMatchingInterpBrace(code, j + 1, limit, true, true);
+        if (!interpExhausted && code[j] == '$' && j + 1 < limit && code[j + 1] == '{') {
+            bool sawClose = false;
+            const size_t closePos = findMatchingInterpBrace(code, j + 1, limit, true, true, 0, &sawClose);
             if (closePos != std::string_view::npos) {
                 j = closePos + 1;
                 continue;
             }
+            if (!sawClose) interpExhausted = true;
         }
         if (code[j] == '`') return j + 1;
         j += utf8CharLenAt(code, j);
@@ -2609,7 +2632,8 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
                         }
                         j += utf8CharLenAt(code, j);
                     }
-                    emitStringWithEscapes(out, code, i, j, false, false, isDollar);
+                    out.push(i, pfxEnd - i, CodeToken::String);
+                    emitStringWithEscapes(out, code, pfxEnd, j, false, false, isDollar);
                     i = j;
                     atLineStart = false;
                     prevWasStmtBoundary = false;
@@ -2618,10 +2642,28 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
                     continue;
                 }
                 size_t j = pfxEnd + 1;
+                bool csInterpExhausted = false;
                 while (j < n && (isVerbatim || code[j] != '\n')) {
                     if (!isVerbatim && code[j] == '\\' && j + 1 < n) {
                         j = stepEscapedChar(code, j, n);
                         continue;
+                    }
+                    if (isDollar && !csInterpExhausted && code[j] == '{') {
+                        if (j + 1 < n && code[j + 1] == '{') {
+                            j += 2;
+                            continue;
+                        }
+                        const size_t limit = isVerbatim ? n : [&]() {
+                            const size_t nl = code.find('\n', j + 1);
+                            return (nl == std::string_view::npos) ? n : nl;
+                        }();
+                        bool sawClose = false;
+                        const size_t closePos = findMatchingInterpBrace(code, j, limit, false, false, 0, &sawClose);
+                        if (closePos != std::string_view::npos) {
+                            j = closePos + 1;
+                            continue;
+                        }
+                        if (!sawClose) csInterpExhausted = true;
                     }
                     if (code[j] == '"') {
                         if (isVerbatim && j + 1 < n && code[j + 1] == '"') {
@@ -2633,7 +2675,8 @@ void tokenizeGeneral(std::string_view code, const LangProfile& profile, TokenBui
                     }
                     j += utf8CharLenAt(code, j);
                 }
-                emitStringWithEscapes(out, code, i, j, !isVerbatim, false, isDollar, false, isVerbatim);
+                out.push(i, pfxEnd - i, CodeToken::String);
+                emitStringWithEscapes(out, code, pfxEnd, j, !isVerbatim, false, isDollar, false, isVerbatim);
                 i = j;
                 atLineStart = false;
                 prevWasStmtBoundary = false;

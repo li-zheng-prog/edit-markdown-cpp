@@ -107,12 +107,15 @@ struct DialogState {
         }
         if (dc) ReleaseDC(nullptr, dc);
 
+        // Reverse into visual left-to-right order ([Cancel] [Secondary] [Primary]) so Tab / Arrow keys move naturally.
+        std::reverse(buttons.begin(), buttons.end());
+
         if (buttons.empty()) {
             focusedIndex = -1;
         } else if (focusedIndex >= 0) {
             focusedIndex = std::min(focusedIndex, static_cast<int>(buttons.size()) - 1);
         } else if (!spec->primaryLabel.empty()) {
-            focusedIndex = 0;
+            focusedIndex = static_cast<int>(buttons.size()) - 1;
         }
     }
 
@@ -187,13 +190,18 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, state->hovered >= 0 ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     case WM_MOUSEMOVE: {
         const int hit = state->hitButton(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         if (hit != state->hovered) {
             state->hovered = hit;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
-        SetCursor(LoadCursorW(nullptr, hit >= 0 ? IDC_HAND : IDC_ARROW));
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
         return 0;
@@ -276,12 +284,12 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
         if (wParam == VK_LEFT && n > 0) {
-            state->focusedIndex = (state->focusedIndex < 0) ? 0 : (state->focusedIndex + 1) % n;
+            state->focusedIndex = (state->focusedIndex < 0) ? (n - 1) : (state->focusedIndex + n - 1) % n;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         if (wParam == VK_RIGHT && n > 0) {
-            state->focusedIndex = (state->focusedIndex < 0) ? (n - 1) : (state->focusedIndex + n - 1) % n;
+            state->focusedIndex = (state->focusedIndex < 0) ? 0 : (state->focusedIndex + 1) % n;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -681,13 +689,18 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, state->hovered >= 0 ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     case WM_MOUSEMOVE: {
         const int hit = state->hitRow(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         if (hit != state->hovered) {
             state->hovered = hit;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
-        SetCursor(LoadCursorW(nullptr, hit >= 0 ? IDC_HAND : IDC_ARROW));
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
         return 0;
@@ -810,6 +823,21 @@ LRESULT CALLBACK menuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 // [SECTION:POPUP_MENU_ENTRY] Popup Menu Layout, Monitor Clamping, and Message Loop
 // ----------------------------------------------------------------------------
 
+namespace {
+int g_activePixelMenuDepth = 0;
+HWND g_activePixelMenuHwnd = nullptr;
+}
+
+bool isPixelMenuOpen() noexcept {
+    return g_activePixelMenuDepth > 0;
+}
+
+void dismissActivePixelMenu() noexcept {
+    if (g_activePixelMenuHwnd && IsWindow(g_activePixelMenuHwnd)) {
+        PostMessageW(g_activePixelMenuHwnd, WM_CLOSE, 0, 0);
+    }
+}
+
 UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palette,
     int screenX, int screenY, const std::vector<PixelMenuItem>& items) {
     if (items.empty()) return 0;
@@ -883,11 +911,24 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
     SetForegroundWindow(menu);
     SetFocus(menu);
 
+    struct MenuDepthGuard {
+        HWND prevHwnd = nullptr;
+        explicit MenuDepthGuard(HWND cur) : prevHwnd(g_activePixelMenuHwnd) {
+            ++g_activePixelMenuDepth;
+            g_activePixelMenuHwnd = cur;
+        }
+        ~MenuDepthGuard() {
+            g_activePixelMenuHwnd = prevHwnd;
+            if (g_activePixelMenuDepth > 0) --g_activePixelMenuDepth;
+        }
+    } menuGuard(menu);
+
     MSG msg{};
     bool gotQuit = false;
     int quitCode = 0;
     bool hasReplayMsg = false;
     MSG replayMsg{};
+    std::vector<MSG> deferredOwnerMsgs;
     while (!state.finished) {
         const BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
         if (gm == 0) {
@@ -896,6 +937,18 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
             break;
         }
         if (gm < 0) break;
+        // Guard against re-entrant owner lifecycle/drop/IPC messages while the popup menu loop is active.
+        if (msg.hwnd != menu && (msg.message == WM_CLOSE || msg.message == WM_DROPFILES ||
+            (msg.message == WM_SYSCOMMAND && (msg.wParam & 0xFFF0) == SC_CLOSE))) {
+            state.finished = true;
+            deferredOwnerMsgs.push_back(msg);
+            DestroyWindow(menu);
+            break;
+        }
+        if (msg.hwnd != menu && msg.message >= WM_APP && msg.message <= WM_APP + 0x100) {
+            deferredOwnerMsgs.push_back(msg);
+            continue;
+        }
         // Win32: Intercept clicks/wheel targeting outside windows so the menu closes immediately
         // and the original input event is replayed after DestroyWindow without requiring a second click.
         if (msg.hwnd != menu && (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN ||
@@ -925,8 +978,15 @@ UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palett
     DeleteObject(state.shortcutFont);
     if (gotQuit) {
         PostQuitMessage(quitCode);
-    } else if (hasReplayMsg && replayMsg.hwnd && IsWindow(replayMsg.hwnd)) {
-        PostMessageW(replayMsg.hwnd, replayMsg.message, replayMsg.wParam, replayMsg.lParam);
+    } else {
+        for (const MSG& dm : deferredOwnerMsgs) {
+            if (dm.hwnd && IsWindow(dm.hwnd)) {
+                PostMessageW(dm.hwnd, dm.message, dm.wParam, dm.lParam);
+            }
+        }
+        if (hasReplayMsg && replayMsg.hwnd && IsWindow(replayMsg.hwnd)) {
+            PostMessageW(replayMsg.hwnd, replayMsg.message, replayMsg.wParam, replayMsg.lParam);
+        }
     }
     return state.result;
 }

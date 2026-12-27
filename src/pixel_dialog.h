@@ -56,4 +56,10 @@ struct PixelMenuItem {
 UINT showPixelMenu(HWND owner, HINSTANCE instance, const MaterialPalette& palette,
     int screenX, int screenY, const std::vector<PixelMenuItem>& items);
 
+// Returns true while a showPixelMenu() nested modal loop is currently active on the UI thread.
+bool isPixelMenuOpen() noexcept;
+
+// Dismisses any active showPixelMenu() popup window cleanly (used when owner receives deferred WM_CLOSE).
+void dismissActivePixelMenu() noexcept;
+
 }
