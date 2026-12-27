@@ -3,6 +3,17 @@
 All notable changes to **Edit Markdown** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.1] - 2026-12-27
+
+### Added
+- **Scintilla Scroll & Contraction-State Regression Suite**: Added `tests/editor_scroll.cpp` (`moying_editor_tests` / CTest target `editor_scroll` in `CMakeLists.txt`) verifying that `SCI_CREATEDOCUMENT` and `SCI_CREATELOADER` preserve the active document's `ContractionState` and that wrapped/unwrapped vertical scroll positions, carets, and selections survive new-tab creation, tab switching, line-number gutter width changes, and temporary `SCI_SETDOCPOINTER` swaps without spurious smooth-scroll wakes.
+
+### Fixed
+- **Active Document `ContractionState` Clobbering on Detached Document Creation (`third_party/scintilla/src/Editor.cxx`, `third_party/PATCHES.md`)**: Removed erroneous `pcs = ContractionStateCreate(pdoc->IsLarge())` calls from `Message::CreateDocument` and `Message::CreateLoader` so creating a detached document or loader (such as opening a new tab or background loading) no longer resets the currently displayed document's line-wrap and display-line mapping table.
+- **Tab-Switch & Save-As Scroll/Selection Preservation (`src/app.h`, `src/app.cpp`)**:
+  - Added `Application::resetTabSwitchScrollState()` and `Application::restoreEditorSelectionAndScroll()` (using `SCI_SETEMPTYSELECTION` + `SCI_SETANCHOR` instead of `SCI_SETSEL` so offscreen carets never trigger `EnsureCaretVisible()` or unintended smooth-scroll animations, while recording `lastProgrammaticEditorScrollPx_` for echo suppression).
+  - Updated `createNewTab()`, `activateTab()`, `bindTabToEditor()`, `reopenClosedTab()`, `ensureTabDocumentLoaded()`, and inactive-tab Save-As in `chooseFile()` to reset transient scroll/sync state before saving view state, apply final line-number and readable-width margins (`updateEditorMargins()`) prior to wrapped scroll restoration (deferring windowed syntax restyling until after scroll restore), and guard zero/non-finite inputs in `editorDocLineAtScrollPx()` and `editorScrollPxForDocLine()`.
+
 ## [2.10.0] - 2026-12-27
 
 ### Added

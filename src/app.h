@@ -1166,6 +1166,14 @@ private:
     intptr_t createScintillaDoc();
     void configureScintillaDoc();
     void releaseAllTabDocs();
+    void resetTabSwitchScrollState();
+    void restoreEditorSelectionAndScroll(
+        intptr_t anchorPos,
+        intptr_t caretPos,
+        bool hasSavedTopDocLine,
+        double editorTopDocLine,
+        int editorScrollPx,
+        int editorXOffset);
     void saveActiveTabViewState();
     // Populates tab.document.utf8 from Scintilla when needed (switches doc pointer temporarily for inactive tabs).
     void ensureTabDocumentLoaded(TabState& tab);

@@ -43,3 +43,5 @@ This document records the upstream baselines and every local modification applie
   4. **External styling wrap-desync fix & undo memory compaction (`Editor.cxx`, `UndoHistory.cxx`)**:
      - Fixed external `SCI_SETSTYLINGEX` line-wrap recalculation desynchronization.
      - Added `shrink_to_fit()` in `ScaledVector::Clear()`, `UndoActions::Clear()`, and `ScrapStack::Clear()` so closing or resetting large documents promptly returns undo buffer memory to the OS.
+  5. **Preserve active `ContractionState` on `SCI_CREATEDOCUMENT` / `SCI_CREATELOADER` (`Editor.cxx`)**:
+     - Removed erroneous `pcs = ContractionStateCreate(pdoc->IsLarge())` from `Message::CreateDocument` and `Message::CreateLoader` so creating a detached document never clobbers the currently attached document's line-wrap and display-line mapping table.

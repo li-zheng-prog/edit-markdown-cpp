@@ -11235,6 +11235,50 @@ void Application::releaseAllTabDocs() {
     activeTab_ = 0;
 }
 
+void Application::resetTabSwitchScrollState() {
+    if (editor_ && IsWindow(editor_)) {
+        sciSend(SCI_WIN_CANCEL_SMOOTH_SCROLL, 0, 0);
+    }
+    editorSmoothActive_ = false;
+    vsyncClock_.clearActive(kVsyncEditorScroll);
+    if (preview_) {
+        previewView_.cancelSmoothScroll();
+    }
+    scrollSyncLeaderPane_ = static_cast<int>(ScrollPane::None);
+    scrollSyncLeaderQpc_ = 0;
+    lastProgrammaticEditorScrollPx_ = -1;
+    needSyncEditorFromPreview_ = false;
+    needSyncPreviewFromEditor_ = false;
+    needWindowedPreviewCheckFromPreview_ = false;
+}
+
+void Application::restoreEditorSelectionAndScroll(
+    intptr_t anchorPos,
+    intptr_t caretPos,
+    bool hasSavedTopDocLine,
+    double editorTopDocLine,
+    int editorScrollPx,
+    int editorXOffset) {
+    if (!editor_) return;
+    const auto docLen = static_cast<intptr_t>(std::max<LRESULT>(0, sciSend(SCI_GETTEXTLENGTH, 0, 0)));
+    const auto clampedCaret = std::clamp(caretPos, intptr_t{0}, docLen);
+    const auto clampedAnchor = std::clamp(anchorPos, intptr_t{0}, docLen);
+    // Use SCI_SETEMPTYSELECTION + SCI_SETANCHOR instead of SCI_SETSEL so an offscreen caret
+    // never triggers EnsureCaretVisible() or spurious smooth-scroll wakes.
+    sciSend(SCI_SETEMPTYSELECTION, static_cast<WPARAM>(clampedCaret), 0);
+    if (clampedAnchor != clampedCaret) {
+        sciSend(SCI_SETANCHOR, static_cast<WPARAM>(clampedAnchor), 0);
+    }
+    const int beforeScrollPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+    const int restoreScrollPx = hasSavedTopDocLine
+        ? editorScrollPxForDocLine(editorTopDocLine)
+        : std::max(0, editorScrollPx);
+    sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(restoreScrollPx), 0);
+    const int actualScrollPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+    lastProgrammaticEditorScrollPx_ = (actualScrollPx != beforeScrollPx) ? actualScrollPx : -1;
+    sciSend(SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, editorXOffset)), 0);
+}
+
 void Application::saveActiveTabViewState() {
     TabState* tab = activeTabPtr();
     if (!tab || !editor_) return;
@@ -11274,6 +11318,7 @@ void Application::ensureTabDocumentLoaded(TabState& tab) {
     const intptr_t prevCaret = static_cast<intptr_t>(sciSend(SCI_GETCURRENTPOS, 0, 0));
     const intptr_t prevAnchor = static_cast<intptr_t>(sciSend(SCI_GETANCHOR, 0, 0));
     const int prevScrollPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+    const double prevTopDocLine = editorDocLineAtScrollPx(prevScrollPx);
     const int prevXOffset = static_cast<int>(sciSend(SCI_GETXOFFSET, 0, 0));
 
     initializing_ = true;
@@ -11292,9 +11337,7 @@ void Application::ensureTabDocumentLoaded(TabState& tab) {
     }
     if (activeDoc != 0) {
         sciSend(SCI_SETDOCPOINTER, 0, activeDoc);
-        sciSend(SCI_SETSEL, static_cast<WPARAM>(prevAnchor), static_cast<LPARAM>(prevCaret));
-        sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(std::max(0, prevScrollPx)), 0);
-        sciSend(SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, prevXOffset)), 0);
+        restoreEditorSelectionAndScroll(prevAnchor, prevCaret, true, prevTopDocLine, prevScrollPx, prevXOffset);
     }
     syncingScroll_ = false;
     initializing_ = false;
@@ -11307,6 +11350,7 @@ void Application::bindTabToEditor(int index) {
     previewParseGen_.fetch_add(1, std::memory_order_acq_rel);
     invalidateAppliedStyles();
     blockStateCache_.bindTab(tab.id);
+    resetTabSwitchScrollState();
 
     initializing_ = true;
     syncingScroll_ = true;
@@ -11317,18 +11361,25 @@ void Application::bindTabToEditor(int index) {
         }
     }
     configureScintillaDoc();
-    if (tab.sciDoc == 0 || tab.needsRestyle) {
+    // Apply final line-number and readable-width margins BEFORE computing wrapped scroll offsets
+    // so SCI_ENSUREVISIBLE wraps at the final text width and does not re-wrap after scroll restore.
+    updateEditorMargins();
+    const size_t docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
+    const bool windowedSyntax = shouldUseWindowedSyntax(docLen);
+    if (!windowedSyntax && (tab.sciDoc == 0 || tab.needsRestyle)) {
         restyleEditor();
     }
-    lastProgrammaticEditorScrollPx_ = -1;
-    sciSend(SCI_SETSEL, static_cast<WPARAM>(tab.anchorPos), static_cast<LPARAM>(tab.caretPos));
-    const int restoreScrollPx = tab.hasSavedTopDocLine
-        ? editorScrollPxForDocLine(tab.editorTopDocLine)
-        : std::max(0, tab.editorScrollPx);
-    sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(restoreScrollPx), 0);
-    sciSend(SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, tab.editorXOffset)), 0);
+    restoreEditorSelectionAndScroll(
+        tab.anchorPos,
+        tab.caretPos,
+        tab.hasSavedTopDocLine,
+        tab.editorTopDocLine,
+        tab.editorScrollPx,
+        tab.editorXOffset);
+    if (windowedSyntax) {
+        restyleEditor();
+    }
     initializing_ = false;
-    updateEditorMargins();
     InvalidateRect(editor_, nullptr, FALSE);
 
     if (preview_) {
@@ -11825,6 +11876,7 @@ void Application::activateTab(int index, bool exitSettings) {
         if (pageAnimActive_ && !settingsPageVisible_) {
             stopPageAnimation(true, true);
         }
+        resetTabSwitchScrollState();
         saveActiveTabViewState();
         bindTabToEditor(index);
         if (pageAnimActive_ && settingsPageVisible_) {
@@ -11849,9 +11901,10 @@ int Application::createNewTab(
     bool deferHeavyWork,
     const std::vector<unsigned char>* preStyled) {
     if (!editor_) return activeTab_;
+    resetTabSwitchScrollState();
+    saveActiveTabViewState();
     const sptr_t sciDoc = createScintillaDoc();
     if (sciDoc == 0) return activeTab_;
-    saveActiveTabViewState();
 
     const bool canAnimate = window_ && IsWindowVisible(window_) && !IsIconic(window_) && !settingsPageVisible_;
     if (canAnimate) {
@@ -12216,16 +12269,18 @@ void Application::reopenClosedTab() {
         tab.editorXOffset = rec.editorXOffset;
         tab.previewScrollRatio = rec.previewScrollRatio;
         if (editor_) {
-            lastProgrammaticEditorScrollPx_ = -1;
-            const auto docLen = static_cast<intptr_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
-            const auto a = std::clamp(rec.anchorPos, intptr_t{0}, docLen);
-            const auto c = std::clamp(rec.caretPos, intptr_t{0}, docLen);
-            sciSend(SCI_SETSEL, static_cast<WPARAM>(a), static_cast<LPARAM>(c));
-            const int restoreScrollPx = rec.hasSavedTopDocLine
-                ? editorScrollPxForDocLine(rec.editorTopDocLine)
-                : std::max(0, rec.editorScrollPx);
-            sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(restoreScrollPx), 0);
-            sciSend(SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, rec.editorXOffset)), 0);
+            initializing_ = true;
+            syncingScroll_ = true;
+            updateEditorMargins();
+            restoreEditorSelectionAndScroll(
+                rec.anchorPos,
+                rec.caretPos,
+                rec.hasSavedTopDocLine,
+                rec.editorTopDocLine,
+                rec.editorScrollPx,
+                rec.editorXOffset);
+            initializing_ = false;
+            syncingScroll_ = false;
         }
         if (preview_) {
             if (settings_.syncScroll) syncPreviewToEditor(false);
@@ -16890,12 +16945,18 @@ bool Application::chooseFile(bool saveAs, bool allowPdf, std::wstring* exportedP
                 } else {
                     const intptr_t activeDoc = (activeTab_ >= 0 && activeTab_ < static_cast<int>(tabs_.size()))
                         ? tabs_[static_cast<size_t>(activeTab_)].sciDoc : 0;
+                    const intptr_t prevCaret = static_cast<intptr_t>(sciSend(SCI_GETCURRENTPOS, 0, 0));
+                    const intptr_t prevAnchor = static_cast<intptr_t>(sciSend(SCI_GETANCHOR, 0, 0));
+                    const int prevScrollPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
+                    const double prevTopDocLine = editorDocLineAtScrollPx(prevScrollPx);
+                    const int prevXOffset = static_cast<int>(sciSend(SCI_GETXOFFSET, 0, 0));
                     initializing_ = true;
                     syncingScroll_ = true;
                     sciSend(SCI_SETDOCPOINTER, 0, savedTab.sciDoc);
                     sciSend(SCI_SETSAVEPOINT, 0, 0);
                     if (activeDoc != 0) {
                         sciSend(SCI_SETDOCPOINTER, 0, activeDoc);
+                        restoreEditorSelectionAndScroll(prevAnchor, prevCaret, true, prevTopDocLine, prevScrollPx, prevXOffset);
                     }
                     initializing_ = false;
                     syncingScroll_ = false;
@@ -17620,9 +17681,9 @@ void Application::insertBlock(std::string_view value) {
 }
 
 double Application::editorDocLineAtScrollPx(int scrollPx) const {
-    if (!editor_) return 0.0;
+    if (!editor_ || scrollPx <= 0) return 0.0;
     const int lineH = std::max(1, static_cast<int>(sciSend(SCI_TEXTHEIGHT, 0, 0)));
-    const double visFloat = static_cast<double>(std::max(0, scrollPx)) / static_cast<double>(lineH);
+    const double visFloat = static_cast<double>(scrollPx) / static_cast<double>(lineH);
     const int topVis = static_cast<int>(std::floor(visFloat));
     const int docLine = static_cast<int>(sciSend(SCI_DOCLINEFROMVISIBLE, static_cast<WPARAM>(topVis), 0));
     const int firstVis = static_cast<int>(sciSend(SCI_VISIBLEFROMDOCLINE, static_cast<WPARAM>(docLine), 0));
@@ -17645,7 +17706,7 @@ double Application::editorMaxTopDocLine() const {
 }
 
 int Application::editorScrollPxForDocLine(double targetDocLine) const {
-    if (!editor_) return 0;
+    if (!editor_ || !std::isfinite(targetDocLine) || targetDocLine <= 0.0) return 0;
     const int totalLines = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
     const double clampedLine = std::clamp(targetDocLine, 0.0, static_cast<double>(totalLines));
     const int lineIdx = std::clamp(static_cast<int>(std::floor(clampedLine)), 0, totalLines - 1);

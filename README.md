@@ -174,10 +174,10 @@ Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.10.0-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.10.1-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.10.0-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.10.1-win64-setup.exe`.
 
 </details>
 
@@ -225,7 +225,8 @@ The generated installer is written to `dist\EditMarkdown-2.10.0-win64-setup.exe`
 │   ├── Moying.manifest                   # Per-Monitor V2 DPI & Common Controls v6 manifest
 │   └── Moying.rc                         # Windows resources & version metadata
 ├── tests/
-│   └── core.cpp                          # Core unit tests (I/O, math, diagrams, fonts, hotkeys, tabs, IPC)
+│   ├── core.cpp                          # Core unit tests (I/O, math, diagrams, fonts, hotkeys, tabs, IPC)
+│   └── editor_scroll.cpp                 # Scintilla wrap-state & tab-switch scroll preservation tests
 └── third_party/
     ├── PATCHES.md                        # Upstream baselines and local patch inventory
     ├── md4c/                             # MD4C source and MIT license
