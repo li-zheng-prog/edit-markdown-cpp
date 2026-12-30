@@ -261,10 +261,12 @@ private:
     HFONT titleFont_ = nullptr;
     HFONT uiFont_ = nullptr;
     HFONT uiMediumFont_ = nullptr;
+    HFONT uiMediumBoldFont_ = nullptr;
     HFONT uiSmallFont_ = nullptr;
     HFONT uiSmallBoldFont_ = nullptr;
     HFONT uiCaptionFont_ = nullptr;
     HFONT uiMicroFont_ = nullptr;
+    int fontDpi_ = 0;
 
     HICON iconLarge_ = nullptr;
     HICON iconSmall_ = nullptr;
@@ -327,7 +329,6 @@ private:
     bool appliedDwmAcrylic_ = false;
     bool inSizeMove_ = false;
     bool wasMinimized_ = false;
-    bool compactRail_ = false;           // Responsive flag when client width < 760 DIP.
     double splitRatio_ = 0.5;            // Logical preview/editor split ratio in [0.20, 0.80].
 
     // ----------------------------------------------------------------------------
@@ -509,7 +510,6 @@ private:
         COLORREF toolbarBg = 0;
         COLORREF primaryContainer = 0;
         RailPosition railPosition = RailPosition::Bottom;
-        bool compactRail = false;
         bool railHovered = false;
         double expandPos = -1.0;
         double navPos = -1.0;
@@ -524,7 +524,7 @@ private:
             return valid == o.valid && width == o.width && height == o.height && dpi == o.dpi &&
                    dark == o.dark && primary == o.primary && cardBg == o.cardBg &&
                    toolbarBg == o.toolbarBg && primaryContainer == o.primaryContainer &&
-                   railPosition == o.railPosition && compactRail == o.compactRail &&
+                   railPosition == o.railPosition &&
                    railHovered == o.railHovered && expandPos == o.expandPos &&
                    navPos == o.navPos && navAnimActive == o.navAnimActive &&
                    hoverId == o.hoverId && pressId == o.pressId &&
@@ -538,7 +538,7 @@ private:
     int cachedRailLabelW_ = 0;
     int cachedRailLabelCharW_ = 0;
     int cachedRailLabelLineH_ = 0;
-    int cachedRailLabelLines_ = 0;
+    int cachedRailLabelLines_ = 2;
     RECT railRect_{};
     RECT railIslandRect_{};
     RECT railClipRect_{};
@@ -584,7 +584,6 @@ private:
     bool windowActive_ = true;
     TabBarLayout tabBarLayout_{};
     int tabScrollX_ = 0;
-    bool ultraCompactTopBar_ = false;    // Responsive flag when client width < 540 DIP.
     std::vector<RECT> viewSegItemRects_;
 
     RECT workspaceCardRect_{};
@@ -1038,6 +1037,7 @@ private:
 
     void updateResolvedFonts();
     void createFonts(int dpi);
+    void ensureFontsForDpi(int dpi);
     void loadAppIcons(UINT dpi);
     // Creates Scintilla, MarkdownPreview (graceful Code-only fallback on failure), and railOverlay_.
     bool createControls();
@@ -1055,10 +1055,10 @@ private:
     int railBottomPadPx(int dpi) const;
     int railIconGapPx(int dpi) const;
     int toastTopClientY(int dpi) const;
-    int topBarBtnSizePx(int dpi, bool ultraCompact) const;
+    int topBarBtnSizePx(int dpi) const;
     int topBarTabTopPx(int dpi) const;
-    int topBarTabInsetVPx(int dpi, bool ultraCompact) const;
-    int topBarHeightPx(int dpi, bool ultraCompact) const;
+    int topBarTabInsetVPx(int dpi) const;
+    int topBarHeightPx(int dpi) const;
     // Returns cached frame timer interval (4..16 ms) derived from monitor / DWM refresh rate.
     UINT animationIntervalMs() const;
     void onVsyncFrame();

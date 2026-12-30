@@ -259,12 +259,24 @@ constexpr DWORD kDwmCornerRound = 2;
 constexpr DWORD kDwmBackdropTransientWindow = 3;
 constexpr COLORREF kDwmColorDefault = 0xFFFFFFFFu;
 
-constexpr int kPanelGap = 8;
-constexpr int kCompactPanelGap = 6;
-constexpr int kTopControlHeight = 34;
-constexpr int kCompactTopControlHeight = 30;
-constexpr int kTabTopInset = 7;
-constexpr int kCompactTabTopInset = 6;
+// 96-DPI unified layout and control tokens.
+constexpr int kPanelGapDp = 8;
+constexpr int kRailSidePadDp = 7;
+constexpr int kRailBottomPadDp = 5;
+constexpr int kTopBarBtnSizeDp = 28;
+constexpr int kTopBarTabTopDp = 6;
+constexpr int kTopBarTabInsetVDp = 4;
+constexpr int kWinCtrlBtnWidthDp = 46;
+constexpr int kWinCtrlIconDp = 16;
+constexpr int kControlHeightDp = 34;
+constexpr int kCompactControlHeightDp = 28;
+constexpr int kCardPadDp = 20;
+constexpr int kSettingsRowHeightDp = 50;
+constexpr int kSettingsSegWidthDp = 236;
+constexpr int kSwatchTileWidthDp = 104;
+constexpr int kSwatchTileHeightDp = 104;
+constexpr int kSwatchTileGapDp = 12;
+constexpr int kFontCatSegWidthDp = 320;
 constexpr int kCardHeaderH = 46;
 
 constexpr wchar_t windowClass[] = L"MoyingPixelWindow";
@@ -377,6 +389,24 @@ RECT centeredSquareRect(const RECT& container, int targetSize) {
 
 int metricsForDpi(int index, UINT dpi) {
     return GetSystemMetricsForDpi(index, dpi ? dpi : 96u);
+}
+
+int monitorDpiForHandle(HMONITOR mon, HWND fallbackOwner) {
+    if (mon) {
+        HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (shcore) {
+            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            FARPROC raw = GetProcAddress(shcore, "GetDpiForMonitor");
+            GetDpiForMonitorFn fn = nullptr;
+            if (raw) std::memcpy(&fn, &raw, sizeof(fn));
+            UINT dpiX = 96;
+            UINT dpiY = 96;
+            const bool ok = fn && SUCCEEDED(fn(mon, 0, &dpiX, &dpiY)) && dpiX > 0;
+            FreeLibrary(shcore);
+            if (ok) return std::max(96, static_cast<int>(dpiX));
+        }
+    }
+    return px::windowDpi(fallbackOwner);
 }
 
 }
@@ -541,6 +571,7 @@ Application::~Application() {
     killFont(titleFont_);
     killFont(uiFont_);
     killFont(uiMediumFont_);
+    killFont(uiMediumBoldFont_);
     killFont(uiSmallFont_);
     killFont(uiSmallBoldFont_);
     killFont(uiCaptionFont_);
@@ -558,13 +589,25 @@ int Application::run(int show, const std::vector<std::wstring>& initialFiles, Si
         LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, railOverlayClass, nullptr};
     RegisterClassExW(&roc);
 
-    const int sysDpi = std::max(96, static_cast<int>(GetDpiForSystem()));
+    POINT cursorPt{};
+    GetCursorPos(&cursorPt);
+    HMONITOR targetMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
+    int targetDpi = std::max(96, static_cast<int>(GetDpiForSystem()));
     RECT workArea{0, 0, 1440, 900};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    if (targetMon) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(targetMon, &mi)) workArea = mi.rcWork;
+        targetDpi = monitorDpiForHandle(targetMon, nullptr);
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    }
     const int waW = std::max(320, static_cast<int>(workArea.right - workArea.left));
     const int waH = std::max(240, static_cast<int>(workArea.bottom - workArea.top));
-    const int initW = std::min(waW, std::max(std::min(960, waW), std::min(waW - MulDiv(56, sysDpi, 96), MulDiv(1340, sysDpi, 96))));
-    const int initH = std::min(waH, std::max(std::min(620, waH), std::min(waH - MulDiv(56, sysDpi, 96), MulDiv(860, sysDpi, 96))));
+    const int minInitW = MulDiv(960, targetDpi, 96);
+    const int minInitH = MulDiv(620, targetDpi, 96);
+    const int initW = std::min(waW, std::max(std::min(minInitW, waW), std::min(waW - MulDiv(56, targetDpi, 96), MulDiv(1340, targetDpi, 96))));
+    const int initH = std::min(waH, std::max(std::min(minInitH, waH), std::min(waH - MulDiv(56, targetDpi, 96), MulDiv(860, targetDpi, 96))));
     const int initX = std::clamp(static_cast<int>(workArea.left) + (waW - initW) / 2,
         static_cast<int>(workArea.left), std::max(static_cast<int>(workArea.left), static_cast<int>(workArea.right) - initW));
     const int initY = std::clamp(static_cast<int>(workArea.top) + (waH - initH) / 2,
@@ -2237,7 +2280,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
-    case WM_DISPLAYCHANGE:
+    case WM_DISPLAYCHANGE: {
         cachedAnimIntervalMs_ = 0;
         lastVsyncMon_ = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         vsyncClock_.refreshMonitorHz();
@@ -2246,7 +2289,20 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         autoHideMon_ = nullptr;
         ++autoHideQueryGen_;
+        const int dpi = px::windowDpi(hwnd);
+        const bool dpiChanged = (fontDpi_ != dpi) || !uiSmallFont_;
+        ensureFontsForDpi(dpi);
+        if (dpiChanged) {
+            applyEditorTheme();
+            previewView_.onDpiChanged();
+            layout();
+            if (toastVisible_) repositionToast(true);
+            if (fontPopoverVisible_) repositionFontPopover();
+            if (tabDropdownVisible_ || tabDropdownWindowShown_) repositionTabDropdown();
+            repositionRailOverlay();
+        }
         return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
 
     case WM_DPICHANGED: {
         cachedAnimIntervalMs_ = 0;
@@ -3762,12 +3818,24 @@ void Application::createFonts(int dpi) {
     replace(titleFont_, px::createUiFont(px::dpiScale(18, d), FW_SEMIBOLD, uiFace));
     replace(uiFont_, px::createUiFont(px::dpiScale(15, d), FW_NORMAL, uiFace));
     replace(uiMediumFont_, px::createUiFont(px::dpiScale(14, d), FW_MEDIUM, uiFace));
+    replace(uiMediumBoldFont_, px::createUiFont(px::dpiScale(14, d), FW_SEMIBOLD, uiFace));
     replace(uiSmallFont_, px::createUiFont(px::dpiScale(13, d), FW_NORMAL, uiFace));
     replace(uiSmallBoldFont_, px::createUiFont(px::dpiScale(13, d), FW_SEMIBOLD, uiFace));
     replace(uiCaptionFont_, px::createUiFont(px::dpiScale(12, d), FW_MEDIUM, uiFace));
     replace(uiMicroFont_, px::createUiFont(px::dpiScale(11, d), FW_MEDIUM, uiFace));
     cachedSyntaxToggleDpi_ = 0;
     cachedRailLabelDpi_ = 0;
+    fontDpi_ = d;
+}
+
+void Application::ensureFontsForDpi(int dpi) {
+    const int d = std::max(96, dpi);
+    if (fontDpi_ == d && uiSmallFont_) return;
+    createFonts(d);
+    loadAppIcons(static_cast<UINT>(d));
+    for (auto& tab : tabs_) tab.cachedDpi = 0;
+    tabLabelsDirty_ = true;
+    if (fontPreviewSurface_) fontPreviewSurface_->invalidate();
 }
 
 void Application::ensureSettingsPageWindow() {
@@ -4095,12 +4163,12 @@ bool Application::createControls() {
 }
 
 int Application::panelGapPx(int dpi) const {
-    return px::dpiScale(compactRail_ ? kCompactPanelGap : kPanelGap, dpi);
+    return px::dpiScale(kPanelGapDp, dpi);
 }
 
 int Application::railGutterPx(int dpi) const {
     const int collapsedThick = railStripThickPx(dpi);
-    const int sidePad = px::dpiScale(compactRail_ ? 5 : 7, dpi);
+    const int sidePad = px::dpiScale(kRailSidePadDp, dpi);
     return sidePad + collapsedThick + sidePad;
 }
 
@@ -4113,30 +4181,29 @@ int Application::railStripThickPx(int dpi) const {
 }
 
 int Application::railBottomPadPx(int dpi) const {
-    return px::dpiScale(compactRail_ ? 4 : 5, dpi);
+    return px::dpiScale(kRailBottomPadDp, dpi);
 }
 
 int Application::railIconGapPx(int dpi) const {
     return px::dpiScale(5, dpi);
 }
 
-int Application::topBarBtnSizePx(int dpi, bool ultraCompact) const {
-    if (ultraCompact) return px::dpiScale(24, dpi);
-    return px::dpiScale(compactRail_ ? 26 : 28, dpi);
+int Application::topBarBtnSizePx(int dpi) const {
+    return px::dpiScale(kTopBarBtnSizeDp, dpi);
 }
 
 int Application::topBarTabTopPx(int dpi) const {
-    return px::dpiScale(compactRail_ ? 5 : 6, dpi);
+    return px::dpiScale(kTopBarTabTopDp, dpi);
 }
 
-int Application::topBarTabInsetVPx(int dpi, bool ultraCompact) const {
-    return px::dpiScale((ultraCompact || compactRail_) ? 3 : 4, dpi);
+int Application::topBarTabInsetVPx(int dpi) const {
+    return px::dpiScale(kTopBarTabInsetVDp, dpi);
 }
 
-int Application::topBarHeightPx(int dpi, bool ultraCompact) const {
+int Application::topBarHeightPx(int dpi) const {
     const int tabTop = topBarTabTopPx(dpi);
-    const int insetV = topBarTabInsetVPx(dpi, ultraCompact);
-    const int btnSz = topBarBtnSizePx(dpi, ultraCompact);
+    const int insetV = topBarTabInsetVPx(dpi);
+    const int btnSz = topBarBtnSizePx(dpi);
     return tabTop + insetV + btnSz + insetV;
 }
 
@@ -4540,14 +4607,15 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
         int charW = px::dpiScale(13, dpi);
         int lineH = px::dpiScale(17, dpi);
         int lines = 2;
-        if (window_) {
+        bool measured = false;
+        if (window_ && uiSmallFont_) {
             HDC tdc = GetDC(window_);
             if (tdc) {
                 const std::wstring_view editLbl = tr(L"\u7F16\u8F91", L"Edit");
                 const std::wstring_view setLbl = tr(L"\u8BBE\u7F6E", L"Settings");
-                const int editW = px::measureTextWidth(tdc, editLbl, uiSmallFont_);
-                const int setW = px::measureTextWidth(tdc, setLbl, uiSmallFont_);
-                measuredW = std::max(editW, setW);
+                measuredW = std::max(
+                    px::measureTextWidth(tdc, editLbl, uiSmallFont_),
+                    px::measureTextWidth(tdc, setLbl, uiSmallFont_));
                 int widestChar = 0;
                 int tallest = 0;
                 for (const std::wstring_view lbl : {editLbl, setLbl}) {
@@ -4561,25 +4629,38 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
                 if (widestChar > 0) charW = widestChar;
                 if (tallest > 0) lineH = tallest;
                 ReleaseDC(window_, tdc);
+                measured = true;
             }
         }
-        cachedRailLabelDpi_ = dpi;
-        cachedRailLabelEng_ = eng;
         cachedRailLabelW_ = measuredW;
         cachedRailLabelCharW_ = charW;
         cachedRailLabelLineH_ = lineH;
         cachedRailLabelLines_ = lines;
+        if (measured) {
+            cachedRailLabelDpi_ = dpi;
+            cachedRailLabelEng_ = eng;
+        }
     }
     const int maxLabelW = cachedRailLabelW_;
-    const int iconPx = px::dpiScale(compactRail_ ? 17 : 19, dpi);
+    const int iconPx = px::dpiScale(18, dpi);
     int expandedItemW = 0;
     int expandedTileH = 0;
     if (isBottom) {
-        const int minExpandedW = px::dpiScale(compactRail_ ? 64 : 72, dpi);
-        const int maxExpandedW = px::dpiScale(96, dpi);
+        const int minExpandedW = px::dpiScale(80, dpi);
+        const int maxExpandedW = px::dpiScale(104, dpi);
         expandedItemW = std::clamp(std::max(minExpandedW, maxLabelW + px::dpiScale(34, dpi)),
             minExpandedW, maxExpandedW);
-        expandedTileH = px::dpiScale(compactRail_ ? 34 : 38, dpi);
+        expandedTileH = px::dpiScale(38, dpi);
+    } else if (eng) {
+        const int iconGapPx = railIconGapPx(dpi);
+        const int itemVPadPx = px::dpiScale(11, dpi);
+        const int lineHPx = std::max(px::dpiScale(10, dpi), cachedRailLabelLineH_);
+        const int minExpandedH = px::dpiScale(82, dpi);
+        const int maxExpandedH = px::dpiScale(136, dpi);
+        expandedItemW = std::max(iconPx, lineHPx) + px::dpiScale(18, dpi);
+        expandedTileH = std::clamp(
+            std::max(minExpandedH, iconPx + iconGapPx + maxLabelW + itemVPadPx * 2),
+            minExpandedH, maxExpandedH);
     } else {
         const int iconGapPx = railIconGapPx(dpi);
         const int itemVPadPx = px::dpiScale(9, dpi);
@@ -4598,12 +4679,12 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
 
     const int collapsedThick = railStripThickPx(dpi);
     const int collapsedW = isBottom
-        ? px::dpiScale(compactRail_ ? 54 : 64, dpi)
+        ? px::dpiScale(64, dpi)
         : collapsedThick;
     const int collapsedH = isBottom
         ? collapsedThick
-        : px::dpiScale(compactRail_ ? 50 : 58, dpi);
-    const int sidePad = px::dpiScale(compactRail_ ? 5 : 7, dpi);
+        : px::dpiScale(58, dpi);
+    const int sidePad = px::dpiScale(kRailSidePadDp, dpi);
     const int hitInnerPad = std::max(1, sidePad - px::dpiScale(1, dpi));
     const int hitCrossPad = px::dpiScale(10, dpi);
 
@@ -4747,7 +4828,6 @@ Application::RailOverlayRenderKey Application::buildRailOverlayRenderKey(int dpi
     key.toolbarBg = palette_.toolbarBg;
     key.primaryContainer = palette_.primaryContainer;
     key.railPosition = settings_.railPosition;
-    key.compactRail = compactRail_;
     key.railHovered = railHovered_;
     key.expandPos = railExpandAnimPos_;
     key.navPos = navAnimPos_;
@@ -4773,7 +4853,7 @@ void Application::repositionRailOverlay() {
     if (rc.right <= 0 || rc.bottom <= 0) return;
     const int dpi = px::windowDpi(window_);
     const int gap = panelGapPx(dpi);
-    const int th = topBarHeightPx(dpi, ultraCompactTopBar_);
+    const int th = topBarHeightPx(dpi);
     layoutRail(rc.right, rc.bottom, th, gap, dpi);
 
     POINT screenPt = railOverlayClientPos_;
@@ -4862,7 +4942,7 @@ void Application::renderRailOverlay() {
     if (expandT < 0.25f) {
         px::fillSolidAlpha(dc, railHitZoneRect_, palette_.cardBg, 1);
     } else {
-        const int sidePad = px::dpiScale(compactRail_ ? 5 : 7, dpi);
+        const int sidePad = px::dpiScale(kRailSidePadDp, dpi);
         RECT edgeBridge{};
         if (settings_.railPosition == RailPosition::Bottom) {
             edgeBridge = RECT{
@@ -4975,7 +5055,7 @@ void Application::renderRailOverlay() {
             else if (activeHov) indFill = blendColor(indFill, activeFg, 0.06f);
             px::fillRoundRectAlpha(dc, indRect, innerR, indFill, 255);
 
-            const int targetIconDp = compactRail_ ? 17 : 19;
+            const int targetIconDp = 18;
             const HFONT labelFont = uiSmallFont_;
             const BYTE fgAlpha = contentAlpha;
 
@@ -4999,24 +5079,51 @@ void Application::renderRailOverlay() {
                     static_cast<float>(itemAlpha) * std::clamp(layoutT * 1.6f, 0.0f, 1.0f)));
 
                 if (isBottom) {
+                    constexpr float kRailIconStrokeW = 1.75f;
+                    const float gap = static_cast<float>(railIconGapPx(dpi));
+                    const int minEdgePad = px::dpiScale(4, dpi);
+                    const auto ly = px::computeOpticalIconLabelLayout(
+                        dc, itemRect, label, labelFont,
+                        icon, static_cast<float>(iconSz), gap, kRailIconStrokeW, layoutT, minEdgePad);
+
+                    const float glyphSzF = static_cast<float>(iconSz) * railPopEase(layoutT);
+                    const float cyF = (itemRect.top + itemRect.bottom) * 0.5f;
+                    if (glyphSzF >= 2.0f && ly.slotW > 0.5f) {
+                        px::drawIconF(dc, ly.iconCenterX - glyphSzF * 0.5f, cyF - glyphSzF * 0.5f,
+                            glyphSzF, glyphSzF, icon, fg, kRailIconStrokeW, iconAlpha);
+                    }
+                    if (!label.empty()) {
+                        const RECT labelRc{ly.textLeft, itemRect.top, ly.textRight, itemRect.bottom};
+                        UINT fmt = DT_LEFT | DT_SINGLELINE | DT_VCENTER;
+                        if (ly.needsEllipsis) fmt |= DT_END_ELLIPSIS;
+                        px::drawTextAlpha(dc, labelRc, label, fg, itemAlpha, labelFont, fmt);
+                    }
+                    return;
+                }
+
+                if (isEnglishUi()) {
                     const int gap = railIconGapPx(dpi);
-                    const int labelW = std::min(px::measureTextWidth(dc, label, labelFont),
-                        std::max(0, itemW - iconSz - gap - px::dpiScale(10, dpi)));
+                    const int measuredH = px::measureTextWidth(dc, label, labelFont);
+                    const int maxLabelH = std::max(0, itemH - iconSz - gap - px::dpiScale(12, dpi));
+                    const bool needsEllipsis = measuredH > maxLabelH;
+                    const int labelH = std::min(measuredH, maxLabelH);
                     const float gapF = static_cast<float>(gap) * layoutT;
-                    const float leftF = static_cast<float>(cx) -
-                        (slotF + gapF + static_cast<float>(labelW)) * 0.5f;
+                    const float topF = static_cast<float>(cy) -
+                        (slotF + gapF + static_cast<float>(labelH)) * 0.5f;
                     if (glyphSz >= 2 && slotF > 0.5f) {
-                        const int glyphLeft = static_cast<int>(std::lround(
-                            leftF + slotF * 0.5f - static_cast<float>(glyphSz) * 0.5f));
-                        const int iconTop = itemRect.top + (itemH - glyphSz) / 2;
-                        const RECT iconRc{glyphLeft, iconTop, glyphLeft + glyphSz, iconTop + glyphSz};
+                        const int glyphTop = static_cast<int>(std::lround(
+                            topF + slotF * 0.5f - static_cast<float>(glyphSz) * 0.5f));
+                        const RECT iconRc{cx - glyphSz / 2, glyphTop, cx - glyphSz / 2 + glyphSz, glyphTop + glyphSz};
                         px::drawIcon(dc, iconRc, icon, fg, 1.75f, iconAlpha);
                     }
-                    if (labelW > 0) {
-                        const int labelLeft = static_cast<int>(std::lround(leftF + slotF + gapF));
-                        const RECT labelRc{labelLeft, itemRect.top, labelLeft + labelW, itemRect.bottom};
-                        px::drawTextAlpha(dc, labelRc, label, fg, itemAlpha, labelFont,
-                            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                    if (labelH > 0) {
+                        const int labelTop = static_cast<int>(std::lround(topF + slotF + gapF));
+                        const int drawH = needsEllipsis ? labelH : std::min(maxLabelH, labelH + px::dpiScale(2, dpi));
+                        const int drawTop = labelTop - (drawH - labelH) / 2;
+                        const RECT labelRc{itemRect.left, drawTop, itemRect.right, drawTop + drawH};
+                        const UINT fmt = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
+                            (needsEllipsis ? DT_END_ELLIPSIS : 0u);
+                        px::drawTextRotated90CWAlpha(dc, labelRc, label, fg, itemAlpha, labelFont, fmt);
                     }
                     return;
                 }
@@ -5037,8 +5144,8 @@ void Application::renderRailOverlay() {
                 int lineTop = static_cast<int>(std::lround(topF + slotF + gapF));
                 for (int i = 0; i < lines; ++i) {
                     const RECT lineRc{itemRect.left, lineTop, itemRect.right, lineTop + lineH};
-                    px::drawTextAlpha(dc, lineRc, std::wstring_view(&label[i], 1), fg, itemAlpha, labelFont,
-                        DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                    px::drawTextAlpha(dc, lineRc, std::wstring_view(&label[static_cast<size_t>(i)], 1),
+                        fg, itemAlpha, labelFont, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
                     lineTop += lineH;
                 }
             };
@@ -5296,7 +5403,7 @@ void Application::stepRailAnimations() {
             if (rc.right > 0 && rc.bottom > 0) {
                 const int dpi = px::windowDpi(window_);
                 const int gap = panelGapPx(dpi);
-                const int th = topBarHeightPx(dpi, ultraCompactTopBar_);
+                const int th = topBarHeightPx(dpi);
                 layoutRail(rc.right, rc.bottom, th, gap, dpi);
             }
         }
@@ -5342,21 +5449,23 @@ void Application::layoutSyntaxBar(int dpi) {
 
     const bool eng = isEnglishUi();
     if (cachedSyntaxToggleDpi_ != dpi || cachedSyntaxToggleEng_ != eng || cachedSyntaxToggleTextW_ <= 0) {
-        HDC tdc = window_ ? GetDC(window_) : nullptr;
+        HDC tdc = (window_ && uiCaptionFont_) ? GetDC(window_) : nullptr;
         const std::wstring_view toggleLbl = tr(L"\u8BED\u6CD5", L"Syntax");
         cachedSyntaxToggleTextW_ = tdc ? px::measureTextWidth(tdc, toggleLbl, uiCaptionFont_) : px::dpiScale(28, dpi);
-        if (tdc) ReleaseDC(window_, tdc);
-        cachedSyntaxToggleDpi_ = dpi;
-        cachedSyntaxToggleEng_ = eng;
+        if (tdc) {
+            ReleaseDC(window_, tdc);
+            cachedSyntaxToggleDpi_ = dpi;
+            cachedSyntaxToggleEng_ = eng;
+        }
     }
-    const int chipH = std::min(hdrH - px::dpiScale(12, dpi), px::dpiScale(28, dpi));
+    const int chipH = std::min(hdrH - px::dpiScale(12, dpi), px::dpiScale(kCompactControlHeightDp, dpi));
     const int chipTop = hostPane.top + (hdrH - chipH) / 2;
     const int chevSz = px::dpiScale(12, dpi);
     const int fullChipW = px::dpiScale(10, dpi) + cachedSyntaxToggleTextW_ + px::dpiScale(4, dpi) + chevSz + px::dpiScale(8, dpi);
     const int chipW = std::clamp(fullChipW, std::min(chipH, availW), availW);
     syntaxCollapsedToggleRect_ = RECT{availLeft, chipTop, availLeft + chipW, chipTop + chipH};
 
-    const int toggleSz = std::min(hdrH - px::dpiScale(10, dpi), px::dpiScale(30, dpi));
+    const int toggleSz = std::min(hdrH - px::dpiScale(10, dpi), px::dpiScale(kControlHeightDp, dpi));
     const int toggleTop = hostPane.top + (hdrH - toggleSz) / 2;
     const int leftToggleSz = std::min(toggleSz, availW);
     syntaxExpandedToggleRect_ = RECT{availLeft, toggleTop, availLeft + leftToggleSz, toggleTop + toggleSz};
@@ -5364,7 +5473,7 @@ void Application::layoutSyntaxBar(int dpi) {
 
     syntaxToggleRect_ = syntaxBarExpanded_ ? syntaxExpandedToggleRect_ : syntaxCollapsedToggleRect_;
 
-    const int btnSz = std::min(hdrH - px::dpiScale(10, dpi), px::dpiScale(34, dpi));
+    const int btnSz = std::min(hdrH - px::dpiScale(10, dpi), px::dpiScale(kControlHeightDp, dpi));
     const int btnTop = hostPane.top + (hdrH - btnSz) / 2;
     const int intraGap = px::dpiScale(4, dpi);
     const int divPad = px::dpiScale(6, dpi);
@@ -5620,14 +5729,11 @@ void Application::layout() {
     lastLayoutClientW_ = W;
     lastLayoutClientH_ = H;
     const int dpi = px::windowDpi(window_);
-    const int wDp = MulDiv(W, 96, dpi);
-
-    compactRail_ = (wDp < 760);
-    const bool ultraCompact = (wDp < 540);
+    ensureFontsForDpi(dpi);
 
     const int gap = panelGapPx(dpi);
     const int tabTop = topBarTabTopPx(dpi);
-    const int th = topBarHeightPx(dpi, ultraCompact);
+    const int th = topBarHeightPx(dpi);
 
     hitItems_.clear();
 
@@ -5644,10 +5750,9 @@ void Application::layout() {
     bodyBottom_ = std::max(cardsTop_ + px::dpiScale(100, dpi), H - bottomInset);
 
     topBarRect_ = RECT{0, 0, W, th};
-    ultraCompactTopBar_ = ultraCompact;
 
     const int maxWinBtnW = std::max(1, W / 3);
-    const int winBtnW = std::min(maxWinBtnW, px::dpiScale(ultraCompact ? 36 : (compactRail_ ? 40 : 46), dpi));
+    const int winBtnW = std::min(maxWinBtnW, px::dpiScale(kWinCtrlBtnWidthDp, dpi));
     const int winRight = W;
     winCloseRect_ = RECT{winRight - winBtnW, 0, winRight, th};
     winMaxRect_ = RECT{winCloseRect_.left - winBtnW, 0, winCloseRect_.left, th};
@@ -5658,7 +5763,7 @@ void Application::layout() {
         (window_ && IsZoomed(window_)) ? px::Icon::Restore : px::Icon::Maximize, px::ButtonVariant::Text, 2});
     hitItems_.push_back({ID_WIN_CLOSE, winCloseRect_, {}, px::Icon::Close, px::ButtonVariant::Danger, 2});
 
-    const int dragReserve = px::dpiScale(ultraCompact ? 16 : (compactRail_ ? 24 : 36), dpi);
+    const int dragReserve = px::dpiScale(36, dpi);
     const int tabRightLimit = std::min(workRight_, static_cast<int>(winMinRect_.left) - dragReserve);
     tabBarBounds_ = RECT{workLeft_, tabTop, std::max(workLeft_ + px::dpiScale(96, dpi), tabRightLimit), th};
     layoutTabBar(false);
@@ -6707,16 +6812,16 @@ void Application::paintSingleTab(HDC dc, int index, const RECT& rect, const RECT
         hoveredTabHit_.part == TabHitPart::TabClose;
     const bool closePressed = !animating && pressedTabHit_.tabIndex == index && pressedTabHit_.part == TabHitPart::TabClose;
 
-    const float topR = px::dpiScaleF(ultraCompactTopBar_ ? apple::kTabCompactRadiusDp : apple::kTabRadiusDp, dpi);
-    const float footR = px::dpiScaleF(ultraCompactTopBar_ ? apple::kTabCompactFootRadiusDp : apple::kTabFootRadiusDp, dpi);
-    const int tabInsetPad = px::dpiScale(ultraCompactTopBar_ ? apple::kTabCompactInsetPadDp : apple::kTabInsetPadDp, dpi);
-    const int closePad = px::dpiScale(ultraCompactTopBar_ ? apple::kTabCompactClosePadDp : apple::kTabClosePadDp, dpi);
+    const float topR = px::dpiScaleF(apple::kTabRadiusDp, dpi);
+    const float footR = px::dpiScaleF(apple::kTabFootRadiusDp, dpi);
+    const int tabInsetPad = px::dpiScale(apple::kTabInsetPadDp, dpi);
+    const int closePad = px::dpiScale(apple::kTabClosePadDp, dpi);
     const float pillR = apple::concentricRadius(topR, static_cast<float>(tabInsetPad),
         px::dpiScaleF(apple::kMinNestedRadiusDp, dpi));
     const float closeR = apple::concentricRadius(topR, static_cast<float>(closePad),
         px::dpiScaleF(apple::kMinControlRadiusDp, dpi));
 
-    const int tabInsetV = topBarTabInsetVPx(dpi, ultraCompactTopBar_);
+    const int tabInsetV = topBarTabInsetVPx(dpi);
 
     const COLORREF activeBg = palette_.tabActiveBg;
     if (isActive) {
@@ -6769,7 +6874,7 @@ void Application::paintSingleTab(HDC dc, int index, const RECT& rect, const RECT
     const COLORREF inactiveFg = acrylicBackdrop_
         ? blendColor(palette_.onSurfaceVariant, palette_.onSurface, 0.32f)
         : palette_.onSurfaceVariant;
-    const int leftPad = px::dpiScale(ultraCompactTopBar_ ? 10 : 12, dpi);
+    const int leftPad = px::dpiScale(12, dpi);
     int iconSz = std::min(px::dpiScale(14, dpi), std::max(1, h - 2));
     if (((h - iconSz) & 1) != 0) {
         if (iconSz + 1 <= h) ++iconSz;
@@ -6844,12 +6949,12 @@ void Application::paintClosingTab(HDC dc, const ClosingTabAnim& anim, int dpi) {
     const float fade = p * p * (3.0f - 2.0f * p);
     const BYTE contentAlpha = static_cast<BYTE>(std::lround(fade * (anim.wasActive ? 225.0f : 190.0f)));
 
-    const float topR = px::dpiScaleF(ultraCompactTopBar_ ? apple::kTabCompactRadiusDp : apple::kTabRadiusDp, dpi);
-    const int tabInsetPad = px::dpiScale(ultraCompactTopBar_ ? apple::kTabCompactInsetPadDp : apple::kTabInsetPadDp, dpi);
+    const float topR = px::dpiScaleF(apple::kTabRadiusDp, dpi);
+    const int tabInsetPad = px::dpiScale(apple::kTabInsetPadDp, dpi);
     const float pillR = apple::concentricRadius(topR, static_cast<float>(tabInsetPad),
         px::dpiScaleF(apple::kMinNestedRadiusDp, dpi));
 
-    const int tabInsetV = topBarTabInsetVPx(dpi, ultraCompactTopBar_);
+    const int tabInsetV = topBarTabInsetVPx(dpi);
 
     if (anim.wasActive) {
         RECT pillRect{rect.left, rect.top + tabInsetV, rect.right, rect.bottom - tabInsetV};
@@ -6867,7 +6972,7 @@ void Application::paintClosingTab(HDC dc, const ClosingTabAnim& anim, int dpi) {
     const COLORREF fg = anim.wasActive
         ? palette_.onSurface
         : (acrylicBackdrop_ ? blendColor(palette_.onSurfaceVariant, palette_.onSurface, 0.32f) : palette_.onSurfaceVariant);
-    const int leftPad = px::dpiScale(ultraCompactTopBar_ ? 10 : 12, dpi);
+    const int leftPad = px::dpiScale(12, dpi);
     int iconSz = std::min(px::dpiScale(14, dpi), std::max(1, h - 2));
     if (((h - iconSz) & 1) != 0) {
         if (iconSz + 1 <= h) ++iconSz;
@@ -6893,8 +6998,8 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
         ? blendColor(palette_.onSurfaceVariant, palette_.onSurface, 0.35f)
         : palette_.onSurfaceVariant;
 
-    const float topTabR = px::dpiScaleF(ultraCompactTopBar_ ? apple::kTabCompactRadiusDp : apple::kTabRadiusDp, dpi);
-    const int tabInsetPad = px::dpiScale(ultraCompactTopBar_ ? apple::kTabCompactInsetPadDp : apple::kTabInsetPadDp, dpi);
+    const float topTabR = px::dpiScaleF(apple::kTabRadiusDp, dpi);
+    const int tabInsetPad = px::dpiScale(apple::kTabInsetPadDp, dpi);
     const float barControlR = apple::concentricRadius(topTabR, static_cast<float>(tabInsetPad),
         px::dpiScaleF(apple::kMinNestedRadiusDp, dpi));
 
@@ -6923,7 +7028,7 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
 
     const RECT& vp = tabBarLayout_.viewportRect;
     if (vp.right > vp.left && vp.bottom > vp.top && (!tabBarLayout_.tabs.empty() || !closingTabs_.empty())) {
-        const float footR = px::dpiScaleF(ultraCompactTopBar_ ? apple::kTabCompactFootRadiusDp : apple::kTabFootRadiusDp, dpi);
+        const float footR = px::dpiScaleF(apple::kTabFootRadiusDp, dpi);
         const int footPad = static_cast<int>(std::ceil(footR * (1.0f + apple::kCornerSmoothing))) + 2;
         int clipLeft = static_cast<int>(vp.left) - footPad;
         int clipRight = static_cast<int>(vp.right) + footPad;
@@ -6946,7 +7051,7 @@ void Application::paintTopTabStrip(HDC dc, int dpi) {
         const int sepH = px::dpiScale(16, dpi);
         const int sepTop = vp.top + (static_cast<int>(vp.bottom - vp.top) - sepH) / 2;
         const COLORREF sepSolidCol = blendColor(palette_.canvasBg, palette_.outlineVariant, 0.85f);
-        const int ghostDividerMaxGap = px::dpiScale(ultraCompactTopBar_ ? 3 : 4, dpi) + px::dpiScale(4, dpi);
+        const int ghostDividerMaxGap = px::dpiScale(4, dpi) + px::dpiScale(4, dpi);
         for (int i = 0; i + 1 < tabCount; ++i) {
             const bool leftSpecial = (i == activeTab_) || (i == draggedIdx) ||
                 (!draggingTab_ && hoveredTabHit_.tabIndex == i);
@@ -7050,7 +7155,7 @@ void Application::paintWindowControls(HDC dc, int dpi) {
     const COLORREF restingFg = blendColor(palette_.onSurfaceVariant, palette_.onSurface,
         acrylicBackdrop_ ? 0.72f : 0.55f);
     const BYTE restingAlpha = windowActive_ ? static_cast<BYTE>(245) : static_cast<BYTE>(135);
-    const int iconSz = px::dpiScale(ultraCompactTopBar_ ? 16 : 18, dpi);
+    const int iconSz = px::dpiScale(kWinCtrlIconDp, dpi);
 
     auto drawWinBtn = [&](const RECT& r, UINT id, px::Icon icon, bool danger) {
         if (r.right <= r.left || r.bottom <= r.top) return;
@@ -7418,15 +7523,14 @@ void Application::layoutSettings(const RECT& client) {
     const int dpi = px::windowDpi(settingsPage_ ? settingsPage_ : window_);
     const int W = client.right;
     const int H = client.bottom;
-    const int wDp = MulDiv(W, 96, dpi);
     const int cardGap = panelGapPx(dpi);
     const int scrollbarReserve = px::dpiScale(14, dpi);
     const int availW = std::max(px::dpiScale(280, dpi), W - scrollbarReserve);
     const int colW = std::min(px::dpiScale(760, dpi), availW);
     const int colL = std::max(0, (W - colW) / 2);
     const int colR = colL + colW;
-    const int cardPad = px::dpiScale(wDp < 540 ? 14 : 20, dpi);
-    const int rowH = px::dpiScale(50, dpi);
+    const int cardPad = px::dpiScale(kCardPadDp, dpi);
+    const int rowH = px::dpiScale(kSettingsRowHeightDp, dpi);
     const int rowInset = px::dpiScale(apple::kSettingsRowInsetDp, dpi);
 
     settingsCard1Rect_ = RECT{0, 0, 0, 0};
@@ -7501,8 +7605,9 @@ void Application::layoutSettings(const RECT& client) {
 
         const int card1Top = y;
         const int rowGap = px::dpiScale(2, dpi);
-        const int segW = std::min(px::dpiScale(236, dpi), std::max(px::dpiScale(164, dpi), colW - px::dpiScale(120, dpi)));
-        const int segH = px::dpiScale(34, dpi);
+        const int maxSegW = std::max(px::dpiScale(140, dpi), colW - cardPad * 2 - px::dpiScale(96, dpi));
+        const int segW = std::min(px::dpiScale(kSettingsSegWidthDp, dpi), maxSegW);
+        const int segH = px::dpiScale(kControlHeightDp, dpi);
 
         const int row1Y = card1Top + rowInset;
         settingsThemeSegRect_ = RECT{colR - cardPad - segW, row1Y + (rowH - segH) / 2,
@@ -7560,18 +7665,14 @@ void Application::layoutSettings(const RECT& client) {
 
         const int previewPosCardTop = y;
         const int previewPosRowY = previewPosCardTop + rowInset;
-        const int posSegW = std::min(px::dpiScale(160, dpi),
-            std::max(px::dpiScale(120, dpi), colW - px::dpiScale(160, dpi)));
         settingsPreviewPosRowY_ = previewPosRowY;
-        settingsPreviewPosSegRect_ = RECT{colR - cardPad - posSegW, previewPosRowY + (rowH - segH) / 2,
+        settingsPreviewPosSegRect_ = RECT{colR - cardPad - segW, previewPosRowY + (rowH - segH) / 2,
             colR - cardPad, previewPosRowY + (rowH - segH) / 2 + segH};
         settingsPreviewPosSegItems_ = px::computeSegmentRects(settingsPreviewPosSegRect_, 2);
 
         const int railPosRowY = previewPosRowY + rowH + rowGap;
-        const int railSegW = std::min(px::dpiScale(236, dpi),
-            std::max(px::dpiScale(150, dpi), colW - px::dpiScale(140, dpi)));
         settingsRailPosRowY_ = railPosRowY;
-        settingsRailPosSegRect_ = RECT{colR - cardPad - railSegW, railPosRowY + (rowH - segH) / 2,
+        settingsRailPosSegRect_ = RECT{colR - cardPad - segW, railPosRowY + (rowH - segH) / 2,
             colR - cardPad, railPosRowY + (rowH - segH) / 2 + segH};
         settingsRailPosSegItems_ = px::computeSegmentRects(settingsRailPosSegRect_, 3);
 
@@ -7628,7 +7729,7 @@ void Application::layoutSettings(const RECT& client) {
     } else if (settingsSubPage_ == SettingsSubPage::Palette) {
         const int hdrTop = y;
         const int hdrH = px::dpiScale(38, dpi);
-        const int backSz = px::dpiScale(32, dpi);
+        const int backSz = px::dpiScale(kControlHeightDp, dpi);
         settingsSubBackRect_ = RECT{colL, hdrTop + (hdrH - backSz) / 2,
             colL + backSz, hdrTop + (hdrH - backSz) / 2 + backSz};
 
@@ -7651,25 +7752,25 @@ void Application::layoutSettings(const RECT& client) {
         y = hdrTop + hdrH + cardGap;
 
         const int galleryTop = y;
-        const int gridPad = px::dpiScale(wDp < 540 ? 12 : 16, dpi);
-        const int tileGap = px::dpiScale(wDp < 540 ? 8 : 12, dpi);
-        const int innerW = std::max(px::dpiScale(160, dpi), colW - gridPad * 2);
-        const int innerDp = MulDiv(innerW, 96, dpi);
-        const int cols = (innerDp >= 460) ? 4 : ((innerDp >= 300) ? 3 : 2);
+        const int gridPad = px::dpiScale(kCardPadDp, dpi);
+        const int tileGap = px::dpiScale(kSwatchTileGapDp, dpi);
+        const int tileW = px::dpiScale(kSwatchTileWidthDp, dpi);
+        const int tileH = px::dpiScale(kSwatchTileHeightDp, dpi);
+        const int innerW = std::max(tileW, colW - gridPad * 2);
+        const int cols = std::clamp((innerW + tileGap) / (tileW + tileGap), 1, 4);
         const int rows = static_cast<int>((kAccentPresetCount + static_cast<size_t>(cols) - 1) / static_cast<size_t>(cols));
-        const int tileW = std::max(px::dpiScale(76, dpi), (innerW - (cols - 1) * tileGap) / cols);
-        const int tileH = px::dpiScale(104, dpi);
+        const int effTileW = std::min(tileW, (innerW - (cols - 1) * tileGap) / cols);
         const int swatchSz = px::dpiScale(46, dpi);
-        const int totalGridW = cols * tileW + (cols - 1) * tileGap;
+        const int totalGridW = cols * effTileW + (cols - 1) * tileGap;
         const int gridStartX = colL + (colW - totalGridW) / 2;
 
         for (size_t i = 0; i < kAccentPresetCount; ++i) {
             const int rIdx = static_cast<int>(i) / cols;
             const int cIdx = static_cast<int>(i) % cols;
-            const int tx = gridStartX + cIdx * (tileW + tileGap);
+            const int tx = gridStartX + cIdx * (effTileW + tileGap);
             const int ty = galleryTop + gridPad + rIdx * (tileH + tileGap);
-            settingsSwatchTileRects_[i] = RECT{tx, ty, tx + tileW, ty + tileH};
-            const int sx = tx + (tileW - swatchSz) / 2;
+            settingsSwatchTileRects_[i] = RECT{tx, ty, tx + effTileW, ty + tileH};
+            const int sx = tx + (effTileW - swatchSz) / 2;
             const int sy = ty + px::dpiScale(15, dpi);
             settingsSwatchRects_[i] = RECT{sx, sy, sx + swatchSz, sy + swatchSz};
         }
@@ -7691,13 +7792,13 @@ void Application::layoutSettings(const RECT& client) {
         const auto& catalog = *catalogPtr;
         const int hdrTop = y;
         const int hdrH = px::dpiScale(38, dpi);
-        const int backSz = px::dpiScale(32, dpi);
+        const int backSz = px::dpiScale(kControlHeightDp, dpi);
         settingsSubBackRect_ = RECT{colL, hdrTop + (hdrH - backSz) / 2,
             colL + backSz, hdrTop + (hdrH - backSz) / 2 + backSz};
 
         const std::wstring_view resetLabel = tr(L"\u6062\u590D\u9ED8\u8BA4", L"Reset Defaults");
         const int resetW = measureW(resetLabel, uiCaptionFont_, 58) + px::dpiScale(22, dpi);
-        const int resetH = px::dpiScale(28, dpi);
+        const int resetH = px::dpiScale(kControlHeightDp, dpi);
         settingsFontsResetAllRect_ = RECT{colR - resetW, hdrTop + (hdrH - resetH) / 2,
             colR, hdrTop + (hdrH - resetH) / 2 + resetH};
 
@@ -7719,25 +7820,12 @@ void Application::layoutSettings(const RECT& client) {
         y = prevTop + prevCardH + cardGap;
 
         const int listCardTop = y;
-        const int segTop = listCardTop + px::dpiScale(wDp < 540 ? 12 : 16, dpi);
-        const int catSegH = px::dpiScale(34, dpi);
+        const int segTop = listCardTop + px::dpiScale(16, dpi);
+        const int catSegH = px::dpiScale(kControlHeightDp, dpi);
         const int catSegPad = std::max(2, px::dpiScale(apple::kSegmentedPadDp, dpi));
-        const int checkSlotW = px::dpiScale(15, dpi) + px::dpiScale(5, dpi);
-        const int segTextPadX = px::dpiScale(14, dpi);
-        const int minSegW = px::dpiScale(68, dpi);
-
-        fontCatSegWeights_.reserve(kFontCategoryCount);
-        int desiredInnerW = 0;
-        for (size_t i = 0; i < kFontCategoryCount; ++i) {
-            const wchar_t* lbl = fontCategoryLabel(static_cast<FontCategory>(i), eng);
-            const int tw = measureW(lbl, uiCaptionFont_, 44);
-            const int sw = std::max(minSegW, tw + checkSlotW + segTextPadX);
-            fontCatSegWeights_.push_back(sw);
-            desiredInnerW += sw;
-        }
 
         const int availCatW = std::max(px::dpiScale(180, dpi), (colR - cardPad) - (colL + cardPad));
-        const int catSegW = std::min(availCatW, desiredInnerW + catSegPad * 2);
+        const int catSegW = std::min(availCatW, px::dpiScale(kFontCatSegWidthDp, dpi));
         settingsFontCatSegRect_ = RECT{colL + cardPad, segTop, colL + cardPad + catSegW, segTop + catSegH};
 
         const RECT innerCatBounds{
@@ -7746,7 +7834,7 @@ void Application::layoutSettings(const RECT& client) {
             std::max(settingsFontCatSegRect_.left + catSegPad + 1, settingsFontCatSegRect_.right - catSegPad),
             std::max(settingsFontCatSegRect_.top + catSegPad + 1, settingsFontCatSegRect_.bottom - catSegPad)
         };
-        const auto catRects = px::computeWeightedSegmentRects(innerCatBounds, fontCatSegWeights_);
+        const auto catRects = px::computeSegmentRects(innerCatBounds, kFontCategoryCount);
         fontCatSegItems_.resize(kFontCategoryCount);
         for (size_t i = 0; i < kFontCategoryCount && i < catRects.size(); ++i) {
             const int left = (i == 0) ? static_cast<int>(settingsFontCatSegRect_.left)
@@ -7783,7 +7871,7 @@ void Application::layoutSettings(const RECT& client) {
         }
 
         const std::wstring& selectedFamily = settings_.fonts.at(fontCategory_);
-        const int fRowH = px::dpiScale(46, dpi);
+        const int fRowH = px::dpiScale(kSettingsRowHeightDp, dpi);
         const int fRowGap = px::dpiScale(2, dpi);
         fontRows_.reserve(catFonts.size() + 1);
 
@@ -7848,13 +7936,13 @@ void Application::layoutSettings(const RECT& client) {
 
         const int hdrTop = y;
         const int hdrH = px::dpiScale(38, dpi);
-        const int backSz = px::dpiScale(32, dpi);
+        const int backSz = px::dpiScale(kControlHeightDp, dpi);
         settingsSubBackRect_ = RECT{colL, hdrTop + (hdrH - backSz) / 2,
             colL + backSz, hdrTop + (hdrH - backSz) / 2 + backSz};
 
         const std::wstring_view resetLabel = tr(L"\u6062\u590D\u9ED8\u8BA4", L"Reset Defaults");
         const int resetW = measureW(resetLabel, uiCaptionFont_, 58) + px::dpiScale(22, dpi);
-        const int resetH = px::dpiScale(28, dpi);
+        const int resetH = px::dpiScale(kControlHeightDp, dpi);
         settingsHkResetAllRect_ = RECT{colR - resetW, hdrTop + (hdrH - resetH) / 2,
             colR, hdrTop + (hdrH - resetH) / 2 + resetH};
 
@@ -7897,24 +7985,22 @@ void Application::layoutSettings(const RECT& client) {
                 std::to_wstring(conflictCount) + L")");
         }
 
-        const int fy = card3Top + px::dpiScale(wDp < 540 ? 12 : 16, dpi);
-        const int hkSegH = px::dpiScale(34, dpi);
+        const int fy = card3Top + px::dpiScale(16, dpi);
+        const int hkSegH = px::dpiScale(kControlHeightDp, dpi);
         const int hkSegPad = std::max(2, px::dpiScale(apple::kSegmentedPadDp, dpi));
         const int checkSlotW = px::dpiScale(15, dpi) + px::dpiScale(5, dpi);
         const int segTextPadX = px::dpiScale(14, dpi);
         const int minSegW = px::dpiScale(76, dpi);
 
         hotkeyFilterSegWeights_.reserve(hotkeyFilterChips_.size());
-        int desiredInnerW = 0;
         for (const auto& chip : hotkeyFilterChips_) {
             const int textW = measureW(chip.label, uiCaptionFont_, 52);
             const int segWItem = std::max(minSegW, textW + checkSlotW + segTextPadX);
             hotkeyFilterSegWeights_.push_back(segWItem);
-            desiredInnerW += segWItem;
         }
 
         const int availFilterW = std::max(px::dpiScale(180, dpi), (colR - cardPad) - (colL + cardPad));
-        const int hkSegW = std::min(availFilterW, desiredInnerW + hkSegPad * 2);
+        const int hkSegW = availFilterW;
         settingsHkFilterSegRect_ = RECT{colL + cardPad, fy, colL + cardPad + hkSegW, fy + hkSegH};
 
         const RECT innerFilterBounds{
@@ -7950,10 +8036,10 @@ void Application::layoutSettings(const RECT& client) {
         bool hasPrevGroup = false;
         HotkeyCategory prevGroup = HotkeyCategory::FileAndTabs;
 
-        const int normalRowH = px::dpiScale(42, dpi);
+        const int normalRowH = px::dpiScale(kSettingsRowHeightDp, dpi);
         const int conflictRowH = px::dpiScale(56, dpi);
-        const int keyH = px::dpiScale(28, dpi);
-        const int iconBtnSz = px::dpiScale(26, dpi);
+        const int keyH = px::dpiScale(kCompactControlHeightDp, dpi);
+        const int iconBtnSz = px::dpiScale(kCompactControlHeightDp, dpi);
         const int ctrlGap = px::dpiScale(6, dpi);
         const int resolveW = measureW(tr(L"\u4FDD\u7559\u6B64\u9879", L"Keep this"), uiCaptionFont_, 54) + px::dpiScale(16, dpi);
         const int minLabelBudget = px::dpiScale(96, dpi);
@@ -8154,13 +8240,11 @@ void Application::paintSettings(HDC dc, const RECT& client, const RECT* clipDirt
         return r.bottom >= visTop && r.top <= visBot;
     };
 
-    const int W = client.right;
-    const int wDp = MulDiv(W, 96, dpi);
     const RECT& colRef = (settingsSubPage_ == SettingsSubPage::Root) ? settingsCard1Rect_ : settingsCard3Rect_;
     const int colL = colRef.left;
     const int colR = colRef.right;
-    const int cardPad = px::dpiScale(wDp < 540 ? 14 : 20, dpi);
-    const int rowH = px::dpiScale(50, dpi);
+    const int cardPad = px::dpiScale(kCardPadDp, dpi);
+    const int rowH = px::dpiScale(kSettingsRowHeightDp, dpi);
     const int rowInset = px::dpiScale(apple::kSettingsRowInsetDp, dpi);
     const float cardR = px::dpiScaleF(apple::kSettingsCardRadiusDp, dpi);
     const float chipR = px::dpiScaleF(apple::kChipRadiusDp, dpi);
@@ -8542,7 +8626,7 @@ void Application::paintSettings(HDC dc, const RECT& client, const RECT* clipDirt
 
         if (isVis(settingsPalettePreviewCardRect_)) {
             px::drawCard(dc, settingsPalettePreviewCardRect_, cardR, palette_.cardBg, palette_.outlineVariant, palette_.dark);
-            const int innerPad = px::dpiScale(wDp < 540 ? 14 : 20, dpi);
+            const int innerPad = px::dpiScale(kCardPadDp, dpi);
             const int hdrY = settingsPalettePreviewCardRect_.top + px::dpiScale(14, dpi);
             const int hdrLineH = px::dpiScale(22, dpi);
             const std::wstring modeMeta = std::wstring(palette_.dark
@@ -8634,10 +8718,10 @@ void Application::paintSettings(HDC dc, const RECT& client, const RECT* clipDirt
                 if (settingsHoverId_ == static_cast<int>(ID_FONT_CAT_BASE + i)) hov = static_cast<int>(i);
                 if (settingsPressId_ == static_cast<int>(ID_FONT_CAT_BASE + i)) pre = static_cast<int>(i);
             }
-            px::drawSegmentedControl(dc, settingsFontCatSegRect_, catItems, act, hov, pre,
+                px::drawSegmentedControl(dc, settingsFontCatSegRect_, catItems, act, hov, pre,
                 palette_, uiCaptionFont_, dpi, -1.0f, -1,
                 static_cast<float>(fontCatAnimPos_), fontCatAnimFromIndex_,
-                &fontCatSegWeights_);
+                nullptr);
         }
 
         if (settingsFontMathTipRect_.bottom > settingsFontMathTipRect_.top &&
@@ -8708,14 +8792,14 @@ void Application::paintSettings(HDC dc, const RECT& client, const RECT* clipDirt
                 RECT mainRc{leftX, row.rowRect.top + px::dpiScale(5, dpi), labelRight, rowCy + px::dpiScale(2, dpi)};
                 RECT subRc{leftX, rowCy + px::dpiScale(1, dpi), labelRight, row.rowRect.bottom - px::dpiScale(4, dpi)};
                 px::drawText(dc, mainRc, row.displayName, nameFg,
-                    row.selected ? uiSmallBoldFont_ : uiMediumFont_,
+                    row.selected ? uiMediumBoldFont_ : uiMediumFont_,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
                 px::drawText(dc, subRc, row.subLabel, palette_.onSurfaceVariant, uiCaptionFont_,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             } else if (labelRight > leftX + px::dpiScale(24, dpi)) {
                 px::drawText(dc, RECT{leftX, row.rowRect.top, labelRight, row.rowRect.bottom},
                     row.displayName, nameFg,
-                    row.selected ? uiSmallBoldFont_ : uiMediumFont_,
+                    row.selected ? uiMediumBoldFont_ : uiMediumFont_,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             }
         }
@@ -9490,10 +9574,11 @@ void Application::repositionFontPopover() {
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (mon && GetMonitorInfoW(mon, &mi)) {
-        pt.x = std::clamp(static_cast<int>(pt.x), static_cast<int>(mi.rcWork.left) + 4,
-            std::max(static_cast<int>(mi.rcWork.left) + 4, static_cast<int>(mi.rcWork.right) - fontPopoverW_ - 4));
-        pt.y = std::clamp(static_cast<int>(pt.y), static_cast<int>(mi.rcWork.top) + 4,
-            std::max(static_cast<int>(mi.rcWork.top) + 4, static_cast<int>(mi.rcWork.bottom) - fontPopoverH_ - 4));
+        const int edgePad = px::dpiScale(4, dpi);
+        pt.x = std::clamp(static_cast<int>(pt.x), static_cast<int>(mi.rcWork.left) + edgePad,
+            std::max(static_cast<int>(mi.rcWork.left) + edgePad, static_cast<int>(mi.rcWork.right) - fontPopoverW_ - edgePad));
+        pt.y = std::clamp(static_cast<int>(pt.y), static_cast<int>(mi.rcWork.top) + edgePad,
+            std::max(static_cast<int>(mi.rcWork.top) + edgePad, static_cast<int>(mi.rcWork.bottom) - fontPopoverH_ - edgePad));
     }
 
     SetWindowPos(fontPopover_, HWND_TOP, pt.x, pt.y, fontPopoverW_, fontPopoverH_, SWP_NOACTIVATE);
@@ -9715,7 +9800,7 @@ void Application::layoutTabDropdown(int dpi) {
 
     cy += px::dpiScale(14, dpi);
 
-    const int segH = px::dpiScale(38, dpi);
+    const int segH = px::dpiScale(kControlHeightDp, dpi);
     tabDropdownViewTrackRect_ = RECT{cx0, cy, cx1, cy + segH};
     const int segPad = px::dpiScale(3, dpi);
     const RECT segInner{cx0 + segPad, cy + segPad, cx1 - segPad, cy + segH - segPad};
@@ -9917,23 +10002,25 @@ void Application::paintTabDropdownContent(HDC dc, int dpi) {
         else if (activeHov) thumbFill = blendColor(thumbFill, palette_.onSecondaryContainer, 0.06f);
         px::fillRoundRect(dc, thumbRect, thumbR, thumbFill);
 
-        const int iconSz = px::dpiScale(14, dpi);
-        const int iconTextGap = px::dpiScale(5, dpi);
+        const float iconSz = px::dpiScaleF(14.0f, dpi);
+        const float iconTextGap = px::dpiScaleF(5.0f, dpi);
+        const int minEdgePad = px::dpiScale(3, dpi);
         for (int i = 0; i < 3; ++i) {
             const float activeW = std::clamp(1.0f - std::abs(vp - static_cast<float>(i)), 0.0f, 1.0f);
             const bool hov = tabDropdownHoverId_ == static_cast<int>(viewIds[i]);
             const COLORREF inactiveFg = hov ? palette_.onSurface : palette_.onSurfaceVariant;
             const COLORREF fg = blendColor(inactiveFg, palette_.onSecondaryContainer, activeW);
-            const RECT& ir = tabDropdownViewItems_[i];
-            const int lblW = px::measureTextWidth(dc, viewLabels[i], uiCaptionFont_);
-            const int totalW = iconSz + iconTextGap + lblW;
-            const int sx = ir.left + std::max(px::dpiScale(4, dpi), (static_cast<int>(ir.right - ir.left) - totalW) / 2);
-            const int cy = (ir.top + ir.bottom) / 2;
-            px::drawIcon(dc, RECT{sx, cy - iconSz / 2, sx + iconSz, cy - iconSz / 2 + iconSz},
-                viewIcons[i], fg, 1.75f + 0.2f * activeW);
-            RECT trc{sx + iconSz + iconTextGap, ir.top, ir.right - px::dpiScale(2, dpi), ir.bottom};
-            px::drawText(dc, trc, viewLabels[i], fg, uiCaptionFont_,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            const float strokeW = 1.75f + 0.2f * activeW;
+            const auto ly = px::computeOpticalIconLabelLayout(
+                dc, tabDropdownViewItems_[i], viewLabels[i], uiCaptionFont_,
+                viewIcons[i], iconSz, iconTextGap, strokeW, 1.0f, minEdgePad);
+            const float cy = (tabDropdownViewItems_[i].top + tabDropdownViewItems_[i].bottom) * 0.5f;
+            px::drawIconF(dc, ly.iconCenterX - iconSz * 0.5f, cy - iconSz * 0.5f,
+                iconSz, iconSz, viewIcons[i], fg, strokeW);
+            RECT trc{ly.textLeft, tabDropdownViewItems_[i].top, ly.textRight, tabDropdownViewItems_[i].bottom};
+            UINT fmt = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+            if (ly.needsEllipsis) fmt |= DT_END_ELLIPSIS;
+            px::drawText(dc, trc, viewLabels[i], fg, uiCaptionFont_, fmt);
         }
     }
 
@@ -10584,10 +10671,11 @@ void Application::showTooltipForId(int id) {
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (mon && GetMonitorInfoW(mon, &mi)) {
-        pt.x = std::clamp(static_cast<int>(pt.x), static_cast<int>(mi.rcWork.left) + 4,
-            std::max(static_cast<int>(mi.rcWork.left) + 4, static_cast<int>(mi.rcWork.right) - tooltipW_ - 4));
-        pt.y = std::clamp(static_cast<int>(pt.y), static_cast<int>(mi.rcWork.top) + 4,
-            std::max(static_cast<int>(mi.rcWork.top) + 4, static_cast<int>(mi.rcWork.bottom) - tooltipH_ - 4));
+        const int edgePad = px::dpiScale(4, dpi);
+        pt.x = std::clamp(static_cast<int>(pt.x), static_cast<int>(mi.rcWork.left) + edgePad,
+            std::max(static_cast<int>(mi.rcWork.left) + edgePad, static_cast<int>(mi.rcWork.right) - tooltipW_ - edgePad));
+        pt.y = std::clamp(static_cast<int>(pt.y), static_cast<int>(mi.rcWork.top) + edgePad,
+            std::max(static_cast<int>(mi.rcWork.top) + edgePad, static_cast<int>(mi.rcWork.bottom) - tooltipH_ - edgePad));
     }
 
     SetWindowPos(tooltip_, HWND_TOP, pt.x, pt.y, tooltipW_, tooltipH_, SWP_NOACTIVATE);
@@ -11428,24 +11516,28 @@ void Application::refreshTabLabels() {
         auto& tab = tabs_[i];
         const std::wstring& nextLabel = labels[i];
         if (tab.cachedLabel != nextLabel || tab.cachedDpi != dpi) {
-            if (!tmpDc) tmpDc = GetDC(window_);
+            if (!tmpDc && uiSmallBoldFont_) tmpDc = GetDC(window_);
             tab.cachedLabel = nextLabel;
-            tab.cachedDpi = dpi;
-            tab.cachedLabelW = tmpDc ? px::measureTextWidth(tmpDc, nextLabel, uiSmallBoldFont_)
-                                     : px::dpiScale(88, dpi);
+            if (tmpDc && uiSmallBoldFont_) {
+                tab.cachedDpi = dpi;
+                tab.cachedLabelW = px::measureTextWidth(tmpDc, nextLabel, uiSmallBoldFont_);
+            } else {
+                tab.cachedDpi = 0;
+                tab.cachedLabelW = px::dpiScale(88, dpi);
+            }
         }
     }
     if (tmpDc) ReleaseDC(window_, tmpDc);
 }
 
 TabBarMetrics Application::buildTabBarMetrics(int dpi) const {
-    const int btnSz = topBarBtnSizePx(dpi, ultraCompactTopBar_);
-    const int tabInsetV = topBarTabInsetVPx(dpi, ultraCompactTopBar_);
-    const float footR = px::dpiScaleF(ultraCompactTopBar_ ? apple::kTabCompactFootRadiusDp : apple::kTabFootRadiusDp, dpi);
+    const int btnSz = topBarBtnSizePx(dpi);
+    const int tabInsetV = topBarTabInsetVPx(dpi);
+    const float footR = px::dpiScaleF(apple::kTabFootRadiusDp, dpi);
     const int footReachPx = static_cast<int>(std::ceil(footR * (1.0f + apple::kCornerSmoothing)));
-    const int btnToTabGap = px::dpiScale(ultraCompactTopBar_ ? 4 : (compactRail_ ? 5 : 6), dpi);
-    const int tabGap = px::dpiScale(ultraCompactTopBar_ ? 3 : 4, dpi);
-    const int overflowCtrlGap = px::dpiScale((ultraCompactTopBar_ || compactRail_) ? 3 : 4, dpi);
+    const int btnToTabGap = px::dpiScale(6, dpi);
+    const int tabGap = px::dpiScale(4, dpi);
+    const int overflowCtrlGap = px::dpiScale(4, dpi);
     const int overflowScrollGap = std::max(btnToTabGap, footReachPx + px::dpiScale(1, dpi));
 
     TabBarMetrics metrics{};
@@ -11453,17 +11545,17 @@ TabBarMetrics Application::buildTabBarMetrics(int dpi) const {
     metrics.dropdownBtnSize = btnSz;
     metrics.dropdownBtnGap = btnToTabGap;
     metrics.tabGap = tabGap;
-    metrics.minTabWidth = px::dpiScale(ultraCompactTopBar_ ? 94 : 114, dpi);
-    metrics.maxTabWidth = px::dpiScale(ultraCompactTopBar_ ? 184 : 232, dpi);
+    metrics.minTabWidth = px::dpiScale(114, dpi);
+    metrics.maxTabWidth = px::dpiScale(232, dpi);
     metrics.newBtnSize = btnSz;
     metrics.newBtnGap = btnToTabGap;
-    metrics.scrollBtnWidth = px::dpiScale(ultraCompactTopBar_ ? 22 : 26, dpi);
+    metrics.scrollBtnWidth = px::dpiScale(26, dpi);
     metrics.scrollBtnGap = overflowScrollGap;
     metrics.overflowControlGap = overflowCtrlGap;
     metrics.buttonTopInset = tabInsetV;
     metrics.contentBottomInset = 0;
-    metrics.closeBtnSize = px::dpiScale(ultraCompactTopBar_ ? 18 : 20, dpi);
-    metrics.closeRightPad = px::dpiScale(ultraCompactTopBar_ ? apple::kTabCompactClosePadDp : apple::kTabClosePadDp, dpi);
+    metrics.closeBtnSize = px::dpiScale(20, dpi);
+    metrics.closeRightPad = px::dpiScale(apple::kTabClosePadDp, dpi);
     return metrics;
 }
 
@@ -11493,7 +11585,7 @@ void Application::layoutTabBar(bool invalidate) {
     const TabBarMetrics metrics = buildTabBarMetrics(dpi);
 
     const int chromeW = px::dpiScale(66, dpi);
-    const int naturalFloorW = px::dpiScale(ultraCompactTopBar_ ? 144 : 200, dpi);
+    const int naturalFloorW = px::dpiScale(200, dpi);
     std::vector<int> naturalWidths;
     naturalWidths.reserve(tabs_.size());
     for (const auto& t : tabs_) {
@@ -11718,7 +11810,7 @@ void Application::stepTabBarAnimation() {
     const TabBarMetrics metrics = buildTabBarMetrics(dpi);
 
     const int chromeW = px::dpiScale(66, dpi);
-    const int naturalFloorW = px::dpiScale(ultraCompactTopBar_ ? 144 : 200, dpi);
+    const int naturalFloorW = px::dpiScale(200, dpi);
     std::vector<int> naturalWidths;
     naturalWidths.reserve(tabs_.size());
     for (const auto& t : tabs_) {
@@ -11816,7 +11908,7 @@ void Application::ensureActiveTabVisible(bool animateScroll) {
         const int dpi = px::windowDpi(window_);
         const TabBarMetrics metrics = buildTabBarMetrics(dpi);
         const int chromeW = px::dpiScale(66, dpi);
-        const int naturalFloorW = px::dpiScale(ultraCompactTopBar_ ? 144 : 200, dpi);
+        const int naturalFloorW = px::dpiScale(200, dpi);
         std::vector<int> naturalWidths;
         naturalWidths.reserve(tabs_.size());
         for (const auto& t : tabs_) naturalWidths.push_back(std::max(naturalFloorW, t.cachedLabelW + chromeW));
@@ -14677,7 +14769,7 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
     HDC refDc = GetDC(window_);
     if (!refDc) return false;
 
-    const int settingsTop = topBarHeightPx(px::windowDpi(window_), ultraCompactTopBar_);
+    const int settingsTop = topBarHeightPx(px::windowDpi(window_));
     const int settingsBottom = (settings_.railPosition == RailPosition::Bottom)
         ? std::min(static_cast<int>(client.bottom), bodyBottom_)
         : static_cast<int>(client.bottom);
@@ -15037,7 +15129,7 @@ void Application::paintPageTransition(HDC dc, const RECT&, const RECT& dirty) {
     const BYTE editAlpha = static_cast<BYTE>(std::lround(editAlphaF * 255.0));
     const BYTE settingsAlpha = static_cast<BYTE>(std::lround(settingsAlphaF * 255.0));
 
-    const int settingsTop = topBarHeightPx(dpi, ultraCompactTopBar_);
+    const int settingsTop = topBarHeightPx(dpi);
     const int settingsBottom = (settings_.railPosition == RailPosition::Bottom)
         ? std::min(static_cast<int>(clipRect.bottom), bodyBottom_)
         : static_cast<int>(clipRect.bottom);
@@ -15201,7 +15293,7 @@ void Application::showPage(bool settings, bool animate) {
     subPageAnimPos_ = 0.0;
     subPageAnimTarget_ = 0.0;
 
-    const int settingsTop = topBarHeightPx(px::windowDpi(window_), ultraCompactTopBar_);
+    const int settingsTop = topBarHeightPx(px::windowDpi(window_));
     const bool canAnimate = animate && validClient && IsWindowVisible(window_) && !IsIconic(window_) &&
         settingsPage_ && workRight_ > workLeft_ + 20 && client.bottom > settingsTop + 20;
 

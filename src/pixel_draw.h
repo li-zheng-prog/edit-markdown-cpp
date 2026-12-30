@@ -327,6 +327,8 @@ void trimScratchBuffers();
 
 // Renders vector icon centered in bounds; strokeWidth is specified in 24px icon-grid units and scaled with bounds.
 void drawIcon(HDC dc, const RECT& bounds, Icon icon, COLORREF color, float strokeWidth = 1.75f, BYTE alpha = 255);
+// Floating-point icon rasterizer that avoids integer RECT rounding during animation and optical centering.
+void drawIconF(HDC dc, float x, float y, float w, float h, Icon icon, COLORREF color, float strokeWidth = 1.75f, BYTE alpha = 255);
 
 // Draws UTF-16 text with optional CJK/Latin mixed-script font splitting and Win32 DrawText format flags.
 // Automatically routes through an alpha-preserving luminance scratch buffer when alpha < 255 or on alphaAware CachedBuffers.
@@ -334,9 +336,31 @@ void drawText(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, HFO
     UINT format = DT_SINGLELINE | DT_VCENTER | DT_LEFT, bool useUiMixedFonts = true);
 void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, BYTE alpha, HFONT font,
     UINT format = DT_SINGLELINE | DT_VCENTER | DT_LEFT, bool useUiMixedFonts = true);
+// Rasterizes horizontal text, rotates it 90 degrees clockwise, and alpha-blends it into r.
+void drawTextRotated90CWAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, BYTE alpha, HFONT font,
+    UINT format = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX, bool useUiMixedFonts = true);
 // Measures single-line width or max glyph height (physical px) across mixed-script runs.
 int measureTextWidth(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts = true);
 int measureTextHeight(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts = true);
+// Shared width for a button group: max(minWidth, text+pad) across non-empty labels, clamped to availableWidth.
+int computeUniformButtonWidth(HDC dc, const std::vector<std::wstring_view>& labels, HFONT font,
+    int dpi, int availableWidth, int gapPx, int minWidthDp = 82, int horizPadDp = 36);
+
+// Optical layout of an optional leading icon plus label, compensating vector-icon transparent insets and glyph side bearings.
+struct OpticalIconLabelLayout {
+    float startX = 0.0f;
+    float slotW = 0.0f;
+    float iconCenterX = 0.0f;
+    int textLeft = 0;
+    int textRight = 0;
+    bool needsEllipsis = false;
+};
+
+OpticalIconLabelLayout computeOpticalIconLabelLayout(
+    HDC dc, const RECT& container, std::wstring_view label, HFONT font,
+    Icon icon, float iconSize, float gap, float iconStrokeWidth,
+    float iconWeight, int minEdgePadPx,
+    int premeasuredTextW = -1, bool useUiMixedFonts = true);
 
 // ----------------------------------------------------------------------------
 // [SECTION:MATERIAL_CONTROLS] Material You Buttons, FAB, Switch, Segmented Control, Swatch, and Snackbar

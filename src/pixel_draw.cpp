@@ -278,6 +278,7 @@ private:
 };
 
 thread_local TextAlphaScratch t_textScratch;
+thread_local TextAlphaScratch t_rotatedTextScratch;
 
 // Borrows t_activeGraphics when dc matches the active CachedBuffer; otherwise creates a transient GDI+ Graphics.
 class ScopedGraphics {
@@ -1872,6 +1873,7 @@ void drawFloatingSurface(HDC dc, const RECT& r, float radius, COLORREF fill, COL
 
 void trimScratchBuffers() {
     t_textScratch.reset();
+    t_rotatedTextScratch.reset();
     clearCompanionCjkFonts();
 }
 
@@ -1881,21 +1883,19 @@ void trimScratchBuffers() {
 
 namespace {
 
-// Draws a procedural vector icon mapped from a 24x24 virtual canvas centered in bounds.
-void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF color, float strokeWidth,
-    BYTE alpha = 255) {
+// Draws a procedural vector icon mapped from a 24x24 virtual canvas centered in a floating-point rect.
+void drawIconGdipF(Gdiplus::Graphics& g, float x, float y, float w, float h, Icon icon, COLORREF color,
+    float strokeWidth, BYTE alpha = 255) {
     if (icon == Icon::None || alpha == 0) return;
-    const float w = static_cast<float>(bounds.right - bounds.left);
-    const float h = static_cast<float>(bounds.bottom - bounds.top);
     const float size = std::min(w, h);
     if (size < 6.0f) return;
 
-    const float ox = bounds.left + (w - size) * 0.5f;
-    const float oy = bounds.top + (h - size) * 0.5f;
+    const float ox = x + (w - size) * 0.5f;
+    const float oy = y + (h - size) * 0.5f;
     const float s = size / 24.0f;
 
-    auto pt = [ox, oy, s](float x, float y) {
-        return Gdiplus::PointF(ox + x * s, oy + y * s);
+    auto pt = [ox, oy, s](float gx, float gy) {
+        return Gdiplus::PointF(ox + gx * s, oy + gy * s);
     };
 
     Gdiplus::Pen pen(toGdip(color, alpha), std::max(1.1f, strokeWidth * s));
@@ -2463,12 +2463,27 @@ void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF 
     }
 }
 
+void drawIconGdip(Gdiplus::Graphics& g, const RECT& bounds, Icon icon, COLORREF color, float strokeWidth,
+    BYTE alpha = 255) {
+    drawIconGdipF(g,
+        static_cast<float>(bounds.left), static_cast<float>(bounds.top),
+        static_cast<float>(bounds.right - bounds.left),
+        static_cast<float>(bounds.bottom - bounds.top),
+        icon, color, strokeWidth, alpha);
+}
+
 }
 
 void drawIcon(HDC dc, const RECT& bounds, Icon icon, COLORREF color, float strokeWidth, BYTE alpha) {
     if (icon == Icon::None || alpha == 0) return;
     ScopedGraphics sg(dc);
     drawIconGdip(sg.get(), bounds, icon, color, strokeWidth, alpha);
+}
+
+void drawIconF(HDC dc, float x, float y, float w, float h, Icon icon, COLORREF color, float strokeWidth, BYTE alpha) {
+    if (icon == Icon::None || alpha == 0) return;
+    ScopedGraphics sg(dc);
+    drawIconGdipF(sg.get(), x, y, w, h, icon, color, strokeWidth, alpha);
 }
 
 // ----------------------------------------------------------------------------
@@ -2566,6 +2581,83 @@ void drawTextAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color
     }
 }
 
+void drawTextRotated90CWAlpha(HDC dc, const RECT& r, std::wstring_view text, COLORREF color, BYTE alpha, HFONT font,
+    UINT format, bool useUiMixedFonts) {
+    if (text.empty() || alpha == 0 || !dc) return;
+    const int rw = static_cast<int>(r.right - r.left);
+    const int rh = static_cast<int>(r.bottom - r.top);
+    if (rw <= 0 || rh <= 0) return;
+
+    RECT clipBox{};
+    if (GetClipBox(dc, &clipBox) == NULLREGION) return;
+    if (r.right <= clipBox.left || r.left >= clipBox.right ||
+        r.bottom <= clipBox.top || r.top >= clipBox.bottom) {
+        return;
+    }
+
+    const int srcW = rh;
+    const int srcH = rw;
+    if (!t_textScratch.ensure(dc, srcW, srcH) || !t_rotatedTextScratch.ensure(dc, rw, rh)) return;
+
+    HDC sdc = t_textScratch.dc();
+    uint32_t* srcPixels = t_textScratch.pixels();
+    const int srcStride = t_textScratch.stride();
+
+    const uint32_t cr = GetRValue(color);
+    const uint32_t cg = GetGValue(color);
+    const uint32_t cb = GetBValue(color);
+    const bool darkText = (299u * cr + 587u * cg + 114u * cb) < 128000u;
+    const uint32_t bgFill = darkText ? 0x00FFFFFFu : 0x00000000u;
+
+    for (int row = 0; row < srcH; ++row) {
+        std::fill_n(srcPixels + static_cast<size_t>(row) * static_cast<size_t>(srcStride), srcW, bgFill);
+    }
+
+    SetTextColor(sdc, darkText ? RGB(0, 0, 0) : RGB(255, 255, 255));
+    SetBkMode(sdc, TRANSPARENT);
+    RECT localRc{0, 0, srcW, srcH};
+    drawTextInternal(sdc, localRc, text, font, format, useUiMixedFonts);
+    GdiFlush();
+
+    uint32_t* dstPixels = t_rotatedTextScratch.pixels();
+    const int dstStride = t_rotatedTextScratch.stride();
+    for (int sy = 0; sy < srcH; ++sy) {
+        const uint32_t* srcRow = srcPixels + static_cast<size_t>(sy) * static_cast<size_t>(srcStride);
+        const int dx = srcH - 1 - sy;
+        for (int sx = 0; sx < srcW; ++sx) {
+            const uint32_t v = srcRow[sx] & 0x00FFFFFFu;
+            uint32_t outPx = 0u;
+            if (v != bgFill) {
+                const uint32_t b = v & 0xFFu;
+                const uint32_t g = (v >> 8) & 0xFFu;
+                const uint32_t rr = (v >> 16) & 0xFFu;
+                const uint32_t luma = (77u * rr + 150u * g + 29u * b + 128u) >> 8;
+                const uint32_t a = darkText ? (255u - luma) : luma;
+                if (a == 255u) {
+                    outPx = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+                } else if (a > 0u) {
+                    const uint32_t pr = (cr * a + 127u) / 255u;
+                    const uint32_t pg = (cg * a + 127u) / 255u;
+                    const uint32_t pb = (cb * a + 127u) / 255u;
+                    outPx = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                }
+            }
+            dstPixels[static_cast<size_t>(sx) * static_cast<size_t>(dstStride) + static_cast<size_t>(dx)] = outPx;
+        }
+    }
+
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = alpha;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    GdiAlphaBlend(dc, r.left, r.top, rw, rh, t_rotatedTextScratch.dc(), 0, 0, rw, rh, bf);
+    GdiFlush();
+    if (dc == t_activeDc && t_activeBuffer) {
+        t_activeBuffer->markGdiDirty();
+    }
+}
+
 int measureTextWidth(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts) {
     if (text.empty()) return 0;
     if (!useUiMixedFonts || !hasDistinctGlobalUiFonts()) {
@@ -2590,6 +2682,27 @@ int measureTextWidth(HDC dc, std::wstring_view text, HFONT font, bool useUiMixed
     return total;
 }
 
+int computeUniformButtonWidth(HDC dc, const std::vector<std::wstring_view>& labels, HFONT font,
+    int dpi, int availableWidth, int gapPx, int minWidthDp, int horizPadDp) {
+    const int minW = dpiScale(minWidthDp, dpi);
+    const int padW = dpiScale(horizPadDp, dpi);
+    const int fallbackTextW = dpiScale(52, dpi);
+    int sharedW = minW;
+    int count = 0;
+    for (std::wstring_view lbl : labels) {
+        if (lbl.empty()) continue;
+        ++count;
+        const int tw = (dc && font) ? measureTextWidth(dc, lbl, font) : fallbackTextW;
+        sharedW = std::max(sharedW, tw + padW);
+    }
+    if (count > 0 && availableWidth > 0) {
+        const int maxPerBtn = std::max(dpiScale(64, dpi),
+            (availableWidth - std::max(0, gapPx) * (count - 1)) / count);
+        sharedW = std::min(sharedW, maxPerBtn);
+    }
+    return sharedW;
+}
+
 int measureTextHeight(HDC dc, std::wstring_view text, HFONT font, bool useUiMixedFonts) {
     if (text.empty()) return 0;
     if (!useUiMixedFonts || !hasDistinctGlobalUiFonts()) {
@@ -2612,6 +2725,135 @@ int measureTextHeight(HDC dc, std::wstring_view text, HFONT font, bool useUiMixe
     }
     SelectObject(dc, old);
     return tallest;
+}
+
+namespace {
+
+struct HorizontalInsets {
+    float left = 0.0f;
+    float right = 0.0f;
+};
+
+HorizontalInsets iconVisualHorizontalInsetsPx(Icon icon, float size, float strokeWidth) {
+    if (icon == Icon::None || size <= 0.0f) return {};
+    float minX = 4.0f, maxX = 20.0f, strokeScale = 1.0f;
+    switch (icon) {
+    case Icon::Check:       minX = 5.5f;  maxX = 18.8f; break;
+    case Icon::ViewSplit:
+    case Icon::ViewEditor:  minX = 3.5f;  maxX = 20.5f; break;
+    case Icon::ViewPreview: minX = 4.5f;  maxX = 19.5f; break;
+    case Icon::Edit:        minX = 4.2f;  maxX = 19.6f; break;
+    case Icon::Settings:    minX = 3.74f; maxX = 20.26f; strokeScale = 0.76f; break;
+    default: break;
+    }
+    const float s = size / 24.0f;
+    const float halfPen = std::max(1.1f, strokeWidth * strokeScale * s) * 0.5f;
+    const float maxInset = size * 0.45f;
+    return {
+        std::clamp(minX * s - halfPen, 0.0f, maxInset),
+        std::clamp((24.0f - maxX) * s - halfPen, 0.0f, maxInset),
+    };
+}
+
+bool isUtf16Surrogate(wchar_t ch) {
+    return ch >= 0xD800 && ch <= 0xDFFF;
+}
+
+HFONT fontForOpticalChar(std::wstring_view label, size_t index, HFONT font, bool useUiMixedFonts) {
+    if (!useUiMixedFonts || !hasDistinctGlobalUiFonts()) return font;
+    const auto runs = splitScriptFontRuns(label);
+    for (const auto& run : runs) {
+        if (index >= run.start && index < static_cast<size_t>(run.start) + run.length) {
+            return run.isCjk ? getCompanionCjkFont(font) : font;
+        }
+    }
+    return font;
+}
+
+float queryGlyphEdgeBearing(HDC dc, wchar_t ch, HFONT font, bool leading, float maxBearing) {
+    const HGDIOBJ old = SelectObject(dc, font);
+    WORD gid = 0;
+    const DWORD n = GetGlyphIndicesW(dc, &ch, 1, &gid, GGI_MARK_NONEXISTING_GLYPHS);
+    float bearing = 0.0f;
+    if (n != GDI_ERROR && gid != 0xFFFF) {
+        ABC abc{};
+        if (GetCharABCWidthsW(dc, static_cast<UINT>(ch), static_cast<UINT>(ch), &abc) && abc.abcB > 0) {
+            bearing = static_cast<float>(leading ? abc.abcA : abc.abcC);
+        }
+    }
+    if (old) SelectObject(dc, old);
+    return std::clamp(bearing, 0.0f, maxBearing);
+}
+
+HorizontalInsets measureTextEdgeBearings(HDC dc, std::wstring_view label, HFONT font, int textWidth,
+    bool useUiMixedFonts) {
+    HorizontalInsets out{};
+    if (!dc || !font || label.empty() || textWidth <= 0) return out;
+
+    size_t first = 0;
+    while (first < label.size() && isUtf16Surrogate(label[first])) ++first;
+    if (first >= label.size()) return out;
+
+    size_t last = label.size() - 1;
+    while (last > first && isUtf16Surrogate(label[last])) --last;
+    if (isUtf16Surrogate(label[last])) return out;
+
+    const float maxBearing = 0.25f * static_cast<float>(textWidth);
+    out.left = queryGlyphEdgeBearing(dc, label[first],
+        fontForOpticalChar(label, first, font, useUiMixedFonts), true, maxBearing);
+    out.right = queryGlyphEdgeBearing(dc, label[last],
+        fontForOpticalChar(label, last, font, useUiMixedFonts), false, maxBearing);
+    return out;
+}
+
+} // namespace
+
+OpticalIconLabelLayout computeOpticalIconLabelLayout(
+    HDC dc, const RECT& container, std::wstring_view label, HFONT font,
+    Icon icon, float iconSize, float gap, float iconStrokeWidth,
+    float iconWeight, int minEdgePadPx,
+    int premeasuredTextW, bool useUiMixedFonts) {
+    const float W = static_cast<float>(container.right - container.left);
+    const bool hasLabel = !label.empty();
+    const bool hasIcon = (icon != Icon::None);
+    const float wIcon = hasIcon ? std::clamp(iconWeight, 0.0f, 1.0f) : 0.0f;
+    const int textW = hasLabel
+        ? (premeasuredTextW >= 0 ? premeasuredTextW : measureTextWidth(dc, label, font, useUiMixedFonts))
+        : 0;
+
+    const HorizontalInsets iconIn = hasIcon
+        ? iconVisualHorizontalInsetsPx(icon, iconSize, iconStrokeWidth) : HorizontalInsets{};
+    const HorizontalInsets textIn = hasLabel
+        ? measureTextEdgeBearings(dc, label, font, textW, useUiMixedFonts) : HorizontalInsets{};
+
+    const float slotW = hasIcon
+        ? (hasLabel ? (iconSize + gap) * wIcon : iconSize)
+        : 0.0f;
+    const float totalW = slotW + static_cast<float>(textW);
+    const float leftInset = hasLabel
+        ? (textIn.left * (1.0f - wIcon) + iconIn.left * wIcon)
+        : (iconIn.left * wIcon);
+    const float rightInset = hasLabel ? textIn.right : (iconIn.right * wIcon);
+    const float visualW = std::max(0.0f, totalW - leftInset - rightInset);
+
+    float startX = static_cast<float>(container.left);
+    bool needsEllipsis = false;
+    if (visualW <= W) {
+        const float visLeft = static_cast<float>(container.left) + (W - visualW) * 0.5f;
+        startX = visLeft - leftInset;
+    } else {
+        const float effPad = std::min(static_cast<float>(minEdgePadPx), W * 0.1f);
+        startX = static_cast<float>(container.left) + effPad - leftInset;
+        needsEllipsis = hasLabel;
+    }
+    const float iconCenterX = hasIcon
+        ? (startX + iconSize * 0.5f * (hasLabel ? wIcon : 1.0f))
+        : startX;
+    const int textLeft = static_cast<int>(std::lround(startX + slotW));
+    const int textRight = needsEllipsis
+        ? std::max(textLeft, static_cast<int>(container.right) - minEdgePadPx)
+        : static_cast<int>(container.right);
+    return {startX, slotW, iconCenterX, textLeft, textRight, needsEllipsis};
 }
 
 // ----------------------------------------------------------------------------
@@ -2661,10 +2903,10 @@ void drawPillButton(HDC dc, const RECT& r, std::wstring_view label, Icon icon, B
 
     const int iconSz = dpiScale(16, dpi);
     const int gap = (!label.empty() && icon != Icon::None) ? dpiScale(6, dpi) : 0;
-    const int textW = label.empty() ? 0 : measureTextWidth(dc, label, font);
-    const int totalW = (icon != Icon::None ? iconSz : 0) + gap + textW;
-    const int startX = r.left + std::max(0, (static_cast<int>(r.right - r.left) - totalW) / 2);
-    const int cy = (r.top + r.bottom) / 2;
+    const auto ly = computeOpticalIconLabelLayout(
+        dc, r, label, font, icon, static_cast<float>(iconSz), static_cast<float>(gap),
+        1.8f, 1.0f, dpiScale(4, dpi));
+    const float cy = (static_cast<float>(r.top) + static_cast<float>(r.bottom)) * 0.5f;
 
     {
         ScopedGraphics sg(dc);
@@ -2695,14 +2937,17 @@ void drawPillButton(HDC dc, const RECT& r, std::wstring_view label, Icon icon, B
         }
 
         if (icon != Icon::None) {
-            RECT iconRect{startX, cy - iconSz / 2, startX + iconSz, cy - iconSz / 2 + iconSz};
-            drawIconGdip(g, iconRect, icon, fg, 1.8f);
+            drawIconGdipF(g, ly.iconCenterX - static_cast<float>(iconSz) * 0.5f,
+                cy - static_cast<float>(iconSz) * 0.5f,
+                static_cast<float>(iconSz), static_cast<float>(iconSz), icon, fg, 1.8f);
         }
     }
 
     if (!label.empty()) {
-        RECT textRect{startX + (icon != Icon::None ? iconSz + gap : 0), r.top, r.right, r.bottom};
-        drawText(dc, textRect, label, fg, font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        RECT textRect{ly.textLeft, r.top, ly.textRight, r.bottom};
+        UINT fmt = DT_LEFT | DT_SINGLELINE | DT_VCENTER;
+        if (ly.needsEllipsis) fmt |= DT_END_ELLIPSIS;
+        drawText(dc, textRect, label, fg, font, fmt);
     }
 }
 
@@ -2913,6 +3158,8 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
 
     const int iconSz = dpiScale(15, dpi);
     const int gap = dpiScale(5, dpi);
+    constexpr float kSegIconStrokeW = 1.9f;
+    const int minEdgePad = dpiScale(3, dpi);
 
     std::vector<int> textWidths(items.size(), 0);
     for (size_t i = 0; i < items.size(); ++i) {
@@ -2931,6 +3178,17 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
         }
         return 0.0f;
     };
+
+    std::vector<OpticalIconLabelLayout> layouts(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        const bool isAutoCheck = (items[i].icon == Icon::None);
+        const Icon effIcon = isAutoCheck ? Icon::Check : items[i].icon;
+        const float iconW = isAutoCheck ? segCheckWeight(static_cast<int>(i)) : 1.0f;
+        layouts[i] = computeOpticalIconLabelLayout(
+            dc, segs[i], items[i].label, font,
+            effIcon, static_cast<float>(iconSz), static_cast<float>(gap),
+            kSegIconStrokeW, iconW, minEdgePad, textWidths[i]);
+    }
 
     // Win32: Complete all GDI+ vector passes inside a nested scope before calling GDI drawText(),
     // because a transient Gdiplus::Graphics locks the HDC until destruction.
@@ -3029,49 +3287,27 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
 
             const COLORREF fg = blendColor(p.onSurface, p.onSecondaryContainer, aw);
             const RECT& sr = segs[static_cast<size_t>(i)];
-            const bool hasLabel = !items[static_cast<size_t>(i)].label.empty();
-
-            const float slotW = hasLabel
-                ? (static_cast<float>(iconSz + gap) * (isAutoCheck ? cw : 1.0f))
-                : static_cast<float>(iconSz);
-            const float totalW = slotW + static_cast<float>(textWidths[static_cast<size_t>(i)]);
-            const float startX = static_cast<float>(sr.left) +
-                std::max(0.0f, (static_cast<float>(sr.right - sr.left) - totalW) * 0.5f);
+            const auto& ly = layouts[static_cast<size_t>(i)];
             const float cy = (static_cast<float>(sr.top) + static_cast<float>(sr.bottom)) * 0.5f;
             const float scale = isAutoCheck ? (0.65f + 0.35f * cw) : 1.0f;
             const float drawSz = static_cast<float>(iconSz) * scale;
-            const float icx = startX + static_cast<float>(iconSz) * 0.5f * (isAutoCheck ? cw : 1.0f);
-            RECT ir{
-                static_cast<int>(std::lround(icx - drawSz * 0.5f)),
-                static_cast<int>(std::lround(cy - drawSz * 0.5f)),
-                static_cast<int>(std::lround(icx + drawSz * 0.5f)),
-                static_cast<int>(std::lround(cy + drawSz * 0.5f))
-            };
             const BYTE alpha = isAutoCheck
                 ? static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(255.0f * cw)), 0, 255))
                 : 255;
-            drawIconGdip(g, ir, effectiveIcon, fg, 1.9f, alpha);
+            drawIconGdipF(g, ly.iconCenterX - drawSz * 0.5f, cy - drawSz * 0.5f,
+                drawSz, drawSz, effectiveIcon, fg, kSegIconStrokeW, alpha);
         }
     }
 
     for (int i = 0; i < n; ++i) {
         if (items[static_cast<size_t>(i)].label.empty()) continue;
         const float aw = segActiveWeight(i);
-        const float cw = segCheckWeight(i);
-        const bool isAutoCheck = (items[static_cast<size_t>(i)].icon == Icon::None);
         const COLORREF fg = blendColor(p.onSurface, p.onSecondaryContainer, aw);
         const RECT& sr = segs[static_cast<size_t>(i)];
-
-        const float slotW = static_cast<float>(iconSz + gap) * (isAutoCheck ? cw : 1.0f);
-        const float totalW = slotW + static_cast<float>(textWidths[static_cast<size_t>(i)]);
-        const float startX = static_cast<float>(sr.left) +
-            std::max(0.0f, (static_cast<float>(sr.right - sr.left) - totalW) * 0.5f);
-        RECT tr{static_cast<int>(std::lround(startX + slotW)), sr.top, sr.right, sr.bottom};
+        const auto& ly = layouts[static_cast<size_t>(i)];
+        RECT tr{ly.textLeft, sr.top, ly.textRight, sr.bottom};
         UINT fmt = DT_LEFT | DT_SINGLELINE | DT_VCENTER;
-        if (tr.right - tr.left < textWidths[static_cast<size_t>(i)]) {
-            tr.right = std::max(static_cast<int>(tr.left), static_cast<int>(sr.right) - dpiScale(3, dpi));
-            fmt |= DT_END_ELLIPSIS;
-        }
+        if (ly.needsEllipsis) fmt |= DT_END_ELLIPSIS;
         drawText(dc, tr, items[static_cast<size_t>(i)].label, fg, font, fmt);
     }
 }

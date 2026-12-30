@@ -3,6 +3,18 @@
 All notable changes to **Edit Markdown** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.2] - 2026-12-30
+
+### Changed
+- **Unified 96-DPI Control Tokens & Narrow-Window Layout Stability (`src/app.cpp`, `src/app.h`, `src/pixel_dialog.cpp`)**: Removed `compactRail_` / `ultraCompactTopBar_` size contractions and the Settings `wDp < 540` secondary breakpoint so top-bar buttons, tab metrics, window controls, panel gaps, rail padding, card padding (`20dp`), standard controls (`34dp`), compact inline controls (`28dp`), and settings rows (`50dp`) stay constant across window widths. Color swatches are fixed at `104 × 104dp` with `12dp` gaps, column count derived from available width and the grid centered; Settings root segmented controls share a `236dp` width; font-category segments use a fixed `320dp` track; hotkey filter segments fill the content width.
+- **Equal-Width Modal Dialog Buttons (`src/pixel_draw.h`, `src/pixel_draw.cpp`, `src/pixel_dialog.cpp`)**: Added `px::computeUniformButtonWidth()` so Cancel / secondary / primary actions in `showPixelDialog()` share one width, clamped to the dialog's available button row.
+- **Slender Left/Right Navigation Rail (`src/app.cpp`, `src/app.h`, `src/pixel_draw.h`, `src/pixel_draw.cpp`)**: Restored the docked Left/Right rail to a narrow vertical capsule. Chinese labels stack one character per line under the icon; English labels stay on one line and rotate 90° clockwise via `px::drawTextRotated90CWAlpha()`. The Bottom rail keeps the horizontal icon-and-label capsule with optical centering.
+- **Font List Selection Weight (`src/app.cpp`, `src/app.h`)**: Font-list rows keep `14dp` type when selected via new `uiMediumBoldFont_` (`FW_SEMIBOLD`).
+
+### Fixed
+- **Optical Centering of Icon + Label Controls (`src/pixel_draw.h`, `src/pixel_draw.cpp`, `src/app.cpp`)**: Added `px::drawIconF()`, icon visual-inset measurement, mixed-script edge-bearing queries, and `px::computeOpticalIconLabelLayout()` so segmented controls, the tab-dropdown view switcher, the bottom rail capsule, and `drawPillButton()` center visible ink rather than the logical icon+text box. Selected-segment check marks no longer push labels to the right; overflow uses symmetric padding and ellipsis.
+- **Per-Monitor DPI, Display-Change, and Startup Geometry (`src/app.cpp`, `src/app.h`, `src/pixel_dialog.cpp`)**: Track `fontDpi_` and rebuild UI fonts/icons through `ensureFontsForDpi()` from `layout()` and `WM_DISPLAYCHANGE`. Initial window size now scales the `960 × 620` minima by the cursor monitor DPI and work area. `showPixelDialog()` reads DPI from the target monitor and loads caption icons with `GetSystemMetricsForDpi`. Font-popover and tooltip edge clamping use DPI-scaled `4dp` padding. Text-measure caches for rail labels, syntax toggle, and tab titles are written only after a valid `HDC`/`HFONT` measurement.
+
 ## [2.10.1] - 2026-12-27
 
 ### Added

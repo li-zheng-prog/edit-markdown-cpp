@@ -76,36 +76,33 @@ struct DialogState {
         buttons.clear();
         const int padX = px::dpiScale(22, dpi);
         const int padBottom = px::dpiScale(20, dpi);
-        const int btnH = px::dpiScale(36, dpi);
+        const int btnH = px::dpiScale(34, dpi);
         const int gap = px::dpiScale(10, dpi);
         const int y1 = client.bottom - padBottom;
         const int y0 = y1 - btnH;
 
         HDC dc = GetDC(nullptr);
-        auto measureBtn = [&](std::wstring_view lbl) {
-            const int tw = dc ? px::measureTextWidth(dc, lbl, btnFont) : px::dpiScale(48, dpi);
-            return std::max(px::dpiScale(76, dpi), tw + px::dpiScale(36, dpi));
-        };
+        const std::vector<std::wstring_view> labels{
+            spec->primaryLabel, spec->secondaryLabel, spec->cancelLabel};
+        const int availableW = std::max(0, static_cast<int>(client.right - client.left) - padX * 2);
+        const int w = px::computeUniformButtonWidth(dc, labels, btnFont, dpi, availableW, gap);
+        if (dc) ReleaseDC(nullptr, dc);
 
         int rightX = client.right - padX;
         if (!spec->primaryLabel.empty()) {
-            const int w = measureBtn(spec->primaryLabel);
             buttons.push_back({RECT{rightX - w, y0, rightX, y1}, spec->primaryLabel,
                 spec->dangerPrimary ? px::ButtonVariant::Danger : px::ButtonVariant::Filled, DialogChoice::Primary});
             rightX -= w + gap;
         }
         if (!spec->secondaryLabel.empty()) {
-            const int w = measureBtn(spec->secondaryLabel);
             buttons.push_back({RECT{rightX - w, y0, rightX, y1}, spec->secondaryLabel,
                 px::ButtonVariant::Tonal, DialogChoice::Secondary});
             rightX -= w + gap;
         }
         if (!spec->cancelLabel.empty()) {
-            const int w = measureBtn(spec->cancelLabel);
             buttons.push_back({RECT{rightX - w, y0, rightX, y1}, spec->cancelLabel,
                 px::ButtonVariant::Text, DialogChoice::Cancel});
         }
-        if (dc) ReleaseDC(nullptr, dc);
 
         // Reverse into visual left-to-right order ([Cancel] [Secondary] [Primary]) so Tab / Arrow keys move naturally.
         std::reverse(buttons.begin(), buttons.end());
@@ -316,8 +313,8 @@ LRESULT CALLBACK dialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
 }
 
-int monitorDpiForPoint(POINT pt, HWND fallbackOwner) {
-    if (HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)) {
+int monitorDpiForHandle(HMONITOR mon, HWND fallbackOwner) {
+    if (mon) {
         HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (shcore) {
             using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
@@ -334,6 +331,10 @@ int monitorDpiForPoint(POINT pt, HWND fallbackOwner) {
     return px::windowDpi(fallbackOwner);
 }
 
+int monitorDpiForPoint(POINT pt, HWND fallbackOwner) {
+    return monitorDpiForHandle(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), fallbackOwner);
+}
+
 }
 
 // ----------------------------------------------------------------------------
@@ -341,18 +342,6 @@ int monitorDpiForPoint(POINT pt, HWND fallbackOwner) {
 // ----------------------------------------------------------------------------
 
 DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalette& palette, const PixelDialogSpec& spec) {
-    static bool registered = false;
-    if (!registered) {
-        HICON dlgBig = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(101), IMAGE_ICON,
-            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED));
-        HICON dlgSmall = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(101), IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
-        WNDCLASSEXW wc{sizeof(wc), CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW, dialogWndProc, 0, 0, instance,
-            dlgBig, LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, kDialogClass, dlgSmall};
-        RegisterClassExW(&wc);
-        registered = true;
-    }
-
     const HWND prevFocus = GetFocus();
     const bool validOwner = owner && IsWindow(owner);
     const bool wasOwnerEnabled = validOwner && IsWindowEnabled(owner);
@@ -382,8 +371,21 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
     DialogState state{};
     state.palette = &palette;
     state.spec = &spec;
-    state.dpi = px::windowDpi(validOwner ? owner : nullptr);
+    state.dpi = monitorDpiForHandle(mon, validOwner ? owner : nullptr);
     state.createFonts(state.dpi);
+
+    static bool registered = false;
+    const UINT dpiU = static_cast<UINT>(std::max(96, state.dpi));
+    HICON dlgBig = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetricsForDpi(SM_CXICON, dpiU), GetSystemMetricsForDpi(SM_CYICON, dpiU), LR_SHARED));
+    HICON dlgSmall = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetricsForDpi(SM_CXSMICON, dpiU), GetSystemMetricsForDpi(SM_CYSMICON, dpiU), LR_SHARED));
+    if (!registered) {
+        WNDCLASSEXW wc{sizeof(wc), CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW, dialogWndProc, 0, 0, instance,
+            dlgBig, LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, kDialogClass, dlgSmall};
+        RegisterClassExW(&wc);
+        registered = true;
+    }
 
     const int waW = std::max(1, static_cast<int>(workArea.right - workArea.left));
     const int waH = std::max(1, static_cast<int>(workArea.bottom - workArea.top));
@@ -395,17 +397,15 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
     int minBtnRowW = padX * 2;
     int btnCount = 0;
     HDC measureDc = GetDC(nullptr);
-    auto addBtnWidth = [&](std::wstring_view lbl) {
-        if (lbl.empty()) return;
-        const int tw = measureDc ? px::measureTextWidth(measureDc, lbl, state.btnFont) : px::dpiScale(48, state.dpi);
-        const int bw = std::max(px::dpiScale(76, state.dpi), tw + px::dpiScale(36, state.dpi));
-        if (btnCount > 0) minBtnRowW += gap;
-        minBtnRowW += bw;
-        ++btnCount;
-    };
-    addBtnWidth(spec.primaryLabel);
-    addBtnWidth(spec.secondaryLabel);
-    addBtnWidth(spec.cancelLabel);
+    const std::vector<std::wstring_view> btnLabels{spec.primaryLabel, spec.secondaryLabel, spec.cancelLabel};
+    for (std::wstring_view lbl : btnLabels) {
+        if (!lbl.empty()) ++btnCount;
+    }
+    if (btnCount > 0) {
+        const int sharedW = px::computeUniformButtonWidth(
+            measureDc, btnLabels, state.btnFont, state.dpi, std::max(0, maxW - padX * 2), gap);
+        minBtnRowW += btnCount * sharedW + gap * (btnCount - 1);
+    }
 
     const int baseW = px::dpiScale(420, state.dpi);
     const int dlgW = std::min(maxW, std::max(baseW, minBtnRowW));
@@ -444,6 +444,8 @@ DialogChoice showPixelDialog(HWND owner, HINSTANCE instance, const MaterialPalet
         DeleteObject(state.btnFont);
         return DialogChoice::Cancel;
     }
+    if (dlgBig) SendMessageW(dlg, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(dlgBig));
+    if (dlgSmall) SendMessageW(dlg, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(dlgSmall));
 
     // Win32: Request Win11 DWM rounded corners and themed 1px border; failure on Win10 enables WM_PAINT fallback border.
     const BOOL darkAttr = palette.dark ? TRUE : FALSE;
