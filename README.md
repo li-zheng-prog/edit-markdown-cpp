@@ -25,7 +25,7 @@ Most modern Markdown editors ship an entire web browser just to render text. **E
 | Pillar | What Makes It Different |
 | --- | --- |
 | **Pure Native Speed** | Written in C++17 with statically linked Scintilla and MD4C. Cold-starts directly to a blank document, runs as a single portable executable with zero external runtimes, and performs zero-COM-allocation resize reflow. |
-| **Visual & Motion Craft** | OKLCH Material You dynamic color palettes, pure-neutral dark surfaces (`R = G = B`) over Windows 11 DWM Acrylic, continuous squircle & concentric corners, and 60–240 Hz display-refresh-aware spring animations. |
+| **Visual & Motion Craft** | OKLCH Material You dynamic color palettes, pure-neutral dark surfaces (`R = G = B`) with selectable Windows 11 Solid / Mica / Acrylic window materials, continuous squircle & concentric corners, and 60–240 Hz display-refresh-aware spring animations. |
 | **Zero-JS Math & Diagrams** | Native C++ LaTeX math AST & 2D Direct2D renderer, interactive mind maps (Markmap & Mermaid), Mermaid flowcharts, and VS Code Dark+/Light+ highlighting for 30+ languages — no headless browser or JavaScript bundles. |
 | **Clean Windows Citizen** | Per-Monitor V2 DPI scaling, bilingual UI (English / Simplified Chinese), atomic UTF-8 file saves, single-instance tab forwarding, and a per-machine (`HKLM`) installer with native Windows Default Apps integration and zero-residue uninstall. |
 
@@ -62,7 +62,7 @@ Get the latest Windows x64 builds from [**GitHub Releases**](https://github.com/
 - **Unified Workspace Card:** Editor and live preview live inside a single continuous-corner card separated by a clean hairline split, paired with a frameless auto-fading overlay scrollbar along the workspace edge.
 - **Hover-Expandable Navigation Rail:** Collapses into a slim edge strip to maximize writing space and expands on hover into a solid floating surface to switch between Editor and Settings. Left and Right docks expand into a slender vertical capsule: Chinese labels stack one character per line, and English labels rotate 90° clockwise. The Bottom dock keeps a horizontal icon-and-label capsule.
 - **Material You (OKLCH) Dynamic Colors:** Perceptually uniform OKLCH tonal palette generation with smooth sRGB gamut clamping. Follow the Windows system accent color or choose from 6 built-in presets (*Classic Blue*, *Sage Green*, *Terracotta*, *Lavender*, *Sea Salt*, and *Berry Pink*).
-- **Pure-Neutral Dark Mode + Windows 11 Acrylic:** Dark surfaces use strictly neutral grays (`R = G = B`) with zero color-cast tint, layered over Windows 11 DWM Acrylic translucency while keeping Material You accents focused on interactive controls.
+- **Pure-Neutral Dark Mode + Selectable Window Backdrop (Solid / Mica / Acrylic):** Dark surfaces use strictly neutral grays (`R = G = B`) with zero color-cast tint, paired with native Windows 11 DWM Solid, Mica, or Acrylic window materials (switchable live in Settings on Windows 11 22H2+) while keeping Material You accents focused on interactive controls.
 - **Unified Syntax Bar Drawer:** Collapses and expands as a single continuous sliding-and-fading drawer with symmetric spring motion and an automatic overflow menu (`…`) on narrow panes.
 
 ### Rich Markdown, Native Math & Interactive Diagrams
@@ -174,10 +174,10 @@ Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.10.2-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.11.0-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.10.2-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.11.0-win64-setup.exe`.
 
 </details>
 

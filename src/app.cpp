@@ -119,6 +119,9 @@ constexpr UINT ID_FONT_POPOVER = 2106;
 constexpr UINT ID_THEME_SYSTEM = 2110;
 constexpr UINT ID_THEME_LIGHT = 2111;
 constexpr UINT ID_THEME_DARK = 2112;
+constexpr UINT ID_BACKDROP_SOLID = 2140;
+constexpr UINT ID_BACKDROP_MICA = 2141;
+constexpr UINT ID_BACKDROP_ACRYLIC = 2142;
 constexpr UINT ID_LANG_SYSTEM = 2115;
 constexpr UINT ID_LANG_ZH = 2116;
 constexpr UINT ID_LANG_EN = 2117;
@@ -256,8 +259,22 @@ constexpr DWORD kDwmCaptionColor = 35;
 constexpr DWORD kDwmTextColor = 36;
 constexpr DWORD kDwmSystemBackdropType = 38;
 constexpr DWORD kDwmCornerRound = 2;
+constexpr DWORD kDwmBackdropNone = 1;
+constexpr DWORD kDwmBackdropMainWindow = 2;
 constexpr DWORD kDwmBackdropTransientWindow = 3;
 constexpr COLORREF kDwmColorDefault = 0xFFFFFFFFu;
+
+DWORD dwmBackdropForMaterial(BackdropMaterial material) {
+    switch (material) {
+    case BackdropMaterial::Mica:
+        return kDwmBackdropMainWindow;
+    case BackdropMaterial::Acrylic:
+        return kDwmBackdropTransientWindow;
+    case BackdropMaterial::Solid:
+    default:
+        return kDwmBackdropNone;
+    }
+}
 
 // 96-DPI unified layout and control tokens.
 constexpr int kPanelGapDp = 8;
@@ -480,6 +497,9 @@ Application::Application(HINSTANCE instance, bool profileStartup, LONGLONG entry
     themeAnimPos_ = static_cast<double>(settings_.themeMode);
     themeAnimTarget_ = themeAnimPos_;
     themeAnimFromIndex_ = static_cast<int>(settings_.themeMode);
+    backdropAnimPos_ = static_cast<double>(settings_.backdropMaterial);
+    backdropAnimTarget_ = backdropAnimPos_;
+    backdropAnimFromIndex_ = static_cast<int>(settings_.backdropMaterial);
     langAnimPos_ = static_cast<double>(settings_.languageMode);
     langAnimTarget_ = langAnimPos_;
     langAnimFromIndex_ = static_cast<int>(settings_.languageMode);
@@ -936,7 +956,7 @@ LRESULT CALLBACK Application::editorSubclassProc(HWND hwnd, UINT msg, WPARAM wPa
         }
         return res;
     }
-    if (msg == WM_NCPAINT && app && app->acrylicBackdrop_ && !app->settings_.wordWrap &&
+    if (msg == WM_NCPAINT && app && (app->acrylicBackdrop_ || app->forceOpaqueBackdropPaint_) && !app->settings_.wordWrap &&
         (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_HSCROLL) != 0) {
         const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
         app->fixEditorNcHScrollAlpha(hwnd);
@@ -1078,14 +1098,27 @@ void Application::applyDwmAttributes() {
             backdropSupported_ = false;
             backdropApplied_ = false;
             acrylicBackdrop_ = false;
+            appliedDwmMaterial_ = BackdropMaterial::Solid;
             const MARGINS margins{0, 0, 1, 0};
             DwmExtendFrameIntoClientArea(window_, &margins);
         } else {
-            backdropSupported_ = true;
-            if (!backdropApplied_) {
+            if (needInit) {
+                backdropSupported_ = isWindows11SystemBackdropSupported();
+            }
+            if (!backdropSupported_) {
+                backdropApplied_ = false;
                 acrylicBackdrop_ = false;
+                appliedDwmMaterial_ = BackdropMaterial::Solid;
                 const MARGINS margins{0, 0, 1, 0};
                 DwmExtendFrameIntoClientArea(window_, &margins);
+            } else if (!backdropApplied_) {
+                acrylicBackdrop_ = false;
+                appliedDwmMaterial_ = BackdropMaterial::Solid;
+                const MARGINS margins{0, 0, 1, 0};
+                DwmExtendFrameIntoClientArea(window_, &margins);
+                if (settings_.backdropMaterial == BackdropMaterial::Solid) {
+                    backdropApplied_ = true;
+                }
             }
         }
     }
@@ -1100,46 +1133,227 @@ void Application::applyDwmAttributes() {
     }
 }
 
-// Perf: Defer Win11 TransientWindow Acrylic and full-sheet glass until after the first
+// Perf: Defer Win11 native Mica/Acrylic backdrop and full-sheet glass until after the first
 // uncloaked frame is on screen to avoid DWM shader/backdrop stall during cold startup.
 void Application::applyDeferredBackdrop() {
     if (!window_ || !IsWindow(window_) || windowClosing_ || !backdropSupported_ || backdropApplied_) {
         return;
     }
-    const DWORD backdrop = kDwmBackdropTransientWindow;
-    const HRESULT backdropHr = DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
-    if (SUCCEEDED(backdropHr)) {
-        const COLORREF defColor = kDwmColorDefault;
-        DwmSetWindowAttribute(window_, kDwmCaptionColor, &defColor, sizeof(defColor));
-        DwmSetWindowAttribute(window_, kDwmTextColor, &defColor, sizeof(defColor));
-        const MARGINS margins{-1, -1, -1, -1};
+    if (settings_.backdropMaterial == BackdropMaterial::Solid) {
+        backdropApplied_ = true;
+        acrylicBackdrop_ = false;
+        appliedDwmAcrylic_ = false;
+        appliedDwmMaterial_ = BackdropMaterial::Solid;
+        return;
+    }
+    applyBackdropMaterial(settings_.backdropMaterial);
+}
+
+bool Application::applyBackdropMaterial(BackdropMaterial material) {
+    if (!window_ || !IsWindow(window_) || windowClosing_ || !backdropSupported_) {
+        return false;
+    }
+    const bool wantGlass = (material != BackdropMaterial::Solid);
+    const bool prevGlass = acrylicBackdrop_;
+    const DWORD backdrop = dwmBackdropForMaterial(material);
+    const bool windowDrawable = IsWindowVisible(window_) && !IsIconic(window_);
+
+    if (wantGlass != prevGlass) {
+        if (subPageAnimActive_) stopSubPageAnimation(true);
+        if (pageAnimActive_) stopPageAnimation(true, false);
+        pageEditSnapValid_ = false;
+        pageSettingsSnapValid_ = false;
+    }
+
+    auto repaintBackdropSurfaces = [&](bool includePanes) {
+        if (!windowDrawable) return;
+        if (includePanes) {
+            if (editor_ && IsWindowVisible(editor_)) {
+                RedrawWindow(editor_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+            }
+            if (preview_ && IsWindowVisible(preview_)) {
+                InvalidateRect(preview_, nullptr, FALSE);
+                UpdateWindow(preview_);
+            }
+        }
+        InvalidateRect(window_, nullptr, FALSE);
+        if (settingsPage_ && IsWindowVisible(settingsPage_)) {
+            InvalidateRect(settingsPage_, nullptr, FALSE);
+        }
+        UpdateWindow(window_);
+        if (settingsPage_ && IsWindowVisible(settingsPage_)) {
+            UpdateWindow(settingsPage_);
+        }
+        GdiFlush();
+    };
+
+    auto rollbackToSolid = [&]() {
+        if (prevGlass && windowDrawable) {
+            acrylicBackdrop_ = false;
+            forceOpaqueBackdropPaint_ = true;
+            settingsBufClean_ = false;
+            settingsBufContentValid_ = false;
+            repaintBackdropSurfaces(false);
+            DwmFlush();
+        }
+        backdropSupported_ = false;
+        backdropApplied_ = false;
+        acrylicBackdrop_ = false;
+        forceOpaqueBackdropPaint_ = false;
+        appliedDwmAcrylic_ = false;
+        appliedDwmMaterial_ = BackdropMaterial::Solid;
+        const MARGINS margins{0, 0, 1, 0};
         DwmExtendFrameIntoClientArea(window_, &margins);
+        const DWORD noneBackdrop = kDwmBackdropNone;
+        DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &noneBackdrop, sizeof(noneBackdrop));
+        if (windowDrawable) {
+            DwmFlush();
+        }
+        previewView_.setRequireOpaqueAlpha(false);
+        if (editor_) {
+            sciSend(SCI_WIN_SET_OPAQUE_ALPHA, 0, 0);
+            syncEditorBufferedDraw();
+            releaseEditorNcDib();
+        }
+        settingsLayoutValid_ = false;
+        settingsBufClean_ = false;
+        settingsBufContentValid_ = false;
+        mainBuffer_.reset();
+        mainLocalDirtyBuf_.reset();
+        settingsBuffer_.reset();
+        if (windowDrawable) {
+            if (settingsPage_ && IsWindowVisible(settingsPage_)) {
+                RECT rc{};
+                GetClientRect(settingsPage_, &rc);
+                layoutSettings(rc);
+            }
+            repaintBackdropSurfaces(false);
+        }
+    };
+
+    if (!wantGlass) {
+        // Win11 DWM: Under extended glass, transparent background areas hold 0x00000000 (black, alpha=0).
+        // Paint opaque canvasBg with alpha=0xFF first while glass is still active and flush DWM so
+        // shrinking margins and switching DWMSBT to NONE never expose black pixels.
+        if (prevGlass && windowDrawable) {
+            acrylicBackdrop_ = false;
+            forceOpaqueBackdropPaint_ = true;
+            settingsBufClean_ = false;
+            settingsBufContentValid_ = false;
+            repaintBackdropSurfaces(false);
+            DwmFlush();
+        }
+
+        const MARGINS margins{0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(window_, &margins);
+        const HRESULT backdropHr = DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
+        if (windowDrawable) {
+            DwmFlush();
+        }
+
+        forceOpaqueBackdropPaint_ = false;
+        acrylicBackdrop_ = false;
+        appliedDwmAcrylic_ = false;
+        appliedDwmMaterial_ = BackdropMaterial::Solid;
+        backdropApplied_ = SUCCEEDED(backdropHr);
+        if (FAILED(backdropHr)) {
+            backdropSupported_ = false;
+        }
+
+        if (prevGlass) {
+            previewView_.setRequireOpaqueAlpha(false);
+            if (editor_) {
+                sciSend(SCI_WIN_SET_OPAQUE_ALPHA, 0, 0);
+                syncEditorBufferedDraw();
+                releaseEditorNcDib();
+            }
+            mainBuffer_.reset();
+            mainLocalDirtyBuf_.reset();
+            settingsBuffer_.reset();
+        }
+        settingsBufClean_ = false;
+        settingsBufContentValid_ = false;
+
+        if (!prevGlass && windowDrawable) {
+            repaintBackdropSurfaces(false);
+        }
+        return SUCCEEDED(backdropHr);
+    }
+
+    if (prevGlass) {
+        // Mica <-> Acrylic: extended margins and alpha-aware buffers are already active;
+        // swap only the system backdrop type and let DWM commit cleanly.
+        const HRESULT backdropHr = DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
+        if (FAILED(backdropHr)) {
+            rollbackToSolid();
+            return false;
+        }
         backdropApplied_ = true;
         acrylicBackdrop_ = true;
         appliedDwmAcrylic_ = true;
-        previewView_.setRequireOpaqueAlpha(true);
-        if (editor_) {
-            sciSend(SCI_WIN_SET_OPAQUE_ALPHA, 1, 0);
-            syncEditorBufferedDraw();
+        appliedDwmMaterial_ = material;
+        settingsBufClean_ = false;
+        if (windowDrawable) {
+            DwmFlush();
+            if (settingsPage_ && IsWindowVisible(settingsPage_) && !backdropAnimActive_) {
+                invalidateSettingsContentRect(settingsBackdropSegRect_);
+                UpdateWindow(settingsPage_);
+            }
         }
-        InvalidateRect(window_, nullptr, FALSE);
-        UpdateWindow(window_);
-        if (editor_ && IsWindowVisible(editor_)) {
-            RedrawWindow(editor_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
-        }
-        if (preview_ && IsWindowVisible(preview_)) {
-            InvalidateRect(preview_, nullptr, FALSE);
-            UpdateWindow(preview_);
-        }
-        if (settingsPage_ && IsWindowVisible(settingsPage_)) {
-            InvalidateRect(settingsPage_, nullptr, FALSE);
-            UpdateWindow(settingsPage_);
-        }
-    } else {
-        backdropSupported_ = false;
-        acrylicBackdrop_ = false;
-        appliedDwmAcrylic_ = false;
+        return true;
     }
+
+    // Solid -> Glass (Mica / Acrylic):
+    // 1. Pre-paint window, settings page, and visible panes with opaque alpha=0xFF while still in Solid
+    //    margins so extending glass never exposes stale alpha=0x00 GDI pixels.
+    // 2. Enable DWM system backdrop + full-sheet glass margins and DwmFlush() so DWM commits the new
+    //    Mica/Acrylic backdrop layer behind the opaque canvasBg cover.
+    // 3. Reuse the already alphaAware buffers to paint transparent glass areas in one VBlank.
+    previewView_.setRequireOpaqueAlpha(true);
+    if (editor_) {
+        sciSend(SCI_WIN_SET_OPAQUE_ALPHA, 1, 0);
+        syncEditorBufferedDraw();
+    }
+    if (windowDrawable) {
+        acrylicBackdrop_ = false;
+        forceOpaqueBackdropPaint_ = true;
+        settingsBufClean_ = false;
+        settingsBufContentValid_ = false;
+        repaintBackdropSurfaces(true);
+        DwmFlush();
+    }
+
+    const HRESULT backdropHr = DwmSetWindowAttribute(window_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
+    if (FAILED(backdropHr)) {
+        rollbackToSolid();
+        return false;
+    }
+
+    const COLORREF defColor = kDwmColorDefault;
+    DwmSetWindowAttribute(window_, kDwmCaptionColor, &defColor, sizeof(defColor));
+    DwmSetWindowAttribute(window_, kDwmTextColor, &defColor, sizeof(defColor));
+    const MARGINS margins{-1, -1, -1, -1};
+    DwmExtendFrameIntoClientArea(window_, &margins);
+    if (windowDrawable) {
+        DwmFlush();
+    }
+
+    forceOpaqueBackdropPaint_ = false;
+    backdropApplied_ = true;
+    acrylicBackdrop_ = true;
+    appliedDwmAcrylic_ = true;
+    appliedDwmMaterial_ = material;
+    settingsBufClean_ = false;
+    settingsBufContentValid_ = false;
+
+    if (windowDrawable) {
+        repaintBackdropSurfaces(false);
+    } else {
+        mainBuffer_.reset();
+        mainLocalDirtyBuf_.reset();
+        settingsBuffer_.reset();
+    }
+    return true;
 }
 
 bool Application::fillPaneThemeFallback(HWND pane) const {
@@ -3749,10 +3963,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             const bool useLocalDirtyBuf = !pageAnimActive_ && !splitDragCompositing_ &&
                 rgnType != COMPLEXREGION &&
                 (dirtyW < client.right || dirtyH < client.bottom);
+            const bool alphaAware = acrylicBackdrop_ || forceOpaqueBackdropPaint_;
             px::CachedBuffer& activeMainBuf = useLocalDirtyBuf ? mainLocalDirtyBuf_ : mainBuffer_;
             HDC dc = useLocalDirtyBuf
-                ? activeMainBuf.begin(rawDc, dirtyW, dirtyH, dirty, acrylicBackdrop_, nullptr, dirty.left, dirty.top, false)
-                : activeMainBuf.begin(rawDc, client.right, client.bottom, dirty, acrylicBackdrop_,
+                ? activeMainBuf.begin(rawDc, dirtyW, dirtyH, dirty, alphaAware, nullptr, dirty.left, dirty.top, false)
+                : activeMainBuf.begin(rawDc, client.right, client.bottom, dirty, alphaAware,
                     rgnType == COMPLEXREGION ? updateRgn : nullptr, 0, 0, true);
             auto excludeChild = [&](HWND child) {
                 if (child && IsWindowVisible(child)) {
@@ -3762,7 +3977,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     activeMainBuf.excludeRect(cr);
                 }
             };
-            if (!acrylicBackdrop_) {
+            if (!alphaAware) {
                 excludeChild(editor_);
                 excludeChild(preview_);
             } else if (preview_ && IsWindowVisible(preview_)) {
@@ -3787,7 +4002,7 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (splitDragCompositing_ && !splitOverlayActive_) {
                 DwmFlush();
             }
-            activeMainBuf.present(rawDc, dirty, !acrylicBackdrop_);
+            activeMainBuf.present(rawDc, dirty, !alphaAware);
             if (!pageAnimActive_ && !splitDragCompositing_) {
                 SetTimer(hwnd, TIMER_MAIN_BUF_TRIM, 20000, nullptr);
             }
@@ -4231,6 +4446,7 @@ void Application::stopAllAnimationsForMinimize() {
     needSyncPreviewFromEditor_ = false;
     cancelSettingsSmoothScroll();
     stopThemeAnimation();
+    stopBackdropAnimation();
     stopLangAnimation();
     stopPreviewPosAnimation();
     stopRailPosAnimation();
@@ -4465,6 +4681,7 @@ void Application::onVsyncFrame() {
         }
     };
     stepSettingsAnim(themeAnimActive_, kVsyncThemeAnim, &Application::stepThemeAnimation);
+    stepSettingsAnim(backdropAnimActive_, kVsyncBackdropAnim, &Application::stepBackdropAnimation);
     stepSettingsAnim(langAnimActive_, kVsyncLangAnim, &Application::stepLangAnimation);
     stepSettingsAnim(previewPosAnimActive_, kVsyncPreviewPosAnim, &Application::stepPreviewPosAnimation);
     stepSettingsAnim(railPosAnimActive_, kVsyncRailPosAnim, &Application::stepRailPosAnimation);
@@ -7539,8 +7756,11 @@ void Application::layoutSettings(const RECT& client) {
     settingsCard3Rect_ = RECT{0, 0, 0, 0};
     settingsPreviewPosRowY_ = 0;
     settingsRailPosRowY_ = 0;
+    settingsBackdropRowY_ = 0;
     settingsThemeSegRect_ = RECT{0, 0, 0, 0};
     settingsThemeSegItems_.clear();
+    settingsBackdropSegRect_ = RECT{0, 0, 0, 0};
+    settingsBackdropSegItems_.clear();
     settingsPaletteEntryRowRect_ = RECT{0, 0, 0, 0};
     settingsLangSegRect_ = RECT{0, 0, 0, 0};
     settingsLangSegItems_.clear();
@@ -7614,7 +7834,16 @@ void Application::layoutSettings(const RECT& client) {
             colR - cardPad, row1Y + (rowH - segH) / 2 + segH};
         settingsThemeSegItems_ = px::computeSegmentRects(settingsThemeSegRect_, 3);
 
-        const int row2Y = row1Y + rowH + rowGap;
+        int nextCard1RowY = row1Y + rowH + rowGap;
+        if (backdropSupported_) {
+            settingsBackdropRowY_ = nextCard1RowY;
+            settingsBackdropSegRect_ = RECT{colR - cardPad - segW, settingsBackdropRowY_ + (rowH - segH) / 2,
+                colR - cardPad, settingsBackdropRowY_ + (rowH - segH) / 2 + segH};
+            settingsBackdropSegItems_ = px::computeSegmentRects(settingsBackdropSegRect_, 3);
+            nextCard1RowY = settingsBackdropRowY_ + rowH + rowGap;
+        }
+
+        const int row2Y = nextCard1RowY;
         settingsLangSegRect_ = RECT{colR - cardPad - segW, row2Y + (rowH - segH) / 2,
             colR - cardPad, row2Y + (rowH - segH) / 2 + segH};
         settingsLangSegItems_ = px::computeSegmentRects(settingsLangSegRect_, 3);
@@ -7666,7 +7895,10 @@ void Application::layoutSettings(const RECT& client) {
         const int previewPosCardTop = y;
         const int previewPosRowY = previewPosCardTop + rowInset;
         settingsPreviewPosRowY_ = previewPosRowY;
-        settingsPreviewPosSegRect_ = RECT{colR - cardPad - segW, previewPosRowY + (rowH - segH) / 2,
+        const int segPad = std::max(2, px::dpiScale(apple::kSegmentedPadDp, dpi));
+        const int railInnerW = std::max(1, segW - segPad * 2);
+        const int previewSegW = (railInnerW - railInnerW / 3) + segPad * 2;
+        settingsPreviewPosSegRect_ = RECT{colR - cardPad - previewSegW, previewPosRowY + (rowH - segH) / 2,
             colR - cardPad, previewPosRowY + (rowH - segH) / 2 + segH};
         settingsPreviewPosSegItems_ = px::computeSegmentRects(settingsPreviewPosSegRect_, 2);
 
@@ -7703,6 +7935,11 @@ void Application::layoutSettings(const RECT& client) {
             settingsHits_.push_back({ID_THEME_SYSTEM, settingsThemeSegItems_[0]});
             settingsHits_.push_back({ID_THEME_LIGHT, settingsThemeSegItems_[1]});
             settingsHits_.push_back({ID_THEME_DARK, settingsThemeSegItems_[2]});
+        }
+        if (backdropSupported_ && settingsBackdropSegItems_.size() == 3) {
+            settingsHits_.push_back({ID_BACKDROP_SOLID, settingsBackdropSegItems_[0]});
+            settingsHits_.push_back({ID_BACKDROP_MICA, settingsBackdropSegItems_[1]});
+            settingsHits_.push_back({ID_BACKDROP_ACRYLIC, settingsBackdropSegItems_[2]});
         }
         if (settingsLangSegItems_.size() == 3) {
             settingsHits_.push_back({ID_LANG_SYSTEM, settingsLangSegItems_[0]});
@@ -8330,6 +8567,28 @@ void Application::paintSettings(HDC dc, const RECT& client, const RECT* clipDirt
                 pre = settingsPressId_ - static_cast<int>(ID_THEME_SYSTEM);
             px::drawSegmentedControl(dc, settingsThemeSegRect_, items, act, hov, pre, palette_, uiCaptionFont_, dpi,
                 -1.0f, -1, static_cast<float>(themeAnimPos_), themeAnimFromIndex_);
+        }
+
+        if (backdropSupported_ && settingsBackdropSegRect_.right > settingsBackdropSegRect_.left) {
+            drawRowDivider(settingsBackdropRowY_ - 1);
+
+            drawRowLabel(settingsBackdropRowY_, rowH, settingsBackdropSegRect_.left - px::dpiScale(12, dpi),
+                tr(L"\u6750\u8D28", L"Material"));
+            const std::vector<px::SegmentedItem> backdropItems = {
+                {tr(L"\u7EAF\u8272", L"Solid"), px::Icon::None},
+                {tr(L"\u4E91\u6BCD", L"Mica"), px::Icon::None},
+                {tr(L"\u4E9A\u514B\u529B", L"Acrylic"), px::Icon::None},
+            };
+            const int act = static_cast<int>(settings_.backdropMaterial);
+            int hov = -1, pre = -1;
+            if (settingsHoverId_ >= static_cast<int>(ID_BACKDROP_SOLID) &&
+                settingsHoverId_ <= static_cast<int>(ID_BACKDROP_ACRYLIC))
+                hov = settingsHoverId_ - static_cast<int>(ID_BACKDROP_SOLID);
+            if (settingsPressId_ >= static_cast<int>(ID_BACKDROP_SOLID) &&
+                settingsPressId_ <= static_cast<int>(ID_BACKDROP_ACRYLIC))
+                pre = settingsPressId_ - static_cast<int>(ID_BACKDROP_SOLID);
+            px::drawSegmentedControl(dc, settingsBackdropSegRect_, backdropItems, act, hov, pre, palette_, uiCaptionFont_, dpi,
+                -1.0f, -1, static_cast<float>(backdropAnimPos_), backdropAnimFromIndex_);
         }
 
         drawRowDivider(settingsRow2Y_ - 1);
@@ -9137,6 +9396,7 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
         settingsScrollDragPending_ = false;
         cancelSettingsSmoothScroll();
         stopThemeAnimation();
+        stopBackdropAnimation();
         stopLangAnimation();
         stopPreviewPosAnimation();
         stopRailPosAnimation();
@@ -9342,10 +9602,11 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
                 settingsBuffer_.hasContent() &&
                 settingsBufW_ == rc.right && settingsBufH_ == rc.bottom &&
                 dy != 0 && std::abs(dy) < rc.bottom &&
-                !subPageAnimActive_ && !themeAnimActive_ && !langAnimActive_ &&
+                !subPageAnimActive_ && !themeAnimActive_ && !backdropAnimActive_ && !langAnimActive_ &&
                 !previewPosAnimActive_ && !railPosAnimActive_ && !hkFilterAnimActive_ &&
                 !fontCatAnimActive_ && !switchAnimActive_ &&
                 dirty.left <= 0 && dirty.top <= 0 && dirty.right >= rc.right && dirty.bottom >= rc.bottom;
+            const bool alphaAware = acrylicBackdrop_ || forceOpaqueBackdropPaint_;
             if (canScrollShift && settingsBuffer_.shiftVerticalRows(dy, rc.right, rc.bottom)) {
                 const int dpi = px::windowDpi(hwnd);
                 const int sbLeft = std::max(0, static_cast<int>(rc.right) - px::dpiScale(16, dpi));
@@ -9353,7 +9614,7 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
                     ? RECT{0, std::max<LONG>(0, rc.bottom - dy - 2), sbLeft, rc.bottom}
                     : RECT{0, 0, sbLeft, std::min<LONG>(rc.bottom, -dy + 2)};
                 const RECT band2{sbLeft, 0, rc.right, rc.bottom};
-                HDC dc = settingsBuffer_.begin(rawDc, rc.right, rc.bottom, rc, acrylicBackdrop_, nullptr, 0, 0, false);
+                HDC dc = settingsBuffer_.begin(rawDc, rc.right, rc.bottom, rc, alphaAware, nullptr, 0, 0, false);
                 if (band1.right > band1.left && band1.bottom > band1.top) {
                     px::ScopedClip sc1(dc, band1);
                     paintSettings(dc, rc, &band1);
@@ -9364,7 +9625,7 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
                 }
                 settingsBuffer_.present(rawDc, rc, false);
             } else {
-                HDC dc = settingsBuffer_.begin(rawDc, rc.right, rc.bottom, dirty, acrylicBackdrop_);
+                HDC dc = settingsBuffer_.begin(rawDc, rc.right, rc.bottom, dirty, alphaAware);
                 if (subPageAnimActive_ && settingsSnapW_ == rc.right && settingsSnapH_ == rc.bottom) {
                     paintSettingsTransition(dc, rc);
                 } else {
@@ -9374,7 +9635,8 @@ LRESULT Application::handleSettings(HWND hwnd, UINT message, WPARAM wParam, LPAR
                 settingsBuffer_.present(rawDc, dirty, false);
             }
             const bool fullPaint = (dirty.left <= 0 && dirty.top <= 0 && dirty.right >= rc.right && dirty.bottom >= rc.bottom);
-            const bool settingsNoControlAnims = !subPageAnimActive_ && !themeAnimActive_ && !langAnimActive_ &&
+            const bool settingsNoControlAnims = !forceOpaqueBackdropPaint_ &&
+                !subPageAnimActive_ && !themeAnimActive_ && !backdropAnimActive_ && !langAnimActive_ &&
                 !previewPosAnimActive_ && !railPosAnimActive_ && !hkFilterAnimActive_ && !fontCatAnimActive_ &&
                 !switchAnimActive_;
             const bool settingsIdle = settingsNoControlAnims &&
@@ -11151,6 +11413,9 @@ void Application::refreshLanguage() {
     if (themeAnimActive_) {
         themeAnimLastQpc_ = qpcNow();
     }
+    if (backdropAnimActive_) {
+        backdropAnimLastQpc_ = qpcNow();
+    }
     if (previewPosAnimActive_) {
         previewPosAnimLastQpc_ = qpcNow();
     }
@@ -11200,7 +11465,7 @@ void Application::refreshTheme(bool showFeedback) {
     sysAccentPreview_ = buildMaterialPalette(readSystemAccent(), false);
     sysAccentPreviewValid_ = true;
     settingsBufClean_ = false;
-    applyDwmAttributes();
+    settingsBufContentValid_ = false;
     if (toast_ && toastUsesDwmRound_) {
         const COLORREF borderCol = palette_.inverseSurface;
         DwmSetWindowAttribute(toast_, kDwmBorderColor, &borderCol, sizeof(borderCol));
@@ -11244,10 +11509,14 @@ void Application::refreshTheme(bool showFeedback) {
     stopSubPageAnimation(true);
     stopPageAnimation(true, false);
     layout();
+    applyDwmAttributes();
     RedrawWindow(window_, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     repositionRailOverlay();
     if (themeAnimActive_) {
         themeAnimLastQpc_ = qpcNow();
+    }
+    if (backdropAnimActive_) {
+        backdropAnimLastQpc_ = qpcNow();
     }
     if (langAnimActive_) {
         langAnimLastQpc_ = qpcNow();
@@ -12814,7 +13083,7 @@ void Application::syncEditorTechnology() {
 void Application::syncEditorBufferedDraw() {
     if (!editor_) return;
     const bool useDWrite = (sciSend(SCI_GETTECHNOLOGY, 0, 0) != SC_TECHNOLOGY_DEFAULT);
-    sciSend(SCI_SETBUFFEREDDRAW, (useDWrite || acrylicBackdrop_) ? 0 : 1, 0);
+    sciSend(SCI_SETBUFFEREDDRAW, (useDWrite || acrylicBackdrop_ || forceOpaqueBackdropPaint_) ? 0 : 1, 0);
 }
 
 void Application::setEditorHiddenCacheState(bool hidden) {
@@ -14051,6 +14320,43 @@ void Application::stepThemeAnimation() {
         kVsyncThemeAnim, settingsThemeSegRect_, settingsSubPage_ == SettingsSubPage::Root);
 }
 
+void Application::startBackdropAnimation(int fromIndex, int targetIndex) {
+    backdropAnimFromIndex_ = std::clamp(fromIndex, 0, 2);
+    backdropAnimTarget_ = std::clamp(static_cast<double>(targetIndex), 0.0, 2.0);
+    if (!settingsPage_ || !IsWindowVisible(settingsPage_) || settingsSubPage_ != SettingsSubPage::Root || !backdropSupported_) {
+        stopBackdropAnimation();
+        backdropAnimPos_ = backdropAnimTarget_;
+        backdropAnimFromIndex_ = std::clamp(targetIndex, 0, 2);
+        return;
+    }
+    if (std::abs(backdropAnimTarget_ - backdropAnimPos_) < 0.002 && std::abs(backdropAnimVel_) < 0.01) {
+        stopBackdropAnimation();
+        backdropAnimPos_ = backdropAnimTarget_;
+        backdropAnimFromIndex_ = std::clamp(targetIndex, 0, 2);
+        return;
+    }
+    if (!backdropAnimActive_) {
+        backdropAnimActive_ = true;
+        backdropAnimLastQpc_ = qpcNow();
+        vsyncClock_.requestActive(kVsyncBackdropAnim);
+        vsyncClock_.requestOneShot();
+    }
+}
+
+void Application::stopBackdropAnimation() {
+    if (backdropAnimActive_) {
+        backdropAnimActive_ = false;
+        vsyncClock_.clearActive(kVsyncBackdropAnim);
+    }
+    backdropAnimVel_ = 0.0;
+}
+
+void Application::stepBackdropAnimation() {
+    stepSegmentedSpring(backdropAnimActive_, backdropAnimPos_, backdropAnimVel_, backdropAnimTarget_,
+        backdropAnimLastQpc_, backdropAnimFromIndex_, static_cast<int>(settings_.backdropMaterial),
+        kVsyncBackdropAnim, settingsBackdropSegRect_, settingsSubPage_ == SettingsSubPage::Root && backdropSupported_);
+}
+
 void Application::startLangAnimation(int fromIndex, int targetIndex) {
     langAnimFromIndex_ = std::clamp(fromIndex, 0, 2);
     langAnimTarget_ = std::clamp(static_cast<double>(targetIndex), 0.0, 2.0);
@@ -14837,7 +15143,7 @@ bool Application::capturePageTransitionSnapshots(const RECT& client, bool toSett
     const bool canReuseSettingsBuf = settingsLayoutValid_ &&
         settingsHoverId_ == 0 && settingsPressId_ == 0 && !draggingSettingsScroll_ &&
         recordingAction_ == HotkeyAction::None &&
-        !subPageAnimActive_ && !themeAnimActive_ && !langAnimActive_ && !previewPosAnimActive_ &&
+        !subPageAnimActive_ && !themeAnimActive_ && !backdropAnimActive_ && !langAnimActive_ && !previewPosAnimActive_ &&
         !railPosAnimActive_ && !hkFilterAnimActive_ && !fontCatAnimActive_ && !switchAnimActive_ &&
         !settingsSmoothActive_ &&
         !GetUpdateRect(settingsPage_, nullptr, FALSE);
@@ -15233,6 +15539,9 @@ void Application::showPage(bool settings, bool animate) {
             if (!settings) {
                 cancelHotkeyRecording(false);
                 stopThemeAnimation();
+                backdropAnimPos_ = backdropAnimTarget_;
+                backdropAnimFromIndex_ = static_cast<int>(settings_.backdropMaterial);
+                stopBackdropAnimation();
                 stopLangAnimation();
                 previewPosAnimPos_ = previewPosAnimTarget_;
                 previewPosAnimFromIndex_ = static_cast<int>(settings_.previewPosition);
@@ -15277,6 +15586,9 @@ void Application::showPage(bool settings, bool animate) {
     if (!settings) {
         cancelHotkeyRecording(false);
         stopThemeAnimation();
+        backdropAnimPos_ = backdropAnimTarget_;
+        backdropAnimFromIndex_ = static_cast<int>(settings_.backdropMaterial);
+        stopBackdropAnimation();
         stopLangAnimation();
         previewPosAnimPos_ = previewPosAnimTarget_;
         previewPosAnimFromIndex_ = static_cast<int>(settings_.previewPosition);
@@ -15365,6 +15677,11 @@ void Application::setSettingsSubPage(SettingsSubPage subPage) {
         themeAnimPos_ = themeAnimTarget_;
         themeAnimFromIndex_ = static_cast<int>(settings_.themeMode);
         stopThemeAnimation();
+    }
+    if (backdropAnimActive_) {
+        backdropAnimPos_ = backdropAnimTarget_;
+        backdropAnimFromIndex_ = static_cast<int>(settings_.backdropMaterial);
+        stopBackdropAnimation();
     }
     if (langAnimActive_) {
         langAnimPos_ = langAnimTarget_;
@@ -16285,6 +16602,40 @@ void Application::handleCommand(UINT id) {
         saveSettings(settings_);
         startThemeAnimation(prev, static_cast<int>(settings_.themeMode));
         refreshTheme(true);
+        break;
+    }
+    case ID_BACKDROP_SOLID:
+    case ID_BACKDROP_MICA:
+    case ID_BACKDROP_ACRYLIC: {
+        if (!backdropSupported_) break;
+        const BackdropMaterial nextMaterial = (id == ID_BACKDROP_SOLID)
+            ? BackdropMaterial::Solid
+            : ((id == ID_BACKDROP_MICA) ? BackdropMaterial::Mica : BackdropMaterial::Acrylic);
+        if (settings_.backdropMaterial == nextMaterial && appliedDwmMaterial_ == nextMaterial && backdropApplied_) {
+            break;
+        }
+        const int prev = static_cast<int>(settings_.backdropMaterial);
+        settings_.backdropMaterial = nextMaterial;
+        saveSettings(settings_);
+        settingsBufClean_ = false;
+        startBackdropAnimation(prev, static_cast<int>(nextMaterial));
+        if (applyBackdropMaterial(nextMaterial)) {
+            if (backdropAnimActive_) {
+                backdropAnimLastQpc_ = qpcNow();
+            }
+            if (nextMaterial == BackdropMaterial::Solid) {
+                showToast(tr(L"\u6750\u8D28\u5DF2\u5207\u6362\u4E3A\u7EAF\u8272", L"Material switched to Solid"));
+            } else if (nextMaterial == BackdropMaterial::Mica) {
+                showToast(tr(L"\u6750\u8D28\u5DF2\u5207\u6362\u4E3A\u4E91\u6BCD", L"Material switched to Mica"));
+            } else {
+                showToast(tr(L"\u6750\u8D28\u5DF2\u5207\u6362\u4E3A\u4E9A\u514B\u529B", L"Material switched to Acrylic"));
+            }
+        } else {
+            stopBackdropAnimation();
+            backdropAnimPos_ = 0.0;
+            backdropAnimTarget_ = 0.0;
+            backdropAnimFromIndex_ = 0;
+        }
         break;
     }
     case ID_LANG_SYSTEM: {

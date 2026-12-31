@@ -3,6 +3,22 @@
 All notable changes to **Edit Markdown** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.0] - 2026-12-31
+
+### Added
+- **Windows 11 System Backdrop Material Switcher (`Solid / Mica / Acrylic`) (`src/theme.h`, `src/theme.cpp`, `src/app.h`, `src/app.cpp`, `src/vsync_clock.h`, `tests/core.cpp`)**:
+  - Added `BackdropMaterial` (`Solid`, `Mica`, `Acrylic`, persisted in `HKCU\Software\Edit Markdown\BackdropMaterial` with `Acrylic` default) and `isSystemBackdropBuild()` / `isWindows11SystemBackdropSupported()` to gate native `DWMWA_SYSTEMBACKDROP_TYPE` support on Windows 11 22H2+ (Build 22621+).
+  - Added a spring-animated **Material** (`材质`) segmented selector (`ID_BACKDROP_SOLID`, `ID_BACKDROP_MICA`, `ID_BACKDROP_ACRYLIC`, `kVsyncBackdropAnim`) in the Settings root card, mapped via `dwmBackdropForMaterial()` to `DWMSBT_NONE`, `DWMSBT_MAINWINDOW` (Mica), and `DWMSBT_TRANSIENTWINDOW` (Acrylic) and applied dynamically through `Application::applyBackdropMaterial()`.
+  - Added unit tests in `tests/core.cpp` verifying `AppSettings::backdropMaterial` defaults and `isSystemBackdropBuild()` OS version/build thresholds.
+
+### Changed
+- **Settings Preview Position Segmented Control Alignment (`src/app.cpp`)**: Adjusted `settingsPreviewPosSegRect_` ("Preview Position" / “预览”模块位置) in `Application::layoutSettings()` so each of its 2 segments matches the exact width of each segment in the 3-option "Floating Bar" / “悬浮栏”位置 control below it, keeping the outer capsule compact and right-aligned with the lower control.
+
+### Fixed
+- **Zero-Black-Flash Backdrop Material & Theme Switching (`src/app.h`, `src/app.cpp`)**:
+  - Added `forceOpaqueBackdropPaint_` pre-paint synchronization in `Application::applyBackdropMaterial()`: switching from Mica/Acrylic to Solid paints `palette_.canvasBg` with `alpha=0xFF` and flushes (`GdiFlush()` + `DwmFlush()`) before shrinking `DwmExtendFrameIntoClientArea` margins and switching to `DWMSBT_NONE`; switching from Solid to Mica/Acrylic pre-paints opaque `alpha=0xFF` surfaces before enabling extended glass and backdrop; switching between Mica and Acrylic updates only `DWMWA_SYSTEMBACKDROP_TYPE` without redundant margin resets.
+  - Synchronized `forceOpaqueBackdropPaint_` across main and settings `WM_PAINT`, Scintilla `WM_NCPAINT` / `syncEditorBufferedDraw()`, and `refreshTheme()` (`settingsBufContentValid_` invalidation and `applyDwmAttributes()` ordering prior to `RedrawWindow`), and stopped `backdropAnimActive_` in settings `WM_DESTROY`.
+
 ## [2.10.2] - 2026-12-30
 
 ### Changed

@@ -46,6 +46,7 @@ enum VsyncReason : uint32_t {
     kVsyncSwitchAnim      = 1u << 19,
     kVsyncTabDrag         = 1u << 20,
     kVsyncPreviewInteract = 1u << 21,
+    kVsyncBackdropAnim    = 1u << 22,
     kVsyncAll             = 0xFFFFFFFFu,
 };
 

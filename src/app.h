@@ -321,12 +321,14 @@ private:
     int scrollSyncLeaderPane_ = -1;      // ScrollPane ordinal (-1 None, 0 Editor, 1 Preview) owning active scroll gesture.
     LONGLONG scrollSyncLeaderQpc_ = 0;   // QPC timestamp of last user scroll input on scrollSyncLeaderPane_.
     bool forwardingWheel_ = false;
-    bool acrylicBackdrop_ = false;       // True when Win11 DWM TransientWindow Acrylic + extended glass are active.
+    bool acrylicBackdrop_ = false;       // True when Win11 DWM system backdrop (Mica/Acrylic) + extended glass are active.
+    bool forceOpaqueBackdropPaint_ = false; // True during Solid <-> Glass pre-paint to emit opaque alpha=0xFF pixels.
     bool backdropSupported_ = false;
     bool backdropApplied_ = false;
     bool appliedDwmInit_ = false;
     bool appliedDwmDark_ = false;
     bool appliedDwmAcrylic_ = false;
+    BackdropMaterial appliedDwmMaterial_ = BackdropMaterial::Solid;
     bool inSizeMove_ = false;
     bool wasMinimized_ = false;
     double splitRatio_ = 0.5;            // Logical preview/editor split ratio in [0.20, 0.80].
@@ -701,6 +703,13 @@ private:
     bool themeAnimActive_ = false;
     LONGLONG themeAnimLastQpc_ = 0;
 
+    double backdropAnimPos_ = 2.0;
+    double backdropAnimTarget_ = 2.0;
+    double backdropAnimVel_ = 0.0;
+    int backdropAnimFromIndex_ = 2;
+    bool backdropAnimActive_ = false;
+    LONGLONG backdropAnimLastQpc_ = 0;
+
     double langAnimPos_ = 0.0;
     double langAnimTarget_ = 0.0;
     double langAnimVel_ = 0.0;
@@ -799,6 +808,7 @@ private:
     RECT settingsPreviewPosCardRect_{};
     RECT settingsCard3Rect_{};
     int settingsRow1Y_ = 0;
+    int settingsBackdropRowY_ = 0;
     int settingsRow2Y_ = 0;
     int settingsRow3Y_ = 0;
     int settingsRow4Y_ = 0;
@@ -807,6 +817,8 @@ private:
     int settingsRailPosRowY_ = 0;
     RECT settingsThemeSegRect_{};
     std::vector<RECT> settingsThemeSegItems_;
+    RECT settingsBackdropSegRect_{};
+    std::vector<RECT> settingsBackdropSegItems_;
     RECT settingsPaletteEntryRowRect_{};
     RECT settingsLangSegRect_{};
     std::vector<RECT> settingsLangSegItems_;
@@ -1228,8 +1240,10 @@ private:
     void invalidateSettingsContentRect(const RECT& contentRect);
     void invalidateSplitHandle();
     void applyDwmAttributes();
-    // Enables Win11 TransientWindow Acrylic after first reveal so startup paint stays fast.
+    // Enables configured Win11 DWM backdrop (Mica/Acrylic) after first reveal so startup paint stays fast.
     void applyDeferredBackdrop();
+    // Applies Solid, Mica, or Acrylic via Win11 22H2+ DWMWA_SYSTEMBACKDROP_TYPE and updates frame/surface alpha state.
+    bool applyBackdropMaterial(BackdropMaterial material);
     void requestAutoHideEdgeQueryAsync(HMONITOR mon, const RECT& monRect);
     void startDeferredFontVerification();
     void startDeferredStartupIoWorker();
@@ -1326,6 +1340,9 @@ private:
     void startThemeAnimation(int fromIndex, int targetIndex);
     void stepThemeAnimation();
     void stopThemeAnimation();
+    void startBackdropAnimation(int fromIndex, int targetIndex);
+    void stepBackdropAnimation();
+    void stopBackdropAnimation();
     void startLangAnimation(int fromIndex, int targetIndex);
     void stepLangAnimation();
     void stopLangAnimation();

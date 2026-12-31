@@ -71,6 +71,13 @@ enum class RailPosition : int {
     Bottom = 2,
 };
 
+// Window backdrop material on Windows 11 22H2+ (persisted as REG_DWORD "BackdropMaterial").
+enum class BackdropMaterial : int {
+    Solid = 0,
+    Mica = 1,
+    Acrylic = 2,
+};
+
 // ----------------------------------------------------------------------------
 // [SECTION:LAYOUT_GEOMETRY] Pure Split-Ratio, Workspace-Inset & Scroll-Gutter Math
 // ----------------------------------------------------------------------------
@@ -164,6 +171,7 @@ struct AppSettings {
     bool syntaxBarExpanded = true;
     bool railExpanded = true;
     ThemeMode themeMode = ThemeMode::System;
+    BackdropMaterial backdropMaterial = BackdropMaterial::Acrylic;
     LanguageMode languageMode = LanguageMode::System;
     int accentIndex = 0; // 0 = follow Windows DWM accent; 1..(kAccentPresetCount-1) = static preset.
     ViewMode viewMode = ViewMode::Split;
@@ -246,6 +254,15 @@ const std::array<AccentPreset, kAccentPresetCount>& accentPresets();
 
 // Returns the localized display label for `preset`, falling back to `preset.name` if English is missing.
 const wchar_t* accentPresetName(const AccentPreset& preset, UiLanguage lang);
+
+// Returns true when the given Windows version/build supports native Win11 22H2+
+// DWMWA_SYSTEMBACKDROP_TYPE (Build 22621 or newer).
+inline constexpr bool isSystemBackdropBuild(DWORD major, DWORD minor, DWORD buildNumber) {
+    return (major > 10) || (major == 10 && minor > 0) || (major == 10 && buildNumber >= 22621);
+}
+
+// Probes ntdll!RtlGetVersion and returns true when running on Windows 11 22H2+ (Build >= 22621).
+bool isWindows11SystemBackdropSupported();
 
 // Reads HKCU DWM AccentColor (stripping alpha); falls back to RGB(26, 115, 232) if missing or black/white.
 COLORREF readSystemAccent();

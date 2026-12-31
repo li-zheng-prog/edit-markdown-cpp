@@ -664,6 +664,24 @@ int main() try {
     const auto grayP = buildMaterialPalette(RGB(128, 128, 128), false);
     REQUIRE(GetBValue(grayP.primary) > GetRValue(grayP.primary));
 
+    // Win11 22H2+ native system backdrop material defaults and OS build gating.
+    {
+        const AppSettings defaults{};
+        REQUIRE(defaults.backdropMaterial == BackdropMaterial::Acrylic);
+        REQUIRE(static_cast<int>(BackdropMaterial::Solid) == 0);
+        REQUIRE(static_cast<int>(BackdropMaterial::Mica) == 1);
+        REQUIRE(static_cast<int>(BackdropMaterial::Acrylic) == 2);
+
+        REQUIRE(!isSystemBackdropBuild(6, 3, 9600));
+        REQUIRE(!isSystemBackdropBuild(10, 0, 19045));
+        REQUIRE(!isSystemBackdropBuild(10, 0, 22000));
+        REQUIRE(!isSystemBackdropBuild(10, 0, 22620));
+        REQUIRE(isSystemBackdropBuild(10, 0, 22621));
+        REQUIRE(isSystemBackdropBuild(10, 0, 22631));
+        REQUIRE(isSystemBackdropBuild(10, 0, 26100));
+        REQUIRE(isSystemBackdropBuild(11, 0, 0));
+    }
+
     // ----------------------------------------------------------------------------
     // [SECTION:TEST_APPLE_CORNERS] Concentric Radii and Continuous Squircle Corner Geometry
     // ----------------------------------------------------------------------------

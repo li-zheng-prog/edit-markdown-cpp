@@ -6,7 +6,7 @@ Unicode True
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.10.2"
+  !define APP_VERSION "2.11.0"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "C:\edit-markdown-build\EditMarkdown.exe"

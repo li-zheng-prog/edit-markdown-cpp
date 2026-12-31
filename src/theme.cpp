@@ -20,6 +20,7 @@
 #include "theme.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace moying {
 namespace {
@@ -201,6 +202,22 @@ const wchar_t* accentPresetName(const AccentPreset& preset, UiLanguage lang) {
     return (lang == UiLanguage::English && preset.nameEn && preset.nameEn[0] != L'\0')
         ? preset.nameEn
         : preset.name;
+}
+
+bool isWindows11SystemBackdropSupported() {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    const FARPROC raw = GetProcAddress(ntdll, "RtlGetVersion");
+    if (!raw) return false;
+    RtlGetVersionFn rtlGetVersion = nullptr;
+    std::memcpy(&rtlGetVersion, &raw, sizeof(rtlGetVersion));
+    OSVERSIONINFOW osvi{};
+    osvi.dwOSVersionInfoSize = sizeof(osvi);
+    if (!rtlGetVersion || rtlGetVersion(&osvi) != 0) {
+        return false;
+    }
+    return isSystemBackdropBuild(osvi.dwMajorVersion, osvi.dwMinorVersion, osvi.dwBuildNumber);
 }
 
 COLORREF readSystemAccent() {
@@ -500,6 +517,11 @@ AppSettings loadSettings() {
     s.railExpanded = readRegDword(key, L"RailExpanded", 1) != 0;
     const int themeRaw = static_cast<int>(readRegDword(key, L"ThemeMode", 0));
     s.themeMode = (themeRaw >= 0 && themeRaw <= 2) ? static_cast<ThemeMode>(themeRaw) : ThemeMode::System;
+    const int backdropRaw = static_cast<int>(
+        readRegDword(key, L"BackdropMaterial", static_cast<DWORD>(BackdropMaterial::Acrylic)));
+    s.backdropMaterial = (backdropRaw >= 0 && backdropRaw <= 2)
+        ? static_cast<BackdropMaterial>(backdropRaw)
+        : BackdropMaterial::Acrylic;
     const int langRaw = static_cast<int>(readRegDword(key, L"LanguageMode", 0));
     s.languageMode = (langRaw >= 0 && langRaw <= 2) ? static_cast<LanguageMode>(langRaw) : LanguageMode::System;
     const int accentRaw = static_cast<int>(readRegDword(key, L"AccentIndex", 0));
@@ -539,6 +561,7 @@ void saveSettings(const AppSettings& settings) {
     writeRegDword(key, L"SyntaxBarExpanded", settings.syntaxBarExpanded ? 1u : 0u);
     writeRegDword(key, L"RailExpanded", settings.railExpanded ? 1u : 0u);
     writeRegDword(key, L"ThemeMode", static_cast<DWORD>(settings.themeMode));
+    writeRegDword(key, L"BackdropMaterial", static_cast<DWORD>(settings.backdropMaterial));
     writeRegDword(key, L"LanguageMode", static_cast<DWORD>(settings.languageMode));
     writeRegDword(key, L"AccentIndex", static_cast<DWORD>(settings.accentIndex));
     writeRegDword(key, L"ViewMode", static_cast<DWORD>(settings.viewMode));
