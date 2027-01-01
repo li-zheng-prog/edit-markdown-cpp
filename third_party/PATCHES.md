@@ -45,3 +45,5 @@ This document records the upstream baselines and every local modification applie
      - Added `shrink_to_fit()` in `ScaledVector::Clear()`, `UndoActions::Clear()`, and `ScrapStack::Clear()` so closing or resetting large documents promptly returns undo buffer memory to the OS.
   5. **Preserve active `ContractionState` on `SCI_CREATEDOCUMENT` / `SCI_CREATELOADER` (`Editor.cxx`)**:
      - Removed erroneous `pcs = ContractionStateCreate(pdoc->IsLarge())` from `Message::CreateDocument` and `Message::CreateLoader` so creating a detached document never clobbers the currently attached document's line-wrap and display-line mapping table.
+  6. **Bounded non-blocking word-wrap & idle yielding during smooth scroll (`Editor.h`, `Editor.cxx`, `ScintillaWin.cxx`)**:
+     - Added `Editor::WrapLinesUpTo()` replacing whole-document `WrapScope::wsAll` in `EnsureLineVisible()` and `MovedCaret()`, bounded `wsVisible` (8 ms) and `wsIdle` (3 ms) budgets plus secondary upward-exposed wraps, and yielded `SC_WIN_IDLE` (6 ms cap) while `smoothScrollActive` is true so opening and scrolling large wrapped documents never freezes the UI thread.

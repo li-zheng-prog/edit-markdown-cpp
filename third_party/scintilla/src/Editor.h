@@ -418,6 +418,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	bool WrapBlock(Surface *surface, Sci::Line lineToWrap, Sci::Line lineToWrapEnd);
 	enum class WrapScope {wsAll, wsVisible, wsIdle};
 	bool WrapLines(WrapScope ws);
+	bool WrapLinesUpTo(Sci::Line targetLine, double secondsAllowed = 0.012);
 	void LinesJoin();
 	void LinesSplit(int pixelWidth);
 

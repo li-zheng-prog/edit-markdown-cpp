@@ -98,6 +98,64 @@ inline constexpr WorkspaceInsets computeWorkspaceInsets(RailPosition railPos, in
     };
 }
 
+// Clamped client-space coordinates for the floating navigation rail pill and its shadow-padded overlay surface.
+struct RailAnchorPlacement {
+    int cardLeft = 0;      // Expanded pill left in host client px, strictly clamped inside [0, clientW].
+    int cardTop = 0;       // Expanded pill top in host client px, strictly clamped inside [topBarH, clientH].
+    int overlayX = 0;      // Shadow-padded overlay origin X in host client px (cardLeft - shadowL).
+    int overlayY = 0;      // Shadow-padded overlay origin Y in host client px (cardTop - shadowT).
+};
+
+// Computes host-client coordinates for the floating navigation rail anchored to Bottom, Left, or Right,
+// clamping the expanded pill strictly inside the host window client bounds [0, clientW] x [topBarH, clientH]
+// so Windows Snap/tiling or narrow/short window sizes never detach or push the rail outside the main window.
+inline constexpr RailAnchorPlacement computeRailAnchorPlacement(
+    RailPosition railPos,
+    int clientW,
+    int clientH,
+    int topBarH,
+    int gap,
+    int sidePad,
+    int bottomPad,
+    int expandedW,
+    int expandedH,
+    int shadowL,
+    int shadowT) {
+    const int safeW = (clientW > 0) ? clientW : 0;
+    const int safeH = (clientH > 0) ? clientH : 0;
+    const int safeTop = (topBarH > 0) ? ((topBarH < safeH) ? topBarH : safeH) : 0;
+    const int safeExpW = (expandedW > 0) ? expandedW : 0;
+    const int safeExpH = (expandedH > 0) ? expandedH : 0;
+    const int maxLeft = (safeW > safeExpW) ? (safeW - safeExpW) : 0;
+    const int maxTop = (safeH - safeExpH > safeTop) ? (safeH - safeExpH) : safeTop;
+
+    int cardLeft = 0;
+    int cardTop = safeTop;
+    if (railPos == RailPosition::Bottom) {
+        const int idealLeft = (safeW - safeExpW) / 2;
+        const int idealTop = safeH - bottomPad - safeExpH;
+        cardLeft = std::clamp(idealLeft, 0, maxLeft);
+        cardTop = std::clamp(idealTop, safeTop, maxTop);
+    } else {
+        const int railBottomBound = (safeH - gap > safeTop + safeExpH) ? (safeH - gap) : (safeTop + safeExpH);
+        const int centerY = safeTop + (railBottomBound - safeTop) / 2;
+        const int idealTop = centerY - safeExpH / 2;
+        cardTop = std::clamp(idealTop, safeTop, maxTop);
+        if (railPos == RailPosition::Left) {
+            cardLeft = std::clamp(sidePad, 0, maxLeft);
+        } else {
+            const int idealLeft = safeW - sidePad - safeExpW;
+            cardLeft = std::clamp(idealLeft, 0, maxLeft);
+        }
+    }
+    return RailAnchorPlacement{
+        cardLeft,
+        cardTop,
+        cardLeft - shadowL,
+        cardTop - shadowT,
+    };
+}
+
 // Converts semantic preview width fraction (clamped to [0.20, 0.80]) into the physical left-pane ratio;
 // forces an even 0.50 split when `limitLineWidth` is enabled.
 inline constexpr double computeLeftPaneRatio(PreviewPosition previewPos, double previewRatio, bool limitLineWidth) {

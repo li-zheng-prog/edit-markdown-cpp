@@ -550,6 +550,11 @@ inline bool isAtxHeadingLine(std::string_view line) noexcept {
 
 } // namespace detail
 
+struct BoundedBlockScanResult {
+    BlockScanState state{};
+    bool complete = true; // False if targetLine was beyond the per-call checkpoint budget.
+};
+
 // Lightweight O(1)-amortized checkpoint cache storing fence/math block state every 1024 lines.
 // Invalidates only checkpoints strictly after an edited line, so jumping anywhere in a 100 MiB+
 // document resolves the exact entering fence/math state in <= 1024 line reads.
@@ -685,6 +690,109 @@ public:
         return st;
     }
 
+    // Bounded chunked checkpoint lookup: advances at most `maxNewChunks` 1024-line strides per call
+    // so jumping deep into an unscanned 50–100 MiB document never stalls the UI thread.
+    // When `needIdx` is still beyond the warmed prefix, performs a fast local lookback above
+    // `targetLine` and returns complete=false so the caller can render immediately and warm the rest.
+    template <typename LineStartFn, typename ReadByteRangeFn, typename ReadLineFn>
+    BoundedBlockScanResult stateBeforeLineChunkedBounded(
+        int targetLine,
+        int totalLines,
+        size_t totalBytes,
+        LineStartFn&& lineStartByte,
+        ReadByteRangeFn&& readByteRange,
+        ReadLineFn&& readLineText,
+        size_t maxNewChunks = 6u,
+        int fallbackLookbackLines = 256) {
+        BoundedBlockScanResult out{};
+        const int safeTotal = std::max(0, totalLines);
+        const int clampedTarget = std::clamp(targetLine, 0, safeTotal);
+        if (clampedTarget == 0) {
+            out.complete = true;
+            return out;
+        }
+        if (checkpoints_.empty()) {
+            checkpoints_.push_back(BlockScanState{});
+        }
+
+        auto safeLineByte = [&](int ln) -> size_t {
+            if (ln <= 0) return 0u;
+            if (ln >= safeTotal) return totalBytes;
+            return std::min(totalBytes, static_cast<size_t>(lineStartByte(ln)));
+        };
+
+        constexpr size_t kMaxChunkBytes = 512u * 1024u;
+        auto scanRange = [&](BlockScanState& st, int fromLine, int toLine) {
+            if (toLine <= fromLine) return;
+            const size_t b0 = safeLineByte(fromLine);
+            const size_t b1 = safeLineByte(toLine);
+            if (b1 > b0 && (b1 - b0) <= kMaxChunkBytes) {
+                const std::string buf = readByteRange(b0, b1);
+                const size_t n = buf.size();
+                size_t pos = 0;
+                int ln = fromLine;
+                while (ln < toLine && pos <= n) {
+                    size_t end = pos;
+                    while (end < n && buf[end] != '\n' && buf[end] != '\r') {
+                        ++end;
+                    }
+                    detail::advanceBlockScanState(st, std::string_view(buf.data() + pos, end - pos), ln);
+                    ++ln;
+                    if (end >= n) break;
+                    if (buf[end] == '\r' && end + 1u < n && buf[end + 1u] == '\n') {
+                        pos = end + 2u;
+                    } else {
+                        pos = end + 1u;
+                    }
+                }
+                while (ln < toLine) {
+                    detail::advanceBlockScanState(st, std::string_view{}, ln);
+                    ++ln;
+                }
+            } else {
+                for (int ln = fromLine; ln < toLine; ++ln) {
+                    detail::advanceBlockScanState(st, readLineText(ln), ln);
+                }
+            }
+        };
+
+        const size_t needIdx = static_cast<size_t>(clampedTarget / kStride);
+        size_t chunksBuilt = 0;
+        const size_t chunkBudget = std::max<size_t>(1u, maxNewChunks);
+        while (checkpoints_.size() <= needIdx && chunksBuilt < chunkBudget) {
+            const int chunkStart = static_cast<int>(checkpoints_.size() - 1u) * kStride;
+            const int chunkEnd = std::min(safeTotal, chunkStart + kStride);
+            BlockScanState st = checkpoints_.back();
+            scanRange(st, chunkStart, chunkEnd);
+            checkpoints_.push_back(std::move(st));
+            ++chunksBuilt;
+        }
+
+        if (checkpoints_.size() > needIdx) {
+            BlockScanState st = checkpoints_[needIdx];
+            const int scanStart = static_cast<int>(needIdx) * kStride;
+            scanRange(st, scanStart, clampedTarget);
+            out.state = std::move(st);
+            out.complete = true;
+            return out;
+        }
+
+        // Checkpoints have not yet reached targetLine: do a bounded local lookback so immediate
+        // rendering/highlighting still respects nearby fences/math without stalling on huge prefixes.
+        BlockScanState approx{};
+        const int lookbackStart = std::max(0, clampedTarget - std::max(1, fallbackLookbackLines));
+        scanRange(approx, lookbackStart, clampedTarget);
+        out.state = std::move(approx);
+        out.complete = false;
+        return out;
+    }
+
+    bool hasCheckpointForLine(int targetLine) const noexcept {
+        if (targetLine <= 0) return true;
+        const size_t needIdx = static_cast<size_t>(targetLine / kStride);
+        return checkpoints_.size() > needIdx;
+    }
+
 private:
     uint64_t tabId_ = 0;
     std::vector<BlockScanState> checkpoints_;
@@ -706,7 +814,8 @@ inline PreviewWindowSlice computePreviewWindowSlice(
     int linesAfter = 230,
     size_t targetBytes = 160u * 1024u,
     size_t maxBytes = 256u * 1024u,
-    BlockStateCheckpointCache* blockCache = nullptr) {
+    BlockStateCheckpointCache* blockCache = nullptr,
+    const BlockScanState* overrideEnterState = nullptr) {
     PreviewWindowSlice out{};
     out.totalLines = std::max(1, totalLines);
     if (totalLines <= 0 || totalBytes == 0) {
@@ -788,7 +897,9 @@ inline PreviewWindowSlice computePreviewWindowSlice(
     // fallback if no cache was passed and sLine > 0), preventing fence parity inversion inside long code/math blocks.
     BlockScanState enterState{};
     if (sLine > 0) {
-        if (blockCache) {
+        if (overrideEnterState) {
+            enterState = *overrideEnterState;
+        } else if (blockCache) {
             enterState = blockCache->stateBeforeLine(sLine, safeTotal, readLineText);
         } else {
             for (int ln = 0; ln < sLine; ++ln) {

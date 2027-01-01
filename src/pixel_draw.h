@@ -108,6 +108,10 @@ public:
     void* gdipBitmap() const { return gdipBitmap_; }
     // Calls finish() and submits premultiplied BGRA surface to a WS_EX_LAYERED hwnd via UpdateLayeredWindow(ULW_ALPHA).
     bool presentLayered(HWND hwnd, POINT screenPos, SIZE size, BYTE opacity = 255);
+    // Writes an invisible alpha=1 hit-test mask over `rects` in the backing 32bpp BGRA DIB:
+    // when clearFirst=true, clears [0..width)x[0..height) to transparent (alpha=0) first so only
+    // `rects` receive hit-testing; when clearFirst=false, upgrades alpha==0 pixels inside `rects` to alpha=1.
+    void writeAlphaHitMask(int width, int height, const RECT* rects, size_t count, bool clearFirst);
     // Calls finish() and BitBlts dirtyRect to targetDc; forceOpaqueTopRow sets y=0 alpha=0xFF to avoid DWM top-edge transparency glitches.
     void present(HDC targetDc, const RECT& dirtyRect, bool forceOpaqueTopRow = false);
     // Deactivates context and frees all GDI and GDI+ backing objects.

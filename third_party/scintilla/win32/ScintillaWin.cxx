@@ -3197,7 +3197,9 @@ sptr_t ScintillaWin::IdleMessage(unsigned int iMessage, uptr_t wParam, sptr_t lP
 	switch (iMessage) {
 	case SC_WIN_IDLE:
 		// wParam=dwTickCountInitial, or 0 to initialize.  lParam=bSkipUserInputTest
-		if (idler.state) {
+		// Defer background idle wrapping while actively smooth-scrolling so it never
+		// competes with VSync scroll frames or mutates topLine mid-scroll.
+		if (idler.state && !smoothScrollActive) {
 			if (lParam || (WAIT_TIMEOUT == MsgWaitForMultipleObjects(0, nullptr, 0, 0, QS_INPUT | QS_HOTKEY))) {
 				if (Idle()) {
 					// User input was given priority above, but all events do get a turn.  Other
@@ -3215,9 +3217,9 @@ sptr_t ScintillaWin::IdleMessage(unsigned int iMessage, uptr_t wParam, sptr_t lP
 #endif
 					const DWORD dwCurrent = GetTickCount();
 					const DWORD dwStart = wParam ? static_cast<DWORD>(wParam) : dwCurrent;
-					constexpr DWORD maxWorkTime = 50;
+					constexpr DWORD maxWorkTime = 6;
 
-					if (dwCurrent >= dwStart && dwCurrent > maxWorkTime &&dwCurrent - maxWorkTime < dwStart)
+					if (dwCurrent >= dwStart && dwCurrent > maxWorkTime && dwCurrent - maxWorkTime < dwStart)
 						PostMessage(MainHWND(), SC_WIN_IDLE, dwStart, 0);
 				} else {
 					SetIdle(false);

@@ -3264,6 +3264,89 @@ int main() try {
                 REQUIRE(std::abs(rt250 - 250.0) < 1e-6);
                 const double rtBottom = sourceLineForPreviewY(midAnchors, pvMaxMid, 0.0, pvMaxMid);
                 REQUIRE(std::abs(rtBottom - 295.0) < 1e-6);
+
+                // 6. Bounded checkpoint scanning never blocks on full-prefix scans and converges cleanly.
+                BlockStateCheckpointCache boundedCache;
+                boundedCache.bindTab(99);
+                int boundedChunkReads = 0;
+                const auto step1 = boundedCache.stateBeforeLineChunkedBounded(
+                    4150, totalLines, bigDoc.size(),
+                    [&](int ln) -> size_t {
+                        return (ln < totalLines) ? lineStarts[static_cast<size_t>(ln)] : bigDoc.size();
+                    },
+                    [&](size_t b0, size_t b1) -> std::string {
+                        ++boundedChunkReads;
+                        return bigDoc.substr(b0, b1 - b0);
+                    },
+                    [&](int ln) -> std::string { return lineTexts[static_cast<size_t>(ln)]; },
+                    2u,
+                    256);
+                REQUIRE(!step1.complete);
+                REQUIRE(boundedChunkReads <= 3); // 2 new checkpoint chunks + 1 local lookback chunk
+                REQUIRE(step1.state.inFence && step1.state.fenceInfo == "python");
+                REQUIRE(!boundedCache.hasCheckpointForLine(4150));
+
+                const auto step2 = boundedCache.stateBeforeLineChunkedBounded(
+                    4150, totalLines, bigDoc.size(),
+                    [&](int ln) -> size_t {
+                        return (ln < totalLines) ? lineStarts[static_cast<size_t>(ln)] : bigDoc.size();
+                    },
+                    [&](size_t b0, size_t b1) -> std::string { return bigDoc.substr(b0, b1 - b0); },
+                    [&](int ln) -> std::string { return lineTexts[static_cast<size_t>(ln)]; },
+                    4u,
+                    256);
+                REQUIRE(step2.complete);
+                REQUIRE(boundedCache.hasCheckpointForLine(4150));
+                REQUIRE(step2.state.inFence && step2.state.fenceInfo == "python" && step2.state.openStartLine == 4000);
+
+                // Passing overrideEnterState avoids rescanning from line 0 when building a preview slice.
+                // Use a 2 KiB maxBytes cap so the slice cannot pull back to line 4000 and must emit syntheticPrefix.
+                int sliceLineReads = 0;
+                const PreviewWindowSlice overrideSlice = computePreviewWindowSlice(
+                    totalLines, bigDoc.size(), 4150,
+                    [&](int ln) -> size_t {
+                        return (ln < totalLines) ? lineStarts[static_cast<size_t>(ln)] : bigDoc.size();
+                    },
+                    [&](int ln) -> std::string {
+                        ++sliceLineReads;
+                        return lineTexts[static_cast<size_t>(ln)];
+                    },
+                    40, 60, 1500u, 2048u, nullptr, &step1.state);
+                REQUIRE(sliceLineReads < 250);
+                REQUIRE(overrideSlice.syntheticPrefix == "~~~~python\n");
+
+                // 7. Clamped floating-rail anchor math stays strictly inside window bounds across Snap/tile sizes.
+                const std::pair<int, int> snapSizes[] = {
+                    {1920, 1040}, // Maximized
+                    {960, 1040},  // Half-screen Snap
+                    {640, 520},   // Quarter-screen Snap
+                    {420, 320},   // Narrow 3-column / minimum window
+                    {140, 100},   // Ultra-tiny degenerate clamp check
+                };
+                for (const auto [w, h] : snapSizes) {
+                    const int topH = 44;
+                    const int gap = 8;
+                    const int sidePad = 7;
+                    const int botPad = 5;
+                    const int shadowL = 12;
+                    const int shadowT = 10;
+                    for (RailPosition pos : {RailPosition::Bottom, RailPosition::Left, RailPosition::Right}) {
+                        const int expW = (pos == RailPosition::Bottom) ? 184 : 46;
+                        const int expH = (pos == RailPosition::Bottom) ? 48 : 176;
+                        const RailAnchorPlacement p = computeRailAnchorPlacement(
+                            pos, w, h, topH, gap, sidePad, botPad, expW, expH, shadowL, shadowT);
+                        REQUIRE(p.overlayX == p.cardLeft - shadowL);
+                        REQUIRE(p.overlayY == p.cardTop - shadowT);
+                        REQUIRE(p.cardLeft >= 0);
+                        REQUIRE(p.cardTop >= std::min(topH, h));
+                        if (w >= expW) {
+                            REQUIRE(p.cardLeft + expW <= w);
+                        }
+                        if (h - topH >= expH) {
+                            REQUIRE(p.cardTop + expH <= h);
+                        }
+                    }
+                }
             }
         }
     }

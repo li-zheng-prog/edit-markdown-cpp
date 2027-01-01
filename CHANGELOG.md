@@ -3,6 +3,28 @@
 All notable changes to **Edit Markdown** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.12.0] - 2027-01-01
+
+### Added
+- **DirectComposition Topmost Floating Navigation Rail (`src/rail_overlay_visual.h`, `src/rail_overlay_visual.cpp`, `src/theme.h`, `src/pixel_draw.h`, `src/pixel_draw.cpp`, `src/app.h`, `src/app.cpp`, `CMakeLists.txt`)**:
+  - Added `RailOverlayVisual` (`IDCompositionDevice`, topmost `CreateTargetForHwnd(..., TRUE)` visual tree, and premultiplied BGRA `IDXGISwapChain1` surface) so the floating Edit/Settings capsule composites strictly above DXGI Flip-Model Scintilla and Direct2D preview SwapChains and stays locked to the main window across Windows Snap, tiling, and resize transitions (automatically falling back to layered-child rendering after 3 consecutive DirectComposition/DXGI failures and resetting failure state on display/session recovery).
+  - Added `computeRailAnchorPlacement()` (`src/theme.h`) and `Application::railEdgeBridgeRect()` (`src/app.cpp`) to keep the rail pill strictly clamped within host client bounds `[0, clientW] × [topBarH, clientH]`, plus `CachedBuffer::writeAlphaHitMask()` (`src/pixel_draw.h`, `src/pixel_draw.cpp`) to submit per-pixel `alpha = 1` hit-test masks via `UpdateLayeredWindow` while keeping surrounding shadow margins transparent and click-through.
+- **Bounded Non-Blocking Large-Document Word-Wrap & Checkpoint Lookback (`third_party/scintilla/src/Editor.h`, `third_party/scintilla/src/Editor.cxx`, `third_party/scintilla/win32/ScintillaWin.cxx`, `third_party/PATCHES.md`, `src/large_doc.h`, `src/app.h`, `src/app.cpp`)**:
+  - Added `Editor::WrapLinesUpTo()` replacing whole-document `WrapScope::wsAll` stalls in `EnsureLineVisible()` and `MovedCaret()`, bounded `wsVisible` (8 ms) and `wsIdle` (3 ms) budgets plus secondary upward-exposed wraps, and deferred `SC_WIN_IDLE` (6 ms cap) while `smoothScrollActive` is true so opening or scrolling large wrapped files never freezes the UI thread.
+  - Added `BlockStateCheckpointCache::stateBeforeLineChunkedBounded()` / `BoundedBlockScanResult` (`src/large_doc.h`) and `Application::scanBlockStateBeforeLineBounded()` (`src/app.cpp`) with per-call chunk budgets and `overrideEnterState` local lookback so jumping deep into 50–100+ MiB documents resolves entering fence/math context without full-prefix UI stalls.
+- **Build Configuration & Regression Test Coverage (`CMakeLists.txt`, `tests/core.cpp`, `tests/editor_scroll.cpp`)**:
+  - Added the `EDITMARKDOWN_ENABLE_LTO` CMake option (`ON` by default) and MinGW parallel LTO joblauncher (`MAKE=mingw32-make`, `-flto=<N>`).
+  - Expanded `tests/core.cpp` covering bounded checkpoint chunk scanning, `overrideEnterState` synthetic prefix generation, and `computeRailAnchorPlacement()` Snap/tile clamping; expanded `tests/editor_scroll.cpp` covering `WrapLinesUpTo` bounded large-document wrap/scroll performance and `WS_CHILD | WS_EX_LAYERED` rail attachment with `alpha = 1` hit-mask `WindowFromPoint` verification.
+
+### Changed
+- **In-Window Child Navigation Rail Hit-Target (`src/app.cpp`)**: Converted `railOverlay_` from a `WS_POPUP` tool window to a `WS_CHILD | WS_CLIPSIBLINGS` (`WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY`) child window synchronized via `WM_WINDOWPOSCHANGED`, `ensureRailOverlayTopmost()`, and `hideRailOverlay()`.
+- **Viewport-Priority Deferred Preview Layout & Async Large-Doc Pipeline (`src/preview_view.cpp`, `src/app.h`, `src/app.cpp`)**:
+  - Lowered `kLargeDocBlockThreshold` to `160` blocks and deferred DirectWrite `TextLayout` creation, inline code-pill geometry allocation, exact table column width measurement (`estimateCellWidthsFast()` / `tableWidthsExact`), math box layout (`mathBuilt`), and mindmap/flowchart layouts (`mindmapLayoutsBuilt` / `flowchartLayoutsBuilt`) until blocks enter the viewport or complete inside time-sliced `stepBackfill()` (`ensurePreparedBlockBuilt()`).
+  - Switched `Application::refreshPreview()` to asynchronous background `parseMarkdownDocument` parsing for documents above 64 KiB, added `512 KiB` bulk-read line caching in `enqueueWindowedPreviewParse()`, added a ~45 ms leading-throttle `TIMER_RESTYLE_DEBOUNCE` during smooth scrolling, and preserved non-sync-scroll preview restoration via `pendingRestorePreviewTabId_`.
+
+### Fixed
+- **Rail Detachment, Snap Clamping & Windowed Scroll-Sync Edge Cases (`src/app.cpp`, `src/theme.h`, `src/preview_view.cpp`)**: Eliminated floating-rail detachment during Windows Snap/tiling and fast window moves, avoided synchronous wrap stalls in `editorScrollPxForDocLine(..., true)` during tab switching and `bindTabToEditor()`, and suppressed tail-blend distortion in `previewCurrentGlobalDocLine()` / `previewScrollYForGlobalDocLine()` on truncated bottom windowed slices.
+
 ## [2.11.0] - 2026-12-31
 
 ### Added

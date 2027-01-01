@@ -174,10 +174,10 @@ Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.11.0-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.12.0-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.11.0-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.12.0-win64-setup.exe`.
 
 </details>
 
@@ -213,6 +213,7 @@ The generated installer is written to `dist\EditMarkdown-2.11.0-win64-setup.exe`
 │   ├── pixel_draw.h, pixel_draw.cpp      # Custom GDI+/Direct2D controls & vector icons
 │   ├── preview_link.h                    # Link sanitization, heading anchor slugging & relative link classifier
 │   ├── preview_view.h, preview_view.cpp  # Live GPU Direct2D 1.1 Markdown preview & A4 PDF exporter
+│   ├── rail_overlay_visual.h, .cpp       # DirectComposition topmost visual host for the floating navigation rail
 │   ├── single_instance.h, single_instance.cpp # Startup mutex, CLI parser & WM_COPYDATA IPC
 │   ├── split_drag_overlay.h, .cpp        # DirectComposition + DXGI Flip-Model split-drag overlay
 │   ├── spring_value.h                    # Shared damped-spring animation integrator

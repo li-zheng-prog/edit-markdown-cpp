@@ -58,6 +58,7 @@
 namespace moying {
 
 struct FontPreviewSurface;
+struct RailOverlayVisual;
 struct SplitDragOverlay;
 
 // ----------------------------------------------------------------------------
@@ -249,7 +250,8 @@ private:
     HWND toast_ = nullptr;               // Lazily created non-activating popup toast banner.
     HWND fontPopover_ = nullptr;         // Lazily created compact +/- font-size popup.
     HWND tabDropdown_ = nullptr;         // Lazily created layered quick-actions/view/font dropdown.
-    HWND railOverlay_ = nullptr;         // Per-pixel-alpha layered floating Edit/Settings pill overlay.
+    HWND railOverlay_ = nullptr;         // In-window child hit-target (and layered fallback) for floating Edit/Settings pill.
+    std::unique_ptr<RailOverlayVisual> railVisual_;
     HWND tooltip_ = nullptr;             // Lazily created non-activating click-through hover tooltip.
     bool settingsClassReg_ = false;
     bool toastClassReg_ = false;
@@ -495,7 +497,6 @@ private:
     int railOverlayShadowR_ = 0;
     int railOverlayShadowB_ = 0;
     POINT railOverlayClientPos_{};       // Overlay top-left in main-window client coordinates.
-    POINT railOverlayScreenPos_{};       // Overlay top-left in virtual screen coordinates.
     RECT railCollapsedRect_{};           // Overlay-local rects for collapsed handle, expanded pill, and hit bridge.
     RECT railExpandedRect_{};
     RECT railHitZoneRect_{};
@@ -960,6 +961,7 @@ private:
     bool previewWindowHasInFlightDragTarget_ = false;
     double previewWindowInFlightDragTargetLine_ = 0.0;
     BlockStateCheckpointCache blockStateCache_;
+    uint64_t pendingRestorePreviewTabId_ = 0;
 
     // Single-slot background Markdown parse worker for large live edits.
     struct PreviewParseJob {
@@ -1083,6 +1085,9 @@ private:
     // Recomputes all top-level regions (top bar, tabs, rail, workspace panes or settings page).
     void layout();
     void layoutRail(int W, int H, int th, int gap, int dpi);
+    RECT railEdgeBridgeRect(int dpi) const;
+    void ensureRailOverlayTopmost();
+    void hideRailOverlay(bool releaseSwapChain = false);
     void repositionRailOverlay();
     void moveRailOverlayOnly();
     void renderRailOverlay();
@@ -1300,6 +1305,8 @@ private:
         bool fromOverscroll = false);
     bool activePreviewWindowNeedsRecenter(double targetDocLine, bool checkPixelEdges = true) const;
     BlockScanState scanBlockStateBeforeLine(int line, int totalLines, size_t docLen);
+    BoundedBlockScanResult scanBlockStateBeforeLineBounded(
+        int line, int totalLines, size_t docLen, size_t maxNewChunks = 6u);
     double previewCurrentGlobalDocLine() const;
     float previewScrollYForGlobalDocLine(double globalDocLine) const;
     void scrollPreviewToGlobalDocLine(double globalDocLine, bool animate = false);
@@ -1427,7 +1434,7 @@ private:
     double editorDocLineAtScrollPx(int scrollPx) const;
     double editorTopDocLine() const;
     double editorMaxTopDocLine() const;
-    int editorScrollPxForDocLine(double targetDocLine) const;
+    int editorScrollPxForDocLine(double targetDocLine, bool ensureWrap = false) const;
     void claimScrollSyncLeader(ScrollPane pane);
     void syncPreviewToEditor(bool animate = false);
     void syncEditorToPreview();

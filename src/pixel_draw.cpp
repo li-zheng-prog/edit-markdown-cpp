@@ -1230,6 +1230,35 @@ bool CachedBuffer::presentLayered(HWND hwnd, POINT screenPos, SIZE size, BYTE op
     return UpdateLayeredWindow(hwnd, nullptr, &screenPos, &size, memDc_, &srcPt, 0, &bf, ULW_ALPHA) != FALSE;
 }
 
+void CachedBuffer::writeAlphaHitMask(int width, int height, const RECT* rects, size_t count, bool clearFirst) {
+    if (!bits_ || capW_ <= 0 || capH_ <= 0 || width <= 0 || height <= 0) return;
+    flushGdiIfNeeded();
+    const int w = std::min(width, capW_);
+    const int h = std::min(height, capH_);
+    auto* pixels = static_cast<uint32_t*>(bits_);
+    if (clearFirst) {
+        for (int y = 0; y < h; ++y) {
+            std::memset(pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_), 0,
+                static_cast<size_t>(w) * sizeof(uint32_t));
+        }
+    }
+    if (!rects || count == 0u) return;
+    for (size_t i = 0; i < count; ++i) {
+        const int x0 = std::clamp(static_cast<int>(rects[i].left), 0, w);
+        const int y0 = std::clamp(static_cast<int>(rects[i].top), 0, h);
+        const int x1 = std::clamp(static_cast<int>(rects[i].right), 0, w);
+        const int y1 = std::clamp(static_cast<int>(rects[i].bottom), 0, h);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(capW_);
+            for (int x = x0; x < x1; ++x) {
+                if (clearFirst || (row[x] & 0xFF000000u) == 0u) {
+                    row[x] = 0x01000000u; // Premultiplied BGRA (0,0,0,1): hit-testable yet visually invisible.
+                }
+            }
+        }
+    }
+}
+
 void CachedBuffer::present(HDC targetDc, const RECT& dirtyRect, bool forceOpaqueTopRow) {
     deactivateContext();
     if (!memDc_ || !bitmap_) return;

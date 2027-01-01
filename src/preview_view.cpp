@@ -2586,9 +2586,12 @@ struct PreparedBlock {
     int codeBodyStartLine = 0;
     size_t textBoxIndex = 0;
     std::wstring codeLangDisplay;
+    std::wstring mathLatex;
     std::shared_ptr<MathBox> mathBox;
+    bool mathBuilt = true;
     size_t mindmapIndex = 0;
     MindmapDoc mindmap;
+    bool mindmapLayoutsBuilt = true;
     std::unordered_map<uint32_t, ComPtr<IDWriteTextLayout>> mindmapNodeLayouts;
     std::unordered_map<uint32_t, MindmapSizeF> mindmapNodeSizes;
     std::unordered_map<uint32_t, MindmapSizeF> mindmapNodeTextSizes;
@@ -2596,6 +2599,7 @@ struct PreparedBlock {
     std::unordered_map<uint32_t, float> mindmapNodePadY;
     size_t flowchartIndex = 0;
     FlowGraph flowchart;
+    bool flowchartLayoutsBuilt = true;
     std::vector<ComPtr<IDWriteTextLayout>> flowNodeLayouts;
     std::vector<FlowSizeF> flowNodeSizes;
     std::vector<FlowSizeF> flowNodeTextSizes;
@@ -2603,6 +2607,7 @@ struct PreparedBlock {
     std::vector<FlowSizeF> flowEdgeLabelSizes;
     std::vector<FlowSizeF> flowEdgeLabelTextSizes;
     int tableCols = 0;
+    bool tableWidthsExact = true;
     std::vector<float> tableColIdeal;
     std::vector<float> tableColMin;
     std::vector<PreparedTableRow> tableRows;
@@ -4032,16 +4037,18 @@ struct MarkdownPreview::Impl {
         return buildRichTextLayoutInto(tb, tb.spanStyles, tb.inlineObjects);
     }
 
+    static constexpr size_t kLargeDocBlockThreshold = 160u;
+
     void scheduleLayoutEviction() {
-        if (printMode || preparedBlocks.size() <= 250u || !hwnd || !IsWindow(hwnd)) return;
+        if (printMode || preparedBlocks.size() <= kLargeDocBlockThreshold || !hwnd || !IsWindow(hwnd)) return;
         if (smoothActive || selecting || panningMindmap || interactiveResize || backfillPending) return;
         SetTimer(hwnd, kLayoutEvictTimerId, 1500, nullptr);
     }
 
-    // Perf: for large docs (>250 blocks), drops offscreen TextLayouts and pill path geometries outside
+    // Perf: for large docs (>160 blocks), drops offscreen TextLayouts and pill path geometries outside
     // [-6*vh, +8*vh] on a 1500 ms idle-scroll debounce timer; rebuilt lazily using cached code tokens.
     void evictOffscreenLayouts() {
-        if (printMode || preparedBlocks.size() <= 250u) return;
+        if (printMode || preparedBlocks.size() <= kLargeDocBlockThreshold) return;
         if (smoothActive || selecting || panningMindmap || interactiveResize || backfillPending) return;
         const float vh = static_cast<float>(std::max(1, viewHeightPx));
         const float keepTop = scrollYPx - 6.0f * vh;
@@ -4120,7 +4127,8 @@ struct MarkdownPreview::Impl {
         bool sameRowNext,
         bool isTableRowEnd,
         MathBoxCache* mathCache = nullptr,
-        bool largeDoc = false) {
+        bool largeDoc = false,
+        size_t* atomicPillBudget = nullptr) {
 
         LaidOutTextBox box{};
         box.minLineHeight = lineSpacingPx;
@@ -4201,10 +4209,12 @@ struct MarkdownPreview::Impl {
                 }
             }
 
-            const bool canTryAtomicPill = r.code && codeFmt && dwriteFactory &&
+            const bool hasPillBudget = !atomicPillBudget || (*atomicPillBudget > 0u);
+            const bool canTryAtomicPill = r.code && codeFmt && dwriteFactory && hasPillBudget &&
                 r.text.size() <= maxAtomicChars && r.text.find(L'\n') == std::wstring::npos;
 
             if (canTryAtomicPill) {
+                if (atomicPillBudget) --(*atomicPillBudget);
                 ComPtr<IDWriteTextLayout> innerLayout;
                 const HRESULT hr = dwriteFactory->CreateTextLayout(
                     r.text.c_str(),
@@ -4280,13 +4290,23 @@ struct MarkdownPreview::Impl {
 
         box.hasTallInlineMath = hasTallInlineMath;
         box.explicitLineCount = countExplicitLines(box.displayText);
-        if (dwriteFactory) {
-            buildRichTextLayoutInto(box, spanStyles, inlineObjects);
-        }
         if (largeDoc && !printMode) {
+            // Defer DirectWrite TextLayout creation for large documents until the block enters
+            // the visible viewport window or incremental background backfill processes it.
+            size_t weightedChars = 0;
+            for (wchar_t ch : box.displayText) {
+                weightedChars += (ch >= 0x2E80) ? 2u : 1u;
+            }
+            const size_t charsPerLine = isTableCell ? 22u : 72u;
+            const size_t estWrapped = std::max<size_t>(
+                std::max<size_t>(1u, box.explicitLineCount),
+                (weightedChars + charsPerLine - 1u) / charsPerLine);
+            box.height = std::max(box.minLineHeight, box.minLineHeight * static_cast<float>(estWrapped));
             box.canEvict = true;
             box.spanStyles = std::move(spanStyles);
             box.inlineObjects = std::move(inlineObjects);
+        } else if (dwriteFactory) {
+            buildRichTextLayoutInto(box, spanStyles, inlineObjects);
         }
 
         const size_t idx = textBoxes.size();
@@ -4298,6 +4318,81 @@ struct MarkdownPreview::Impl {
         float minW = 48.0f;
         float idealW = 64.0f;
     };
+
+    static CellWidthMetrics estimateCellWidthsFast(std::wstring_view text, float fontPx, float scale) {
+        CellWidthMetrics out{44.0f * scale, 56.0f * scale};
+        if (text.empty()) return out;
+        float curLineW = 0.0f;
+        float maxLineW = 0.0f;
+        float curTokW = 0.0f;
+        float maxTokW = 44.0f * scale;
+        for (wchar_t ch : text) {
+            if (ch == L'\n') {
+                maxLineW = std::max(maxLineW, curLineW);
+                maxTokW = std::max(maxTokW, std::min(curTokW, 110.0f * scale));
+                curLineW = 0.0f;
+                curTokW = 0.0f;
+                continue;
+            }
+            const float cw = (ch >= 0x2E80) ? (fontPx * 1.0f) : (fontPx * 0.56f);
+            curLineW += cw;
+            if (ch == L' ' || ch == L'\t' || ch >= 0x3000) {
+                maxTokW = std::max(maxTokW, std::min(curTokW, 110.0f * scale));
+                curTokW = 0.0f;
+            } else {
+                curTokW += cw;
+            }
+        }
+        maxLineW = std::max(maxLineW, curLineW);
+        maxTokW = std::max(maxTokW, std::min(curTokW, 110.0f * scale));
+        out.minW = std::clamp(maxTokW, 44.0f * scale, 120.0f * scale);
+        out.idealW = std::max(out.minW, maxLineW);
+        return out;
+    }
+
+    void ensurePreparedBlockBuilt(PreparedBlock& b, float baseFontPx, float s) {
+        switch (b.kind) {
+        case BlockKind::MathBlock:
+            if (!b.mathBuilt) {
+                b.mathBox = getOrLayoutMath(b.mathLatex, baseFontPx * 1.18f, true, s, nullptr);
+                if (b.textBoxIndex < textBoxes.size()) {
+                    textBoxes[b.textBoxIndex].minLineHeight = b.mathBox
+                        ? b.mathBox->height()
+                        : std::ceil(baseFontPx * 1.72f);
+                }
+                b.mathBuilt = true;
+            }
+            break;
+        case BlockKind::MindmapBlock:
+            if (!b.mindmapLayoutsBuilt) {
+                prepareMindmapNodeLayouts(b, baseFontPx, s);
+                b.mindmapLayoutsBuilt = true;
+                if (b.mindmapIndex < mindmapStates.size()) {
+                    auto& st = mindmapStates[b.mindmapIndex];
+                    for (auto it = st.collapsedIds.begin(); it != st.collapsedIds.end();) {
+                        if (b.mindmapNodeSizes.find(*it) == b.mindmapNodeSizes.end()) {
+                            it = st.collapsedIds.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    st.layoutDirty = true;
+                }
+            }
+            break;
+        case BlockKind::FlowchartBlock:
+            if (!b.flowchartLayoutsBuilt) {
+                prepareFlowchartLayouts(b, baseFontPx, s);
+                b.flowchartLayoutsBuilt = true;
+                if (b.flowchartIndex < flowchartStates.size()) {
+                    flowchartStates[b.flowchartIndex].layoutDirty = true;
+                }
+            }
+            break;
+        default:
+            break;
+        }
+    }
 
     // Estimates table cell minimum (longest unbreakable token) and ideal (single-line) widths in px.
     CellWidthMetrics measureCellWidths(
@@ -4598,7 +4693,7 @@ struct MarkdownPreview::Impl {
         if (!initFactories()) return;
 
         const int dpi = currentDpi();
-        const bool largeDoc = parsed.blocks.size() > 250u;
+        const bool largeDoc = !printMode && parsed.blocks.size() > kLargeDocBlockThreshold;
         const uint64_t nextStyleKey = computeBlocksStyleKey(dpi, largeDoc);
         const bool canReuseOld = !printMode && !preparedBlocks.empty() && builtBlocksStyleKey == nextStyleKey;
 
@@ -4669,6 +4764,8 @@ struct MarkdownPreview::Impl {
 
         preparedBlocks.reserve(parsed.blocks.size());
         MathBoxCache mathBoxCache;
+        size_t atomicPillBudget = largeDoc ? 96u : 0u;
+        size_t* atomicPillBudgetPtr = largeDoc ? &atomicPillBudget : nullptr;
         size_t mindmapCount = 0;
         size_t flowchartCount = 0;
 
@@ -4813,7 +4910,8 @@ struct MarkdownPreview::Impl {
 
                 pb.textBoxIndex = buildRichTextBox(
                     b.runs, hFont, hLine, hBase, hPillH, hPillR, hFont * 0.85f, s,
-                    hColor, true, false, DWRITE_TEXT_ALIGNMENT_LEADING, false, false, false, &mathBoxCache, largeDoc);
+                    hColor, true, false, DWRITE_TEXT_ALIGNMENT_LEADING, false, false, false,
+                    &mathBoxCache, largeDoc, atomicPillBudgetPtr);
                 break;
             }
             case BlockKind::Paragraph: {
@@ -4824,7 +4922,8 @@ struct MarkdownPreview::Impl {
                 pb.textBoxIndex = buildRichTextBox(
                     b.runs, baseFontPx, bodyLineSpacing, bodyLineBaseline,
                     unifiedPillHeight, unifiedPillRadius, unifiedCodeFontPx, s,
-                    pColor, false, false, DWRITE_TEXT_ALIGNMENT_LEADING, false, false, false, &mathBoxCache, largeDoc);
+                    pColor, false, false, DWRITE_TEXT_ALIGNMENT_LEADING, false, false, false,
+                    &mathBoxCache, largeDoc, atomicPillBudgetPtr);
                 break;
             }
             case BlockKind::CodeBlock: {
@@ -4845,22 +4944,29 @@ struct MarkdownPreview::Impl {
                 box.fmtLineBaselinePx = codeBase;
 
                 const std::string normLang = normalizeCodeLang(b.codeLangUtf8);
-                if (dwriteFactory) {
-                    buildCodeBlockLayoutInto(box, b.codeUtf8, normLang);
-                }
                 if (largeDoc && !printMode) {
                     box.canEvict = true;
                     box.codeLangNorm = normLang;
+                    box.height = std::max(codeLine, codeLine * static_cast<float>(std::max<size_t>(1u, box.explicitLineCount)));
+                } else if (dwriteFactory) {
+                    buildCodeBlockLayoutInto(box, b.codeUtf8, normLang);
                 }
                 pb.textBoxIndex = textBoxes.size();
                 textBoxes.push_back(std::move(box));
                 break;
             }
             case BlockKind::MathBlock: {
-                pb.mathBox = getOrLayoutMath(b.mathLatex, baseFontPx * 1.18f, true, s, &mathBoxCache);
+                pb.mathLatex = b.mathLatex;
+                if (largeDoc && !printMode) {
+                    pb.mathBuilt = false;
+                } else {
+                    pb.mathBox = getOrLayoutMath(b.mathLatex, baseFontPx * 1.18f, true, s, &mathBoxCache);
+                    pb.mathBuilt = true;
+                }
 
                 LaidOutTextBox box{};
-                box.minLineHeight = pb.mathBox ? pb.mathBox->height() : bodyLineSpacing;
+                box.minLineHeight = pb.mathBox ? pb.mathBox->height() : (bodyLineSpacing * 2.0f);
+                box.height = box.minLineHeight;
                 box.defaultColor = toD2dColor(palette.onSurface);
                 box.displayText = L"$$\n" + b.mathLatex + L"\n$$";
                 box.isMathBlock = true;
@@ -4873,7 +4979,12 @@ struct MarkdownPreview::Impl {
                 pb.mindmapIndex = mmIdx;
                 pb.mindmap = b.mindmap;
 
-                prepareMindmapNodeLayouts(pb, baseFontPx, s);
+                if (largeDoc && !printMode) {
+                    pb.mindmapLayoutsBuilt = false;
+                } else {
+                    prepareMindmapNodeLayouts(pb, baseFontPx, s);
+                    pb.mindmapLayoutsBuilt = true;
+                }
 
                 MindmapRuntimeState st{};
                 if (mmIdx < oldMindmapStates.size() && !oldMmUsed[mmIdx]) {
@@ -4887,11 +4998,13 @@ struct MarkdownPreview::Impl {
                     st.activeNodeId = 0;
                 }
                 st.lastRootText = pb.mindmap.root.text;
-                for (auto it = st.collapsedIds.begin(); it != st.collapsedIds.end();) {
-                    if (pb.mindmapNodeSizes.find(*it) == pb.mindmapNodeSizes.end()) {
-                        it = st.collapsedIds.erase(it);
-                    } else {
-                        ++it;
+                if (pb.mindmapLayoutsBuilt) {
+                    for (auto it = st.collapsedIds.begin(); it != st.collapsedIds.end();) {
+                        if (pb.mindmapNodeSizes.find(*it) == pb.mindmapNodeSizes.end()) {
+                            it = st.collapsedIds.erase(it);
+                        } else {
+                            ++it;
+                        }
                     }
                 }
                 st.layoutDirty = true;
@@ -4918,7 +5031,12 @@ struct MarkdownPreview::Impl {
                 pb.flowchartIndex = fcIdx;
                 pb.flowchart = b.flowchart;
 
-                prepareFlowchartLayouts(pb, baseFontPx, s);
+                if (largeDoc && !printMode) {
+                    pb.flowchartLayoutsBuilt = false;
+                } else {
+                    prepareFlowchartLayouts(pb, baseFontPx, s);
+                    pb.flowchartLayoutsBuilt = true;
+                }
 
                 FlowchartRuntimeState st{};
                 if (fcIdx < oldFlowchartStates.size() && !oldFlowUsed[fcIdx]) {
@@ -4962,6 +5080,7 @@ struct MarkdownPreview::Impl {
                 const float cellPadX = std::round(12.0f * s);
                 pb.tableColIdeal.assign(static_cast<size_t>(cols), 64.0f * s);
                 pb.tableColMin.assign(static_cast<size_t>(cols), 52.0f * s);
+                pb.tableWidthsExact = !(largeDoc && !printMode);
 
                 for (const auto& row : b.tableRows) {
                     PreparedTableRow pr{};
@@ -4972,13 +5091,6 @@ struct MarkdownPreview::Impl {
                     for (int c = 0; c < cols; ++c) {
                         const bool hasCell = c < static_cast<int>(row.cells.size());
                         const auto& cell = hasCell ? row.cells[static_cast<size_t>(c)] : TableCellAst{};
-                        if (hasCell) {
-                            const auto m = measureCellWidths(cell, baseFontPx, unifiedCodeFontPx, s, &mathBoxCache);
-                            pb.tableColIdeal[static_cast<size_t>(c)] =
-                                std::max(pb.tableColIdeal[static_cast<size_t>(c)], m.idealW + cellPadX * 2.0f);
-                            pb.tableColMin[static_cast<size_t>(c)] =
-                                std::max(pb.tableColMin[static_cast<size_t>(c)], m.minW + cellPadX * 2.0f);
-                        }
 
                         DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING;
                         if (cell.align == MD_ALIGN_CENTER) align = DWRITE_TEXT_ALIGNMENT_CENTER;
@@ -4995,7 +5107,17 @@ struct MarkdownPreview::Impl {
                             c + 1 < cols,
                             c + 1 == cols,
                             &mathBoxCache,
-                            largeDoc);
+                            largeDoc,
+                            atomicPillBudgetPtr);
+                        if (hasCell) {
+                            const auto m = pb.tableWidthsExact
+                                ? measureCellWidths(cell, baseFontPx, unifiedCodeFontPx, s, &mathBoxCache)
+                                : estimateCellWidthsFast(textBoxes[tbIdx].displayText, baseFontPx, s);
+                            pb.tableColIdeal[static_cast<size_t>(c)] =
+                                std::max(pb.tableColIdeal[static_cast<size_t>(c)], m.idealW + cellPadX * 2.0f);
+                            pb.tableColMin[static_cast<size_t>(c)] =
+                                std::max(pb.tableColMin[static_cast<size_t>(c)], m.minW + cellPadX * 2.0f);
+                        }
                         pr.cellBoxIndices.push_back(tbIdx);
                     }
                     pb.tableRows.push_back(std::move(pr));
@@ -5694,6 +5816,32 @@ struct MarkdownPreview::Impl {
         const float cellPadX = std::round(11.0f * s);
         const float cellPadY = std::round(7.0f * s);
 
+        if (!b.tableWidthsExact) {
+            const float measurePadX = std::round(12.0f * s);
+            b.tableColIdeal.assign(static_cast<size_t>(cols), 64.0f * s);
+            for (const auto& row : b.tableRows) {
+                for (int c = 0; c < cols && c < static_cast<int>(row.cellBoxIndices.size()); ++c) {
+                    auto& tb = textBoxes[row.cellBoxIndices[static_cast<size_t>(c)]];
+                    if (tb.displayText.empty()) continue;
+                    if (!tb.layout && tb.canEvict) {
+                        ensureTextBoxLayout(tb);
+                    }
+                    if (tb.layout) {
+                        tb.layout->SetMaxWidth(20000.0f);
+                        DWRITE_TEXT_METRICS tm{};
+                        if (SUCCEEDED(tb.layout->GetMetrics(&tm))) {
+                            const float ideal = std::max(b.tableColMin[static_cast<size_t>(c)] - measurePadX * 2.0f,
+                                tm.widthIncludingTrailingWhitespace);
+                            b.tableColIdeal[static_cast<size_t>(c)] =
+                                std::max(b.tableColIdeal[static_cast<size_t>(c)], ideal + measurePadX * 2.0f);
+                        }
+                        tb.lastMaxWidth = -1.0f;
+                    }
+                }
+            }
+            b.tableWidthsExact = true;
+        }
+
         std::vector<float> colW(static_cast<size_t>(cols), blockW / cols);
         float sumIdeal = 0.0f;
         float sumMin = 0.0f;
@@ -5840,12 +5988,27 @@ struct MarkdownPreview::Impl {
     }
 
     // Stage 2 layout: positions PreparedBlocks into flat document-space VisualItems for (widthPx, heightPx)
-    // without re-parsing Markdown. When interactiveMode is active on documents >40 blocks, lays out only
-    // the viewport-anchored window with DirectWrite/table solver and estimates offscreen blocks in O(1).
+    // without re-parsing Markdown. Uses viewport-priority incremental layout both during interactive
+    // resize (>40 blocks) and on initial/full reflow of large documents (>160 blocks), scheduling
+    // time-sliced background backfill so opening or scrolling large files never freezes the UI thread.
     void reflowForWidth(int widthPx, int heightPx) {
-        const bool useIncremental = interactiveResize && !printMode && !blocksDirty &&
-            builtDpi == currentDpi() && preparedBlocks.size() > 40u;
-        reflowForWidthImpl(widthPx, heightPx, useIncremental, useIncremental && resizeAnchor.valid);
+        if (blocksDirty || builtDpi != currentDpi()) {
+            rebuildBlocks();
+        }
+        const bool largeIncremental = !printMode && preparedBlocks.size() > kLargeDocBlockThreshold;
+        const bool useIncremental = (interactiveResize && !printMode && preparedBlocks.size() > 40u) || largeIncremental;
+        reflowForWidthImpl(widthPx, heightPx, useIncremental, interactiveResize && resizeAnchor.valid);
+        if (largeIncremental && !interactiveResize && partialVisualsActive) {
+            backfillPending = true;
+            backfillNextBlock = 0;
+            backfillWidthPx = layoutWidthPx;
+            backfillHeightPx = viewHeightPx;
+            if (frameWakeCallback) {
+                frameWakeCallback();
+            } else if (hwnd && IsWindow(hwnd)) {
+                SetTimer(hwnd, kBackfillTimerId, 1, nullptr);
+            }
+        }
     }
 
     void reflowForWidthImpl(int widthPx, int heightPx, bool interactiveMode, bool preserveAnchor) {
@@ -5924,6 +6087,16 @@ struct MarkdownPreview::Impl {
                     }
                 } else if (pb.cachedBlockHeight > 0.0f) {
                     estHeights[i] = pb.cachedBlockHeight;
+                } else if ((pb.kind == BlockKind::Heading || pb.kind == BlockKind::Paragraph ||
+                            pb.kind == BlockKind::CodeBlock) && pb.textBoxIndex < textBoxes.size() &&
+                           textBoxes[pb.textBoxIndex].height > 0.0f) {
+                    estHeights[i] = textBoxes[pb.textBoxIndex].height;
+                } else if (pb.kind == BlockKind::Table && !pb.tableRows.empty()) {
+                    estHeights[i] = static_cast<float>(pb.tableRows.size()) * (bodyLineSpacing + std::round(14.0f * s));
+                } else if (pb.kind == BlockKind::MindmapBlock || pb.kind == BlockKind::FlowchartBlock) {
+                    estHeights[i] = std::round(280.0f * s);
+                } else if (pb.kind == BlockKind::MathBlock) {
+                    estHeights[i] = bodyLineSpacing * 2.2f;
                 }
             }
             const size_t anchorIdx = activeAnchor.valid
@@ -5958,7 +6131,7 @@ struct MarkdownPreview::Impl {
         float y = padTop;
         std::vector<ScrollAnchor> rawAnchors;
         if (!printMode) {
-            rawAnchors.reserve((exactEnd - exactStart) * 2u + 4u);
+            rawAnchors.reserve(preparedBlocks.size() * 2u + 4u);
         }
         auto pushAnchor = [&](int docLine, float blockY) {
             if (printMode) return;
@@ -6195,7 +6368,7 @@ struct MarkdownPreview::Impl {
                         } else {
                             textH = estimateScaledBlockHeight(b.lastExactWidth, b.lastExactContentH, blockW, tb.minLineHeight);
                         }
-                    } else if (tb.hasMeasuredOnce) {
+                    } else if (tb.height > 0.0f) {
                         textH = tb.height;
                     }
                     b.reflowStale = true;
@@ -6216,10 +6389,8 @@ struct MarkdownPreview::Impl {
                 } else {
                     y += isLastInInnerQuote ? std::round(2.0f * s) : std::round(9.0f * s);
                 }
-                if (inExact) {
-                    pushAnchor(b.sourceStartLine, blockSpanTopY);
-                    pushAnchor(endAnchorLine, std::max(blockSpanTopY, blockSpanBotY));
-                }
+                pushAnchor(b.sourceStartLine, blockSpanTopY);
+                pushAnchor(endAnchorLine, std::max(blockSpanTopY, blockSpanBotY));
                 break;
             }
 
@@ -6252,17 +6423,15 @@ struct MarkdownPreview::Impl {
                         } else {
                             textH = estimateScaledBlockHeight(b.lastExactWidth, b.lastExactContentH, blockW, tb.minLineHeight);
                         }
-                    } else if (tb.hasMeasuredOnce) {
+                    } else if (tb.height > 0.0f) {
                         textH = tb.height;
                     }
                     b.reflowStale = true;
                 }
                 blockSpanTopY = openedCalloutHeader ? calloutTopY : textTopY;
                 blockSpanBotY = std::max(blockSpanTopY, textTopY + textH);
-                if (inExact) {
-                    pushAnchor(b.sourceStartLine, blockSpanTopY);
-                    pushAnchor(endAnchorLine, blockSpanBotY);
-                }
+                pushAnchor(b.sourceStartLine, blockSpanTopY);
+                pushAnchor(endAnchorLine, blockSpanBotY);
                 const float afterGap = isLastInInnerQuote
                     ? 0.0f
                     : std::round((b.listDepth > 0 ? 6.0f : (!openQuotes.empty() ? 8.0f : 10.0f)) * s);
@@ -6302,7 +6471,7 @@ struct MarkdownPreview::Impl {
                         } else {
                             textH = estimateScaledBlockHeight(b.lastExactWidth, b.lastExactContentH, codeInnerW, tb.minLineHeight);
                         }
-                    } else if (tb.hasMeasuredOnce) {
+                    } else if (tb.height > 0.0f) {
                         textH = tb.height;
                     }
                     b.reflowStale = true;
@@ -6339,13 +6508,11 @@ struct MarkdownPreview::Impl {
 
                 blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
                 blockSpanBotY = std::max(blockSpanTopY, y + cardH);
-                if (inExact) {
-                    pushAnchor(b.sourceStartLine, blockSpanTopY);
-                    if (b.codeBodyStartLine > b.sourceStartLine && b.codeBodyStartLine < endAnchorLine) {
-                        pushAnchor(b.codeBodyStartLine, std::max(blockSpanTopY, tb.y));
-                    }
-                    pushAnchor(endAnchorLine, blockSpanBotY);
+                pushAnchor(b.sourceStartLine, blockSpanTopY);
+                if (inExact && b.codeBodyStartLine > b.sourceStartLine && b.codeBodyStartLine < endAnchorLine) {
+                    pushAnchor(b.codeBodyStartLine, std::max(blockSpanTopY, tb.y));
                 }
+                pushAnchor(endAnchorLine, blockSpanBotY);
 
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
@@ -6355,54 +6522,62 @@ struct MarkdownPreview::Impl {
                 const float padX = std::round(8.0f * s);
                 const float padY = std::round(8.0f * s);
                 const float innerW = std::max(60.0f * s, blockW - padX * 2.0f);
-                const float rawW = b.mathBox ? std::max(1.0f, b.mathBox->width) : 1.0f;
-                const float rawH = b.mathBox ? b.mathBox->height() : bodyLineSpacing;
-                const float rawA = b.mathBox ? b.mathBox->ascent : bodyLineBaseline;
-                const float mathScale = (rawW > innerW) ? std::max(0.45f, innerW / rawW) : 1.0f;
-                const float scaledW = rawW * mathScale;
-                const float actualH = rawH * mathScale;
-                const float cardH = std::max(bodyLineSpacing + padY * 2.0f, actualH + padY * 2.0f);
-
                 if (inExact) {
-                    emitListMarker(b, markerAnchorX, y + padY, bodyLineBaseline, bodyLineSpacing);
+                    ensurePreparedBlockBuilt(b, baseFontPx, s);
+                }
+                float cardH = std::max(bodyLineSpacing + padY * 2.0f, bodyLineSpacing * 2.0f + padY * 2.0f);
+                if (inExact || b.mathBuilt) {
+                    const float rawW = b.mathBox ? std::max(1.0f, b.mathBox->width) : 1.0f;
+                    const float rawH = b.mathBox ? b.mathBox->height() : bodyLineSpacing;
+                    const float rawA = b.mathBox ? b.mathBox->ascent : bodyLineBaseline;
+                    const float mathScale = (rawW > innerW) ? std::max(0.45f, innerW / rawW) : 1.0f;
+                    const float scaledW = rawW * mathScale;
+                    const float actualH = rawH * mathScale;
+                    cardH = std::max(bodyLineSpacing + padY * 2.0f, actualH + padY * 2.0f);
 
-                    VisualItem card{};
-                    card.kind = VisualItem::Kind::MathBlockCard;
-                    card.rect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
-                    card.radius = std::round(6.0f * s);
-                    card.textBoxIndex = b.textBoxIndex;
-                    card.blockIndex = i;
-                    card.mathBox = b.mathBox;
-                    card.mathScale = mathScale;
-                    card.mathOriginX = (scaledW > innerW)
-                        ? (blockLeft + padX)
-                        : (blockLeft + padX + (innerW - scaledW) * 0.5f);
-                    card.mathBaselineY = y + (cardH - actualH) * 0.5f + rawA * mathScale;
-                    visuals.push_back(std::move(card));
+                    if (inExact) {
+                        emitListMarker(b, markerAnchorX, y + padY, bodyLineBaseline, bodyLineSpacing);
 
-                    auto& tb = textBoxes[b.textBoxIndex];
-                    tb.x = card.rect.left;
-                    tb.y = card.rect.top;
-                    tb.width = blockW;
-                    tb.height = cardH;
-                    tb.hasHitRect = true;
-                    tb.hitRect = card.rect;
-                    b.lastExactWidth = blockW;
-                    b.lastExactContentH = cardH;
-                    b.lastExactMinH = cardH;
-                    b.didWrapAtExactWidth = false;
-                    b.unwrappedBlockWidth = rawW + padX * 2.0f;
-                    b.reflowStale = false;
+                        VisualItem card{};
+                        card.kind = VisualItem::Kind::MathBlockCard;
+                        card.rect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
+                        card.radius = std::round(6.0f * s);
+                        card.textBoxIndex = b.textBoxIndex;
+                        card.blockIndex = i;
+                        card.mathBox = b.mathBox;
+                        card.mathScale = mathScale;
+                        card.mathOriginX = (scaledW > innerW)
+                            ? (blockLeft + padX)
+                            : (blockLeft + padX + (innerW - scaledW) * 0.5f);
+                        card.mathBaselineY = y + (cardH - actualH) * 0.5f + rawA * mathScale;
+                        visuals.push_back(std::move(card));
+
+                        auto& tb = textBoxes[b.textBoxIndex];
+                        tb.x = card.rect.left;
+                        tb.y = card.rect.top;
+                        tb.width = blockW;
+                        tb.height = cardH;
+                        tb.hasHitRect = true;
+                        tb.hitRect = card.rect;
+                        b.lastExactWidth = blockW;
+                        b.lastExactContentH = cardH;
+                        b.lastExactMinH = cardH;
+                        b.didWrapAtExactWidth = false;
+                        b.unwrappedBlockWidth = rawW + padX * 2.0f;
+                        b.reflowStale = false;
+                    } else {
+                        b.reflowStale = true;
+                    }
                 } else {
+                    if (b.lastExactContentH > 0.0f) cardH = b.lastExactContentH;
+                    else if (b.cachedBlockHeight > 0.0f) cardH = b.cachedBlockHeight;
                     b.reflowStale = true;
                 }
 
                 blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
                 blockSpanBotY = std::max(blockSpanTopY, y + cardH);
-                if (inExact) {
-                    pushAnchor(b.sourceStartLine, blockSpanTopY);
-                    pushAnchor(endAnchorLine, blockSpanBotY);
-                }
+                pushAnchor(b.sourceStartLine, blockSpanTopY);
+                pushAnchor(endAnchorLine, blockSpanBotY);
 
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(8.0f * s));
                 break;
@@ -6412,16 +6587,20 @@ struct MarkdownPreview::Impl {
                 if (b.mindmapIndex >= mindmapStates.size()) break;
                 auto& st = mindmapStates[b.mindmapIndex];
                 st.blockIndex = i;
-                ensureMindmapLayout(b, st, s);
-
-                const float cardRadius = currentContainerRadius();
-                const float btnPad = std::round(apple::kCodeHeaderPadDp * s);
                 const float hdrH = std::round(34.0f * s);
-                const float natH = st.layout.height() + 56.0f * s;
-                const float canvasH = std::clamp(std::round(natH), std::round(240.0f * s), std::round(440.0f * s));
-                const float cardH = hdrH + canvasH;
+                float cardH = (b.lastExactContentH > 0.0f)
+                    ? b.lastExactContentH
+                    : (b.cachedBlockHeight > 0.0f ? b.cachedBlockHeight : (hdrH + std::round(280.0f * s)));
 
                 if (inExact) {
+                    ensurePreparedBlockBuilt(b, baseFontPx, s);
+                    ensureMindmapLayout(b, st, s);
+                    const float cardRadius = currentContainerRadius();
+                    const float btnPad = std::round(apple::kCodeHeaderPadDp * s);
+                    const float natH = st.layout.height() + 56.0f * s;
+                    const float canvasH = std::clamp(std::round(natH), std::round(240.0f * s), std::round(440.0f * s));
+                    cardH = hdrH + canvasH;
+
                     emitListMarker(b, markerAnchorX, y + std::round(6.0f * s), bodyLineBaseline, bodyLineSpacing);
 
                     st.cardRect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
@@ -6483,10 +6662,8 @@ struct MarkdownPreview::Impl {
 
                 blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
                 blockSpanBotY = std::max(blockSpanTopY, y + cardH);
-                if (inExact) {
-                    pushAnchor(b.sourceStartLine, blockSpanTopY);
-                    pushAnchor(endAnchorLine, blockSpanBotY);
-                }
+                pushAnchor(b.sourceStartLine, blockSpanTopY);
+                pushAnchor(endAnchorLine, blockSpanBotY);
 
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
@@ -6496,16 +6673,20 @@ struct MarkdownPreview::Impl {
                 if (b.flowchartIndex >= flowchartStates.size()) break;
                 auto& st = flowchartStates[b.flowchartIndex];
                 st.blockIndex = i;
-                ensureFlowchartLayout(b, st, s);
-
-                const float cardRadius = currentContainerRadius();
-                const float btnPad = std::round(apple::kCodeHeaderPadDp * s);
                 const float hdrH = std::round(34.0f * s);
-                const float natH = st.layout.height() + 56.0f * s;
-                const float canvasH = std::clamp(std::round(natH), std::round(210.0f * s), std::round(440.0f * s));
-                const float cardH = hdrH + canvasH;
+                float cardH = (b.lastExactContentH > 0.0f)
+                    ? b.lastExactContentH
+                    : (b.cachedBlockHeight > 0.0f ? b.cachedBlockHeight : (hdrH + std::round(260.0f * s)));
 
                 if (inExact) {
+                    ensurePreparedBlockBuilt(b, baseFontPx, s);
+                    ensureFlowchartLayout(b, st, s);
+                    const float cardRadius = currentContainerRadius();
+                    const float btnPad = std::round(apple::kCodeHeaderPadDp * s);
+                    const float natH = st.layout.height() + 56.0f * s;
+                    const float canvasH = std::clamp(std::round(natH), std::round(210.0f * s), std::round(440.0f * s));
+                    cardH = hdrH + canvasH;
+
                     emitListMarker(b, markerAnchorX, y + std::round(6.0f * s), bodyLineBaseline, bodyLineSpacing);
 
                     st.cardRect = makeRectF(blockLeft, y, blockLeft + blockW, y + cardH);
@@ -6564,10 +6745,8 @@ struct MarkdownPreview::Impl {
 
                 blockSpanTopY = openedCalloutHeader ? calloutTopY : y;
                 blockSpanBotY = std::max(blockSpanTopY, y + cardH);
-                if (inExact) {
-                    pushAnchor(b.sourceStartLine, blockSpanTopY);
-                    pushAnchor(endAnchorLine, blockSpanBotY);
-                }
+                pushAnchor(b.sourceStartLine, blockSpanTopY);
+                pushAnchor(endAnchorLine, blockSpanBotY);
 
                 y += cardH + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 break;
@@ -6590,10 +6769,8 @@ struct MarkdownPreview::Impl {
                 b.lastExactMinH = b.lastExactContentH;
                 b.didWrapAtExactWidth = false;
                 b.reflowStale = !inExact;
-                if (inExact) {
-                    pushAnchor(b.sourceStartLine, blockSpanTopY);
-                    pushAnchor(endAnchorLine, blockSpanBotY);
-                }
+                pushAnchor(b.sourceStartLine, blockSpanTopY);
+                pushAnchor(endAnchorLine, blockSpanBotY);
                 y += isLastInInnerQuote ? std::round(4.0f * s) : std::round(16.0f * s);
                 break;
             }
@@ -6609,10 +6786,8 @@ struct MarkdownPreview::Impl {
                 b.lastExactMinH = b.lastExactContentH;
                 b.didWrapAtExactWidth = false;
                 b.reflowStale = !inExact;
-                if (inExact) {
-                    pushAnchor(b.sourceStartLine, blockSpanTopY);
-                    pushAnchor(endAnchorLine, blockSpanBotY);
-                }
+                pushAnchor(b.sourceStartLine, blockSpanTopY);
+                pushAnchor(endAnchorLine, blockSpanBotY);
                 break;
             }
 
@@ -6639,6 +6814,8 @@ struct MarkdownPreview::Impl {
                     blockSpanTopY = openedCalloutHeader ? calloutTopY : tableTop;
                     blockSpanBotY = std::max(tableTop, ry);
                     b.reflowStale = true;
+                    pushAnchor(b.sourceStartLine, blockSpanTopY);
+                    pushAnchor(endAnchorLine, blockSpanBotY);
                     y = ry + (isLastInInnerQuote ? 0.0f : std::round(10.0f * s));
                 }
                 break;
@@ -6709,6 +6886,7 @@ struct MarkdownPreview::Impl {
         if (visTop < exactWindowTopY - 2.0f || visBot > exactWindowBotY + 2.0f) {
             resizeAnchor = captureCurrentResizeAnchor();
             reflowForWidthImpl(layoutWidthPx, viewHeightPx, true, resizeAnchor.valid);
+            resizeAnchor = {};
         }
     }
 
@@ -6738,7 +6916,7 @@ struct MarkdownPreview::Impl {
         const float bodyLineSpacing = std::ceil(baseFontPx * 1.72f);
         const float containerRadius = std::round(apple::kPreviewCardRadiusDp * s);
         const float padX = std::round(14.0f * s);
-        const bool largeDoc = preparedBlocks.size() > 250u;
+        const bool largeDoc = preparedBlocks.size() > kLargeDocBlockThreshold;
         const float vh = static_cast<float>(std::max(1, viewHeightPx));
         const float keepTop = scrollYPx - 6.0f * vh;
         const float keepBot = scrollYPx + 8.0f * vh;
@@ -6803,6 +6981,55 @@ struct MarkdownPreview::Impl {
                             maybeEvictBox(textBoxes[tbIdx], b.cachedBlockTopY, b.cachedBlockTopY + b.cachedBlockHeight);
                         }
                     }
+                    break;
+                }
+                case BlockKind::MathBlock: {
+                    ensurePreparedBlockBuilt(b, baseFontPx, s);
+                    const float mathPadX = std::round(8.0f * s);
+                    const float mathPadY = std::round(8.0f * s);
+                    const float innerW = std::max(60.0f * s, blockW - mathPadX * 2.0f);
+                    const float rawW = b.mathBox ? std::max(1.0f, b.mathBox->width) : 1.0f;
+                    const float rawH = b.mathBox ? b.mathBox->height() : bodyLineSpacing;
+                    const float mathScale = (rawW > innerW) ? std::max(0.45f, innerW / rawW) : 1.0f;
+                    const float cardH = std::max(bodyLineSpacing + mathPadY * 2.0f, rawH * mathScale + mathPadY * 2.0f);
+                    b.lastExactWidth = blockW;
+                    b.lastExactContentH = cardH;
+                    b.lastExactMinH = cardH;
+                    b.didWrapAtExactWidth = false;
+                    b.unwrappedBlockWidth = rawW + mathPadX * 2.0f;
+                    b.reflowStale = false;
+                    break;
+                }
+                case BlockKind::MindmapBlock: {
+                    ensurePreparedBlockBuilt(b, baseFontPx, s);
+                    if (b.mindmapIndex < mindmapStates.size()) {
+                        auto& st = mindmapStates[b.mindmapIndex];
+                        ensureMindmapLayout(b, st, s);
+                        const float hdrH = std::round(34.0f * s);
+                        const float natH = st.layout.height() + 56.0f * s;
+                        const float canvasH = std::clamp(std::round(natH), std::round(240.0f * s), std::round(440.0f * s));
+                        b.lastExactWidth = blockW;
+                        b.lastExactContentH = hdrH + canvasH;
+                        b.lastExactMinH = hdrH + canvasH;
+                        b.didWrapAtExactWidth = false;
+                    }
+                    b.reflowStale = false;
+                    break;
+                }
+                case BlockKind::FlowchartBlock: {
+                    ensurePreparedBlockBuilt(b, baseFontPx, s);
+                    if (b.flowchartIndex < flowchartStates.size()) {
+                        auto& st = flowchartStates[b.flowchartIndex];
+                        ensureFlowchartLayout(b, st, s);
+                        const float hdrH = std::round(34.0f * s);
+                        const float natH = st.layout.height() + 56.0f * s;
+                        const float canvasH = std::clamp(std::round(natH), std::round(210.0f * s), std::round(440.0f * s));
+                        b.lastExactWidth = blockW;
+                        b.lastExactContentH = hdrH + canvasH;
+                        b.lastExactMinH = hdrH + canvasH;
+                        b.didWrapAtExactWidth = false;
+                    }
+                    b.reflowStale = false;
                     break;
                 }
                 default:
@@ -10937,13 +11164,16 @@ bool MarkdownPreview::hasActiveFrameWork() const {
 
 bool MarkdownPreview::stepFrame(LONGLONG nowQpc) {
     if (!impl_) return false;
+    const bool wasScrolling = impl_->smoothActive;
     if (impl_->smoothActive) {
         impl_->stepSmoothScrollAt(nowQpc, false);
     }
     if (impl_->selecting && std::abs(impl_->selectionEdgeVelocityPxPerSec) > 0.5f) {
         impl_->stepSelectionEdgeScrollAt(nowQpc, false);
     }
-    if (impl_->backfillPending && !impl_->interactiveResize) {
+    // Yield incremental offscreen backfill while actively smooth-scrolling so wheel/trackpad
+    // scroll frames receive 100% of the frame budget; backfill resumes automatically once idle.
+    if (impl_->backfillPending && !impl_->interactiveResize && !wasScrolling && !impl_->smoothActive) {
         impl_->stepBackfill(2.0);
     }
     return hasActiveFrameWork();

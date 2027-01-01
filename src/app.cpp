@@ -44,6 +44,7 @@
 #include "file_assoc.h"
 #include "font_preview_surface.h"
 #include "pixel_dialog.h"
+#include "rail_overlay_visual.h"
 #include "split_drag_overlay.h"
 #include "syntax.h"
 #include <algorithm>
@@ -2397,13 +2398,12 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             hideFontPopover();
             hideTabDropdown(false);
             if (toast_ && IsWindowVisible(toast_)) ShowWindow(toast_, SW_HIDE);
-            if (railOverlay_ && IsWindowVisible(railOverlay_)) ShowWindow(railOverlay_, SW_HIDE);
-            railOverlayShown_ = false;
-            railOverlayRenderKey_.valid = false;
+            hideRailOverlay(true);
             trimMemory(TrimLevel::Minimized);
         } else if (inSizeMove_ && !wasMinimized_ && !inStartupShowWindow_ && !paneRevealPending_) {
             settingsBufClean_ = false;
             windowResizePending_ = true;
+            repositionRailOverlay();
             vsyncClock_.requestActive(kVsyncWindowResize);
             vsyncClock_.requestOneShot();
         } else {
@@ -2479,6 +2479,19 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         return 0;
 
+    case WM_WINDOWPOSCHANGED: {
+        const LRESULT defRes = DefWindowProcW(hwnd, message, wParam, lParam);
+        if (!IsIconic(hwnd) && IsWindowVisible(hwnd) && !paneRevealPending_ && !inStartupShowWindow_) {
+            if (railOverlayShown_) {
+                repositionRailOverlay();
+            }
+            if (toastVisible_) {
+                moveToastOnly();
+            }
+        }
+        return defRes;
+    }
+
     case WM_MOVE: {
         HMONITOR curMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if (curMon != lastVsyncMon_) {
@@ -2489,7 +2502,6 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (toastVisible_) moveToastOnly();
         if (fontPopoverVisible_) repositionFontPopover();
         if (tabDropdownVisible_ || tabDropdownWindowShown_) repositionTabDropdown();
-        moveRailOverlayOnly();
         hideTooltip();
         return 0;
     }
@@ -2501,6 +2513,10 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (splitOverlay_) {
             splitOverlay_->resetFailureState();
         }
+        if (railVisual_) {
+            railVisual_->resetFailureState();
+        }
+        railOverlayRenderKey_.valid = false;
         autoHideMon_ = nullptr;
         ++autoHideQueryGen_;
         const int dpi = px::windowDpi(hwnd);
@@ -3318,7 +3334,16 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                         if (!activeTab || styledWindowTabId_ != activeTab->id ||
                             editorViewportNeedsRestyle(visFirstDoc, visLastDoc,
                                 styledWindowStartLine_, styledWindowEndLine_, totalLines)) {
-                            restyleEditor();
+                            if ((editorSmoothActive_ || inVsyncStep_) && window_) {
+                                // Non-resetting leading-throttle timer: keeps smooth scrolling hitch-free
+                                // while refreshing visible syntax styling every ~45 ms.
+                                if (!restylePending_) {
+                                    restylePending_ = true;
+                                    SetTimer(window_, TIMER_RESTYLE_DEBOUNCE, 45, nullptr);
+                                }
+                            } else {
+                                restyleEditor();
+                            }
                         }
                     }
 
@@ -3498,11 +3523,11 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             POINT pt{};
             bool stillOver = false;
             if (railOverlay_ && railOverlayShown_ && GetCursorPos(&pt)) {
-                RECT wr{};
-                if (GetWindowRect(railOverlay_, &wr)) {
-                    const int lx = pt.x - wr.left;
-                    const int ly = pt.y - wr.top;
-                    stillOver = ptIn(railCurCardRect_, lx, ly) || ptIn(railHitZoneRect_, lx, ly);
+                if (ScreenToClient(railOverlay_, &pt)) {
+                    const int dpi = px::windowDpi(hwnd);
+                    stillOver = ptIn(railCurCardRect_, pt.x, pt.y) ||
+                                ptIn(railHitZoneRect_, pt.x, pt.y) ||
+                                ptIn(railEdgeBridgeRect(dpi), pt.x, pt.y);
                 }
             }
             if (!stillOver && railOverlayPressId_ == 0) {
@@ -3900,6 +3925,10 @@ LRESULT Application::handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         splitInteractiveResizeActive_ = false;
         splitDragRestoreFocus_ = false;
         teardownSplitDragOverlay(true);
+        if (railVisual_) {
+            railVisual_->destroy();
+            railVisual_.reset();
+        }
         if (editor_ && editorSubclassInstalled_ && IsWindow(editor_)) {
             RemoveWindowSubclass(editor_, editorSubclassProc, kEditorPaintSubclassId);
             editorSubclassInstalled_ = false;
@@ -4367,9 +4396,19 @@ bool Application::createControls() {
         viewAnimTarget_ = viewAnimPos_;
     }
 
-    railOverlay_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, railOverlayClass, nullptr,
-        WS_POPUP,
-        0, 0, 1, 1, window_, nullptr, instance_, this);
+    // True WS_CHILD overlay anchored inside window_ so Windows Snap/tiling and DWM transitions
+    // move and clip it atomically with the main window; WS_EX_NOPARENTNOTIFY prevents clicks
+    // from firing WM_PARENTNOTIFY on window_ and collapsing the rail prematurely.
+    railOverlay_ = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY,
+        railOverlayClass,
+        nullptr,
+        WS_CHILD | WS_CLIPSIBLINGS,
+        0, 0, 1, 1,
+        window_,
+        nullptr,
+        instance_,
+        this);
 
     applyEditorTheme();
     const wchar_t* themeName = palette_.dark ? L"DarkMode_Explorer" : L"Explorer";
@@ -4923,13 +4962,14 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
     const int curW = collapsedW + static_cast<int>(std::lround((expandedW - collapsedW) * animT));
     const int curH = collapsedH + static_cast<int>(std::lround((expandedH - collapsedH) * animT));
 
-    if (isBottom) {
-        const int bottomPad = railBottomPadPx(dpi);
-        const int cardBottomClient = std::max(expandedH, H - bottomPad);
-        const int centerXClient = W / 2;
-        railOverlayClientPos_.x = centerXClient - expandedW / 2 - railOverlayShadowL_;
-        railOverlayClientPos_.y = cardBottomClient - expandedH - railOverlayShadowT_;
+    const int bottomPad = railBottomPadPx(dpi);
+    const RailAnchorPlacement anchor = computeRailAnchorPlacement(
+        settings_.railPosition, W, H, th, gap, sidePad, bottomPad,
+        expandedW, expandedH, railOverlayShadowL_, railOverlayShadowT_);
+    railOverlayClientPos_.x = anchor.overlayX;
+    railOverlayClientPos_.y = anchor.overlayY;
 
+    if (isBottom) {
         const int colLeft = railExpandedRect_.left + (expandedW - collapsedW) / 2;
         railCollapsedRect_ = RECT{
             colLeft,
@@ -4958,18 +4998,10 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
         navEditRect_ = RECT{ix0, iy0, ix0 + expandedItemW, iy1};
         navSettingsRect_ = RECT{ix0 + expandedItemW + tileGap, iy0, ix0 + expandedItemW * 2 + tileGap, iy1};
     } else {
-        const int railTopBound = th;
-        const int railBottomBound = std::max(railTopBound + expandedH, H - gap);
-        const int centerYClient = railTopBound + (railBottomBound - railTopBound) / 2;
         const int colTop = railExpandedRect_.top + (expandedH - collapsedH) / 2;
         const int curTop = railExpandedRect_.top + (expandedH - curH) / 2;
 
         if (isLeft) {
-            const int cardLeftClient = sidePad;
-            railOverlayClientPos_.x = cardLeftClient - railOverlayShadowL_;
-            railOverlayClientPos_.y = std::max(railTopBound - railOverlayShadowT_,
-                centerYClient - expandedH / 2 - railOverlayShadowT_);
-
             railCollapsedRect_ = RECT{
                 railExpandedRect_.left,
                 colTop,
@@ -4989,11 +5021,6 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
                 curTop + curH
             };
         } else {
-            const int cardRightClient = std::max(expandedW, W - sidePad);
-            railOverlayClientPos_.x = cardRightClient - expandedW - railOverlayShadowL_;
-            railOverlayClientPos_.y = std::max(railTopBound - railOverlayShadowT_,
-                centerYClient - expandedH / 2 - railOverlayShadowT_);
-
             railCollapsedRect_ = RECT{
                 railExpandedRect_.right - collapsedW,
                 colTop,
@@ -5022,16 +5049,90 @@ void Application::layoutRail(int W, int H, int th, int gap, int dpi) {
     }
 }
 
+RECT Application::railEdgeBridgeRect(int dpi) const {
+    const int sidePad = px::dpiScale(kRailSidePadDp, dpi);
+    const int bottomPad = railBottomPadPx(dpi);
+    if (settings_.railPosition == RailPosition::Bottom) {
+        return RECT{
+            railCurCardRect_.left,
+            railCurCardRect_.bottom,
+            railCurCardRect_.right,
+            std::min(railOverlayH_, static_cast<int>(railCurCardRect_.bottom) + std::max(sidePad, bottomPad))
+        };
+    }
+    if (settings_.railPosition == RailPosition::Left) {
+        return RECT{
+            std::max(0, static_cast<int>(railCurCardRect_.left) - sidePad),
+            railCurCardRect_.top,
+            railCurCardRect_.left,
+            railCurCardRect_.bottom
+        };
+    }
+    return RECT{
+        railCurCardRect_.right,
+        railCurCardRect_.top,
+        std::min(railOverlayW_, static_cast<int>(railCurCardRect_.right) + sidePad),
+        railCurCardRect_.bottom
+    };
+}
+
+void Application::ensureRailOverlayTopmost() {
+    if (!railOverlay_ || !IsWindow(railOverlay_) || !railOverlayShown_) return;
+    SetWindowPos(railOverlay_, HWND_TOP, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+}
+
+void Application::hideRailOverlay(bool releaseSwapChain) {
+    if (railOverlay_ && IsWindow(railOverlay_) && IsWindowVisible(railOverlay_)) {
+        ShowWindow(railOverlay_, SW_HIDE);
+    }
+    if (railVisual_) {
+        if (releaseSwapChain) {
+            railVisual_->releaseSwapChain();
+        } else {
+            railVisual_->hide();
+        }
+    }
+    railOverlayShown_ = false;
+    railOverlayRenderKey_.valid = false;
+}
+
 void Application::moveRailOverlayOnly() {
     if (!railOverlay_ || !window_ || !railOverlayShown_ || IsIconic(window_) ||
         railOverlayW_ <= 0 || railOverlayH_ <= 0) {
         return;
     }
-    POINT screenPt = railOverlayClientPos_;
-    ClientToScreen(window_, &screenPt);
-    railOverlayScreenPos_ = screenPt;
-    SetWindowPos(railOverlay_, nullptr, screenPt.x, screenPt.y, 0, 0,
-        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT clientRc{};
+    if (!GetClientRect(window_, &clientRc) || clientRc.right <= 0 || clientRc.bottom <= 0) {
+        return;
+    }
+
+    RECT curRc{};
+    bool needChildMove = true;
+    if (GetWindowRect(railOverlay_, &curRc)) {
+        MapWindowPoints(HWND_DESKTOP, window_, reinterpret_cast<POINT*>(&curRc), 2);
+        needChildMove = (curRc.left != railOverlayClientPos_.x ||
+                         curRc.top != railOverlayClientPos_.y ||
+                         (curRc.right - curRc.left) != railOverlayW_ ||
+                         (curRc.bottom - curRc.top) != railOverlayH_);
+    }
+    if (needChildMove || !IsWindowVisible(railOverlay_)) {
+        SetWindowPos(railOverlay_, HWND_TOP,
+            railOverlayClientPos_.x, railOverlayClientPos_.y,
+            railOverlayW_, railOverlayH_,
+            SWP_NOACTIVATE | SWP_NOREDRAW | (IsWindowVisible(railOverlay_) ? 0u : SWP_SHOWWINDOW));
+    } else {
+        ensureRailOverlayTopmost();
+    }
+
+    if (railVisual_ && railVisual_->visible) {
+        if (!railVisual_->updatePosition(
+                railOverlayClientPos_.x, railOverlayClientPos_.y,
+                clientRc.right, clientRc.bottom)) {
+            railOverlayRenderKey_.valid = false;
+            renderRailOverlay();
+        }
+    }
 }
 
 Application::RailOverlayRenderKey Application::buildRailOverlayRenderKey(int dpi) const {
@@ -5060,9 +5161,7 @@ Application::RailOverlayRenderKey Application::buildRailOverlayRenderKey(int dpi
 void Application::repositionRailOverlay() {
     if (!railOverlay_ || !window_) return;
     if (!IsWindowVisible(window_) || IsIconic(window_)) {
-        if (IsWindowVisible(railOverlay_)) ShowWindow(railOverlay_, SW_HIDE);
-        railOverlayShown_ = false;
-        railOverlayRenderKey_.valid = false;
+        hideRailOverlay(true);
         return;
     }
     RECT rc{};
@@ -5073,15 +5172,9 @@ void Application::repositionRailOverlay() {
     const int th = topBarHeightPx(dpi);
     layoutRail(rc.right, rc.bottom, th, gap, dpi);
 
-    POINT screenPt = railOverlayClientPos_;
-    ClientToScreen(window_, &screenPt);
-    railOverlayScreenPos_ = screenPt;
-
     if (!railOverlayShown_) {
         railOverlayShown_ = true;
         renderRailOverlay();
-        SetWindowPos(railOverlay_, HWND_TOP, screenPt.x, screenPt.y, railOverlayW_, railOverlayH_,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
         const RailOverlayRenderKey key = buildRailOverlayRenderKey(dpi);
         if (key == railOverlayRenderKey_ && railOverlayShown_) {
@@ -5152,39 +5245,6 @@ void Application::renderRailOverlay() {
     px::clearTransparent(dc, fullRc);
 
     const float expandT = std::clamp(static_cast<float>(railExpandAnimPos_), 0.0f, 1.0f);
-
-    // Win32: Layered popups are click-through where pixel alpha == 0; paint an alpha=1
-    // invisible bridge over the collapse gutter so moving the cursor toward the screen
-    // edge reliably triggers WM_MOUSEMOVE without leaving the overlay.
-    if (expandT < 0.25f) {
-        px::fillSolidAlpha(dc, railHitZoneRect_, palette_.cardBg, 1);
-    } else {
-        const int sidePad = px::dpiScale(kRailSidePadDp, dpi);
-        RECT edgeBridge{};
-        if (settings_.railPosition == RailPosition::Bottom) {
-            edgeBridge = RECT{
-                railCurCardRect_.left,
-                railCurCardRect_.bottom,
-                railCurCardRect_.right,
-                std::min(railOverlayH_, static_cast<int>(railCurCardRect_.bottom) + sidePad)
-            };
-        } else if (settings_.railPosition == RailPosition::Left) {
-            edgeBridge = RECT{
-                std::max(0, static_cast<int>(railCurCardRect_.left) - sidePad),
-                railCurCardRect_.top,
-                railCurCardRect_.left,
-                railCurCardRect_.bottom
-            };
-        } else {
-            edgeBridge = RECT{
-                railCurCardRect_.right,
-                railCurCardRect_.top,
-                std::min(railOverlayW_, static_cast<int>(railCurCardRect_.right) + sidePad),
-                railCurCardRect_.bottom
-            };
-        }
-        px::fillSolidAlpha(dc, edgeBridge, palette_.cardBg, 1);
-    }
 
     const float curW = static_cast<float>(railCurCardRect_.right - railCurCardRect_.left);
     const float curH = static_cast<float>(railCurCardRect_.bottom - railCurCardRect_.top);
@@ -5374,8 +5434,53 @@ void Application::renderRailOverlay() {
         }
     }
 
+    RECT clientRc{};
+    GetClientRect(window_, &clientRc);
+    railOverlayBuf_.finish();
+
+    bool presentedDcomp = false;
+    if (clientRc.right > 0 && clientRc.bottom > 0) {
+        if (!railVisual_) {
+            railVisual_ = std::make_unique<RailOverlayVisual>();
+        }
+        const void* bits = railOverlayBuf_.bits();
+        const int strideBytes = railOverlayBuf_.strideBytes();
+        if (railVisual_ && !railVisual_->disabled && bits && strideBytes > 0) {
+            presentedDcomp = railVisual_->presentPremulBgra(
+                window_, bits, strideBytes, railOverlayW_, railOverlayH_,
+                railOverlayClientPos_.x, railOverlayClientPos_.y,
+                clientRc.right, clientRc.bottom);
+        }
+    }
+
+    RECT hitRects[2]{};
+    size_t hitRectCount = 0;
+    if (expandT < 0.25f) {
+        hitRects[hitRectCount++] = railHitZoneRect_;
+    } else {
+        hitRects[hitRectCount++] = railCurCardRect_;
+        hitRects[hitRectCount++] = railEdgeBridgeRect(dpi);
+    }
+
     const SIZE sz{railOverlayW_, railOverlayH_};
-    railOverlayBuf_.presentLayered(railOverlay_, railOverlayScreenPos_, sz, 255);
+    if (presentedDcomp) {
+        // DirectComposition owns all visible pixels (strictly topmost above DXGI children).
+        // Submit an alpha=1 per-pixel hit mask via UpdateLayeredWindow on railOverlay_ so
+        // WindowFromPoint/WM_NCHITTEST hit only the active rail region (alpha=0 pixels stay
+        // 100% transparent and click-through with zero visual tint over the document).
+        railOverlayBuf_.writeAlphaHitMask(railOverlayW_, railOverlayH_, hitRects, hitRectCount, true);
+    } else {
+        if (railVisual_) {
+            railVisual_->hide();
+        }
+        // Layered-child fallback: keep rendered rail pixels intact and ensure alpha>=1 across
+        // the collapse gutter / edge bridge so hover-expand never loses mouse tracking.
+        railOverlayBuf_.writeAlphaHitMask(railOverlayW_, railOverlayH_, hitRects, hitRectCount, false);
+    }
+    railOverlayBuf_.presentLayered(railOverlay_, railOverlayClientPos_, sz, 255);
+    SetWindowPos(railOverlay_, HWND_TOP, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW |
+        (IsWindowVisible(railOverlay_) ? 0u : SWP_SHOWWINDOW));
     railOverlayRenderKey_ = key;
     if (!railExpandAnimActive_ && !navAnimActive_) {
         if (!railExpanded_ && railExpandAnimPos_ <= 0.001) {
@@ -5394,6 +5499,24 @@ LRESULT Application::handleRailOverlay(HWND hwnd, UINT message, WPARAM wParam, L
     switch (message) {
     case WM_ERASEBKGND:
         return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_NCHITTEST: {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (!ScreenToClient(hwnd, &pt)) return HTTRANSPARENT;
+        if (railExpandAnimPos_ < 0.25) {
+            return ptIn(railHitZoneRect_, pt.x, pt.y) ? HTCLIENT : HTTRANSPARENT;
+        }
+        const int dpi = window_ ? px::windowDpi(window_) : 96;
+        if (ptIn(railCurCardRect_, pt.x, pt.y) || ptIn(railEdgeBridgeRect(dpi), pt.x, pt.y)) {
+            return HTCLIENT;
+        }
+        return HTTRANSPARENT;
+    }
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
     case WM_SETCURSOR:
@@ -6138,6 +6261,7 @@ bool Application::renderAndPresentSplitDragOverlay(const RECT& client) {
     if (!splitOverlay_->ensureWindow(window_, instance_, ws)) {
         return false;
     }
+    ensureRailOverlayTopmost();
 
     HDC refDc = GetDC(window_);
     if (!refDc) return false;
@@ -6250,6 +6374,7 @@ void Application::beginSplitDragCompositing() {
                 }
             }
         }
+        ensureRailOverlayTopmost();
         return;
     }
 
@@ -11187,7 +11312,14 @@ void Application::applyPaneScrollRatio(ScrollPane pane, double ratio, bool allow
         scrollEditor = true;
         const size_t docLen = static_cast<size_t>(sciSend(SCI_GETTEXTLENGTH, 0, 0));
         if (shouldUseWindowedSyntax(docLen)) {
-            restyleEditor();
+            if (window_) {
+                if (!restylePending_) {
+                    restylePending_ = true;
+                    SetTimer(window_, TIMER_RESTYLE_DEBOUNCE, 45, nullptr);
+                }
+            } else {
+                restyleEditor();
+            }
         }
         if (showPreview && settings_.syncScroll) {
             syncPreviewToEditor(false);
@@ -11628,7 +11760,7 @@ void Application::restoreEditorSelectionAndScroll(
     }
     const int beforeScrollPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
     const int restoreScrollPx = hasSavedTopDocLine
-        ? editorScrollPxForDocLine(editorTopDocLine)
+        ? editorScrollPxForDocLine(editorTopDocLine, true)
         : std::max(0, editorScrollPx);
     sciSend(SCI_SETVSCROLLPIXELPOS, static_cast<WPARAM>(restoreScrollPx), 0);
     const int actualScrollPx = static_cast<int>(sciSend(SCI_GETVSCROLLPIXELPOS, 0, 0));
@@ -11747,7 +11879,12 @@ void Application::bindTabToEditor(int index) {
         resetLargeDocPreviewWindow();
         if (settings_.viewMode == ViewMode::Editor) {
             previewPendingSync_ = true;
+            pendingRestorePreviewTabId_ = 0;
         } else {
+            pendingRestorePreviewTabId_ = !settings_.syncScroll ? tab.id : 0;
+            if (docLen > 64u * 1024u) {
+                previewView_.setLoadingPlaceholder(true);
+            }
             refreshPreview();
             if (!settings_.syncScroll && !previewWindowActive_) {
                 previewView_.setScrollRatio(tab.previewScrollRatio, false);
@@ -13156,6 +13293,10 @@ void Application::trimMemory(TrimLevel level) {
         if (!splitDragCompositing_ && splitOverlay_) {
             splitOverlay_->discardDeviceResources();
         }
+        if (railVisual_) {
+            railVisual_->discardDeviceResources();
+            railOverlayRenderKey_.valid = false;
+        }
         previewView_.releaseTransientBuffers(true, true);
         setEditorHiddenCacheState(true);
         trimSystemFontCache();
@@ -13388,6 +13529,26 @@ BlockScanState Application::scanBlockStateBeforeLine(int line, int totalLines, s
         });
 }
 
+BoundedBlockScanResult Application::scanBlockStateBeforeLineBounded(
+    int line, int totalLines, size_t docLen, size_t maxNewChunks) {
+    if (!editor_ || line <= 0) return {};
+    return blockStateCache_.stateBeforeLineChunkedBounded(
+        line,
+        totalLines,
+        docLen,
+        [this](int ln) -> size_t {
+            return static_cast<size_t>(std::max<LRESULT>(0,
+                sciSend(SCI_POSITIONFROMLINE, static_cast<WPARAM>(ln), 0)));
+        },
+        [this](size_t b0, size_t b1) -> std::string {
+            return readEditorByteRange(b0, b1);
+        },
+        [this](int ln) -> std::string {
+            return readEditorLineText(ln);
+        },
+        maxNewChunks);
+}
+
 void Application::maybeNotifyLargeFileProtection(TabState& tab, size_t docBytes) {
     if (tab.largeFileNotified || !shouldUseWindowedPreview(docBytes)) return;
     tab.largeFileNotified = true;
@@ -13455,13 +13616,16 @@ void Application::restyleEditor(const std::vector<unsigned char>* precomputedSty
             const std::string_view safeView = (relEnd > relStart)
                 ? std::string_view(slice.data() + relStart, relEnd - relStart)
                 : std::string_view{};
+            bool blockScanIncomplete = false;
             if (!safeView.empty()) {
                 blockStateCache_.bindTab(tab->id);
                 std::string synthPrefix;
                 if (!win.partialLine && win.startLine > 0) {
-                    const BlockScanState enterState = scanBlockStateBeforeLine(win.startLine, totalLines, length);
+                    const BoundedBlockScanResult scan = scanBlockStateBeforeLineBounded(
+                        win.startLine, totalLines, length, 6u);
+                    blockScanIncomplete = !scan.complete;
                     int prefixLines = 0;
-                    synthPrefix = detail::buildSyntheticBlockPrefix(enterState, prefixLines);
+                    synthPrefix = detail::buildSyntheticBlockPrefix(scan.state, prefixLines);
                 }
                 if (!synthPrefix.empty()) {
                     std::string prefixed;
@@ -13482,6 +13646,10 @@ void Application::restyleEditor(const std::vector<unsigned char>* precomputedSty
                             reinterpret_cast<LPARAM>(styles_.data()));
                     }
                 }
+            }
+            if (blockScanIncomplete && window_) {
+                restylePending_ = true;
+                SetTimer(window_, TIMER_RESTYLE_DEBOUNCE, 20, nullptr);
             }
         }
         if (styles_.capacity() > 512u * 1024u) {
@@ -13595,8 +13763,10 @@ void Application::refreshPreview() {
 
     resetLargeDocPreviewWindow();
 
-    // Tier 2 (2–8 MiB): Parse asynchronously off the UI thread so open/tab-switch stays responsive.
-    if (editor_ && shouldForceAsyncPreview(docLen)) {
+    // Tier 2 (64 KiB–8 MiB): Parse asynchronously off the UI thread so opening or switching
+    // medium-to-large documents never stalls the UI thread while scrolling starts.
+    constexpr size_t kAsyncRefreshPreviewBytes = 64u * 1024u;
+    if (editor_ && (shouldForceAsyncPreview(docLen) || docLen > kAsyncRefreshPreviewBytes)) {
         std::string_view mdView = activeEditorView();
         if (!mdView.empty()) {
             enqueueAsyncPreviewParse(tab->id, mdView, hashMarkdownUtf8(mdView));
@@ -13705,26 +13875,64 @@ void Application::enqueueWindowedPreviewParse(
     const int anchor = std::clamp(static_cast<int>(std::floor(clampedAnchor)), 0, totalLines - 1);
 
     blockStateCache_.bindTab(tabId);
-    // Warm checkpoints in bulk 512 KiB chunks so jumping 50,000+ lines never issues 50,000 per-line Scintilla calls.
+    // Warm checkpoints with a strict per-call chunk cap so jumping 50,000+ lines deep into a
+    // 50+ MiB document never stalls the UI thread; use bounded local lookback until caught up.
+    BoundedBlockScanResult boundedScan{};
+    const BlockScanState* overrideEnter = nullptr;
     if (anchor > 0) {
-        (void)scanBlockStateBeforeLine(anchor, totalLines, docLen);
+        const int probeLine = std::max(0, anchor - 110);
+        boundedScan = scanBlockStateBeforeLineBounded(probeLine, totalLines, docLen, 10u);
+        if (!boundedScan.complete) {
+            overrideEnter = &boundedScan.state;
+        }
     }
+
+    auto lineStartFn = [this](int line) -> size_t {
+        return static_cast<size_t>(std::max<LRESULT>(0,
+            sciSend(SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0)));
+    };
+
+    // Single bulk read around the slice window to eliminate 340+ per-line Scintilla queries.
+    const int cacheStartLine = std::max(0, anchor - 160);
+    const int cacheEndLine = std::min(totalLines, anchor + 360);
+    const size_t cacheByteStart = lineStartFn(cacheStartLine);
+    const size_t cacheByteEnd = (cacheEndLine < totalLines) ? lineStartFn(cacheEndLine) : docLen;
+    constexpr size_t kMaxLineCacheBytes = 512u * 1024u;
+    std::string bulkLineBuf;
+    bool hasBulkLineBuf = false;
+    if (cacheByteEnd > cacheByteStart && (cacheByteEnd - cacheByteStart) <= kMaxLineCacheBytes) {
+        bulkLineBuf = readEditorByteRange(cacheByteStart, cacheByteEnd);
+        hasBulkLineBuf = (bulkLineBuf.size() == (cacheByteEnd - cacheByteStart));
+    }
+    auto readLineCached = [&](int line) -> std::string {
+        if (hasBulkLineBuf && line >= cacheStartLine && line < cacheEndLine) {
+            const size_t ls = lineStartFn(line);
+            const size_t le = (line + 1 < totalLines) ? lineStartFn(line + 1) : docLen;
+            if (ls >= cacheByteStart && le <= cacheByteEnd && le > ls) {
+                size_t len = std::min<size_t>(le - ls, 512u);
+                const char* p = bulkLineBuf.data() + (ls - cacheByteStart);
+                while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r')) {
+                    --len;
+                }
+                return std::string(p, len);
+            }
+            return {};
+        }
+        return readEditorLineText(line);
+    };
+
     const PreviewWindowSlice sliceMeta = computePreviewWindowSlice(
         totalLines,
         docLen,
         anchor,
-        [this](int line) -> size_t {
-            return static_cast<size_t>(std::max<LRESULT>(0,
-                sciSend(SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0)));
-        },
-        [this](int line) -> std::string {
-            return readEditorLineText(line);
-        },
+        lineStartFn,
+        readLineCached,
         110,
         230,
         160u * 1024u,
         256u * 1024u,
-        &blockStateCache_);
+        &blockStateCache_,
+        overrideEnter);
 
     // Anti-oscillation short-circuit: if a scroll-triggered slide resolves to the exact same byte
     // and line slice already rendered for this tab, avoid redundant worker parses / infinite loops.
@@ -14078,7 +14286,10 @@ void Application::handleAsyncPreviewParsed() {
     }
     if (settings_.syncScroll) {
         syncPreviewToEditor(false);
+    } else if (pendingRestorePreviewTabId_ == tab->id) {
+        previewView_.setScrollRatio(tab->previewScrollRatio, false);
     }
+    pendingRestorePreviewTabId_ = 0;
     updateWorkspaceScrollbars(false);
 }
 
@@ -18148,13 +18359,13 @@ double Application::editorMaxTopDocLine() const {
     return editorDocLineAtScrollPx(static_cast<int>(sciSend(SCI_GETVSCROLLPIXELMAX, 0, 0)));
 }
 
-int Application::editorScrollPxForDocLine(double targetDocLine) const {
+int Application::editorScrollPxForDocLine(double targetDocLine, bool ensureWrap) const {
     if (!editor_ || !std::isfinite(targetDocLine) || targetDocLine <= 0.0) return 0;
     const int totalLines = std::max(1, static_cast<int>(sciSend(SCI_GETLINECOUNT, 0, 0)));
     const double clampedLine = std::clamp(targetDocLine, 0.0, static_cast<double>(totalLines));
     const int lineIdx = std::clamp(static_cast<int>(std::floor(clampedLine)), 0, totalLines - 1);
     const double frac = std::clamp(clampedLine - static_cast<double>(lineIdx), 0.0, 1.0);
-    if (settings_.wordWrap) {
+    if (ensureWrap && settings_.wordWrap) {
         sciSend(SCI_ENSUREVISIBLE, static_cast<WPARAM>(lineIdx), 0);
     }
     const int firstVis = static_cast<int>(sciSend(SCI_VISIBLEFROMDOCLINE, static_cast<WPARAM>(lineIdx), 0));

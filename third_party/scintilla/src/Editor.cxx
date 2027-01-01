@@ -893,9 +893,10 @@ void Editor::MovedCaret(SelectionPosition newPos, SelectionPosition previousPos,
 	bool ensureVisible, CaretPolicies policies) {
 	const Sci::Line currentLine = pdoc->SciLineFromPosition(newPos.Position());
 	if (ensureVisible) {
-		// In case in need of wrapping to ensure DisplayFromDoc works.
+		// In case in need of wrapping to ensure DisplayFromDoc works, wrap boundedly up to currentLine
+		// rather than synchronously wrapping the entire remainder of a multi-megabyte document.
 		if (currentLine >= wrapPending.start) {
-			if (WrapLines(WrapScope::wsAll)) {
+			if (WrapLinesUpTo(currentLine)) {
 				Redraw();
 			}
 		}
@@ -1735,10 +1736,10 @@ bool Editor::WrapLines(WrapScope ws) {
 			// as taking only one display line.
 			lineToWrapEnd = lineDocTop;
 			Sci::Line lines = LinesOnScreen() + 2;
-			const double secondsAllowed = interactiveResize ? 0.0025 : 0.1;
+			const double secondsAllowed = interactiveResize ? 0.0025 : 0.008;
 			const size_t actionsInAllowedTime = std::clamp<Sci::Line>(
 				durationWrapOneByte.ActionsInAllowedTime(secondsAllowed),
-				0x2000, 0x200000);
+				0x2000, 0x80000);
 			const Sci::Line lineLast = pdoc->LineFromPositionAfter(lineToWrap, actionsInAllowedTime);
 			const Sci::Line maxLine = std::min(lineLast, pcs->LinesInDoc());
 			while ((lineToWrapEnd < maxLine) && (lines>0)) {
@@ -1753,10 +1754,10 @@ bool Editor::WrapLines(WrapScope ws) {
 			}
 		} else if (ws == WrapScope::wsIdle) {
 			// Try to keep time taken by wrapping reasonable so interaction remains smooth.
-			constexpr double secondsAllowed = 0.01;
+			constexpr double secondsAllowed = 0.003;
 			const size_t actionsInAllowedTime = std::clamp<Sci::Line>(
 				durationWrapOneByte.ActionsInAllowedTime(secondsAllowed),
-				0x200, 0x20000);
+				0x200, 0x10000);
 			lineToWrapEnd = pdoc->LineFromPositionAfter(lineToWrap, actionsInAllowedTime);
 		}
 		const Sci::Line lineEndNeedWrap = std::min(wrapPending.end, pdoc->LinesTotal());
@@ -1806,7 +1807,12 @@ bool Editor::WrapLines(WrapScope ws) {
 		}
 		if (ws == WrapScope::wsVisible && clampedTop < prevTopLine && wrapPending.NeedsWrap()) {
 			const Sci::Line exposedStart = std::max(wrapPending.start, pcs->DocFromDisplay(clampedTop));
-			const Sci::Line exposedEnd = std::min(wrappedStart, std::min(wrapPending.end, pdoc->LinesTotal()));
+			const size_t exposedBudget = std::clamp<Sci::Line>(
+				durationWrapOneByte.ActionsInAllowedTime(interactiveResize ? 0.002 : 0.005),
+				0x1000, 0x40000);
+			const Sci::Line exposedCap = pdoc->LineFromPositionAfter(exposedStart, exposedBudget);
+			const Sci::Line exposedEnd = std::min(std::min(wrappedStart, exposedCap),
+				std::min(wrapPending.end, pdoc->LinesTotal()));
 			if (exposedStart < exposedEnd) {
 				AutoSurface surface(this);
 				if (surface && WrapBlock(surface, exposedStart, exposedEnd)) {
@@ -1823,6 +1829,83 @@ bool Editor::WrapLines(WrapScope ws) {
 					}
 				}
 			}
+		}
+		SetVerticalScrollPos();
+	}
+
+	return wrapOccurred;
+}
+
+bool Editor::WrapLinesUpTo(Sci::Line targetLine, double secondsAllowed) {
+	if (!Wrapping() || !wrapPending.NeedsWrap()) {
+		return false;
+	}
+	const Sci::Line totalLines = pdoc->LinesTotal();
+	wrapPending.start = std::min(wrapPending.start, totalLines);
+	const Sci::Line lineEndNeedWrap = std::min(wrapPending.end, totalLines);
+	const Sci::Line clampedTarget = std::clamp<Sci::Line>(targetLine, 0, std::max<Sci::Line>(0, totalLines - 1));
+	const Sci::Line desiredEnd = std::min(lineEndNeedWrap, clampedTarget + LinesOnScreen() + 2);
+	if (wrapPending.start >= desiredEnd) {
+		return false;
+	}
+	if (!SetIdle(true)) {
+		return WrapLines(WrapScope::wsAll);
+	}
+
+	const Sci::Line lineDocTop = pcs->DocFromDisplay(topLine);
+	const Sci::Line subLineTop = topLine - pcs->DisplayFromDoc(lineDocTop);
+	const size_t actionsInAllowedTime = std::clamp<Sci::Line>(
+		durationWrapOneByte.ActionsInAllowedTime(std::max(0.004, secondsAllowed)),
+		0x4000, 0x80000);
+	const Sci::Line prefixEnd = std::min(desiredEnd,
+		pdoc->LineFromPositionAfter(wrapPending.start, actionsInAllowedTime));
+
+	RefreshStyleData();
+	PRectangle rcTextArea = GetClientRectangle();
+	rcTextArea.left = static_cast<XYPOSITION>(vs.textStart);
+	rcTextArea.right -= vs.rightMarginWidth;
+	wrapWidth = static_cast<int>(rcTextArea.Width());
+
+	bool wrapOccurred = false;
+	AutoSurface surface(this);
+	if (surface) {
+		if (wrapPending.start < prefixEnd) {
+			pdoc->EnsureStyledTo(pdoc->LineStart(prefixEnd));
+			wrapOccurred = WrapBlock(surface, wrapPending.start, prefixEnd) || wrapOccurred;
+		}
+		// If jumping deep into a very large unwrapped document, also wrap the immediate
+		// destination viewport without stalling on tens of thousands of offscreen lines.
+		if (prefixEnd < desiredEnd) {
+			const Sci::Line localStart = std::max(wrapPending.start, clampedTarget - 5);
+			const Sci::Line localEnd = std::min(desiredEnd,
+				pdoc->LineFromPositionAfter(localStart, 0x10000));
+			if (localStart < localEnd) {
+				pdoc->EnsureStyledTo(pdoc->LineStart(localEnd));
+				wrapOccurred = WrapBlock(surface, localStart, localEnd) || wrapOccurred;
+			}
+		}
+	}
+
+	const Sci::Line currentEndNeedWrap = std::min(wrapPending.end, totalLines);
+	if (wrapPending.start >= currentEndNeedWrap) {
+		wrapPending.Reset();
+	} else {
+		SetIdle(true);
+	}
+
+	if (wrapOccurred) {
+		const Sci::Line goodTopLine = pcs->DisplayFromDoc(lineDocTop) + std::min(
+			subLineTop, static_cast<Sci::Line>(pcs->GetHeight(lineDocTop) - 1));
+		SetScrollBars();
+		const Sci::Line maxTop = MaxScrollPos();
+		const Sci::Line clampedTop = std::clamp<Sci::Line>(goodTopLine, 0, maxTop);
+		if (clampedTop >= maxTop) {
+			ySubLineOffset = 0;
+		}
+		if (clampedTop != topLine) {
+			const Sci::Line deltaLines = clampedTop - topLine;
+			SetTopLine(clampedTop);
+			ShiftSmoothVerticalScrollByLines(deltaLines);
 		}
 		SetVerticalScrollPos();
 	}
@@ -5830,9 +5913,10 @@ Sci::Line Editor::ContractedFoldNext(Sci::Line lineStart) const {
  */
 void Editor::EnsureLineVisible(Sci::Line lineDoc, bool enforcePolicy) {
 
-	// In case in need of wrapping to ensure DisplayFromDoc works.
+	// In case in need of wrapping to ensure DisplayFromDoc works, wrap boundedly up to lineDoc
+	// instead of forcing a full-document synchronous WrapScope::wsAll stall.
 	if (lineDoc >= wrapPending.start) {
-		if (WrapLines(WrapScope::wsAll)) {
+		if (WrapLinesUpTo(lineDoc)) {
 			Redraw();
 		}
 	}
