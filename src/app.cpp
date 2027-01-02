@@ -291,7 +291,7 @@ constexpr int kCompactControlHeightDp = 28;
 constexpr int kCardPadDp = 20;
 constexpr int kSettingsRowHeightDp = 50;
 constexpr int kSettingsSegWidthDp = 236;
-constexpr int kSwatchTileWidthDp = 104;
+constexpr int kSwatchGridCols = 4;
 constexpr int kSwatchTileHeightDp = 104;
 constexpr int kSwatchTileGapDp = 12;
 constexpr int kFontCatSegWidthDp = 320;
@@ -8116,23 +8116,25 @@ void Application::layoutSettings(const RECT& client) {
         const int galleryTop = y;
         const int gridPad = px::dpiScale(kCardPadDp, dpi);
         const int tileGap = px::dpiScale(kSwatchTileGapDp, dpi);
-        const int tileW = px::dpiScale(kSwatchTileWidthDp, dpi);
         const int tileH = px::dpiScale(kSwatchTileHeightDp, dpi);
-        const int innerW = std::max(tileW, colW - gridPad * 2);
-        const int cols = std::clamp((innerW + tileGap) / (tileW + tileGap), 1, 4);
+        constexpr int cols = kSwatchGridCols;
         const int rows = static_cast<int>((kAccentPresetCount + static_cast<size_t>(cols) - 1) / static_cast<size_t>(cols));
-        const int effTileW = std::min(tileW, (innerW - (cols - 1) * tileGap) / cols);
-        const int swatchSz = px::dpiScale(46, dpi);
-        const int totalGridW = cols * effTileW + (cols - 1) * tileGap;
-        const int gridStartX = colL + (colW - totalGridW) / 2;
+        const int gridL = colL + gridPad;
+        const int gridR = colR - gridPad;
+        const int innerW = std::max(1, gridR - gridL);
+        const int availTilesW = std::max(cols, innerW - (cols - 1) * tileGap);
+        const int baseTileW = availTilesW / cols;
+        const int remTileW = availTilesW % cols;
+        const int swatchSz = std::min(px::dpiScale(46, dpi), std::max(1, baseTileW - px::dpiScale(4, dpi)));
 
         for (size_t i = 0; i < kAccentPresetCount; ++i) {
             const int rIdx = static_cast<int>(i) / cols;
             const int cIdx = static_cast<int>(i) % cols;
-            const int tx = gridStartX + cIdx * (effTileW + tileGap);
+            const int tileW = baseTileW + (cIdx < remTileW ? 1 : 0);
+            const int tx = gridL + cIdx * (baseTileW + tileGap) + std::min(cIdx, remTileW);
             const int ty = galleryTop + gridPad + rIdx * (tileH + tileGap);
-            settingsSwatchTileRects_[i] = RECT{tx, ty, tx + effTileW, ty + tileH};
-            const int sx = tx + (effTileW - swatchSz) / 2;
+            settingsSwatchTileRects_[i] = RECT{tx, ty, tx + tileW, ty + tileH};
+            const int sx = tx + (tileW - swatchSz) / 2;
             const int sy = ty + px::dpiScale(15, dpi);
             settingsSwatchRects_[i] = RECT{sx, sy, sx + swatchSz, sy + swatchSz};
         }
@@ -8774,7 +8776,7 @@ void Application::paintSettings(HDC dc, const RECT& client, const RECT* clipDirt
                 const COLORREF brC = (activeIdx == 0) ? sysPreview.primary : presets[activeIdx].swatchBottomRight;
                 px::drawPixelSwatch(dc,
                     RECT{swatchL, rowCy - miniSwatchSz / 2, swatchR, rowCy - miniSwatchSz / 2 + miniSwatchSz},
-                    topC, blC, brC, false, false, palette_, dpi);
+                    topC, blC, brC, false, palette_, dpi);
                 px::drawText(dc, RECT{nameL, settingsPaletteEntryRowRect_.top, nameR, settingsPaletteEntryRowRect_.bottom},
                     activeName, palette_.onSurfaceVariant, uiSmallFont_, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
                 labelRight = swatchL - px::dpiScale(12, dpi);
@@ -8998,7 +9000,7 @@ void Application::paintSettings(HDC dc, const RECT& client, const RECT* clipDirt
             const COLORREF topC = (i == 0) ? sysPreview.primaryContainer : presets[i].swatchTop;
             const COLORREF blC = (i == 0) ? sysPreview.secondaryContainer : presets[i].swatchBottomLeft;
             const COLORREF brC = (i == 0) ? sysPreview.primary : presets[i].swatchBottomRight;
-            px::drawPixelSwatch(dc, settingsSwatchRects_[i], topC, blC, brC, sel, hov, palette_, dpi);
+            px::drawPixelSwatch(dc, settingsSwatchRects_[i], topC, blC, brC, sel, palette_, dpi);
 
             RECT cap{trc.left + px::dpiScale(6, dpi), settingsSwatchRects_[i].bottom + px::dpiScale(10, dpi),
                 trc.right - px::dpiScale(6, dpi), trc.bottom - px::dpiScale(8, dpi)};

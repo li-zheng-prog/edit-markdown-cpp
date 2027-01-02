@@ -4,7 +4,7 @@
 // @layer   Parser
 // @brief   Implements Scintilla Markdown syntax highlighting, extra blank-line preservation, and legacy md4c-to-RTF rendering.
 // @deps    markdown.h, document.h, math_ast.h, syntax.h, theme.h, md4c (md4c.h, entity.h), STL
-// @exports highlightInto, highlight, preserveExtraBlankLines, renderMarkdown (plus internal inline/block/RTF helpers)
+// @exports resolveObsidianCalloutKind, parseObsidianCalloutHeader, formatObsidianCalloutDefaultTitle, highlightInto, highlight, preserveExtraBlankLines, renderMarkdown (plus internal inline/block/RTF helpers)
 // @index
 //   [SECTION:HELPERS_AND_STYLE_MAPPING] Low-Level Scanners, UTF-8 Punctuation, and Math Style Mapping
 //   [SECTION:INLINE_SPAN_SCANNER] Inline Markdown, Math, Link, and Emphasis Scanner
@@ -76,29 +76,6 @@ bool isTableSeparatorLine(std::string_view line, size_t first) {
         else if (c != ':' && !space(c)) return false;
     }
     return hasDash && hasPipe;
-}
-
-// Matches GitHub-style blockquote callout headers ([!NOTE], [!TIP], etc.) with optional fold suffix (+/-).
-bool looksCalloutTag(std::string_view s) {
-    static constexpr std::string_view kTags[] = {
-        "[!NOTE]", "[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"
-    };
-    for (auto tag : kTags) {
-        if (s.size() >= tag.size()) {
-            bool eq = true;
-            for (size_t i = 0; i < tag.size(); ++i) {
-                char a = s[i];
-                if (a >= 'a' && a <= 'z') a = static_cast<char>(a - 'a' + 'A');
-                if (a != tag[i]) { eq = false; break; }
-            }
-            if (eq) {
-                size_t next = tag.size();
-                if (next < s.size() && (s[next] == '+' || s[next] == '-')) ++next;
-                if (next == s.size() || space(s[next])) return true;
-            }
-        }
-    }
-    return false;
 }
 
 // Remaps syntax.cpp LaTeX CodeTokens into Scintilla math style slots (40..48, plus base Math=9).
@@ -780,6 +757,109 @@ size_t stripContainerColumns(std::string_view line, size_t start, size_t colsToS
     return containerOffset;
 }
 
+}
+
+CalloutKind resolveObsidianCalloutKind(std::string_view rawType) {
+    if (rawType.empty()) return CalloutKind::None;
+    std::string lower;
+    lower.reserve(rawType.size());
+    for (char ch : rawType) {
+        if (ch >= 'A' && ch <= 'Z') lower.push_back(static_cast<char>(ch - 'A' + 'a'));
+        else lower.push_back(ch);
+    }
+    if (lower == "note") return CalloutKind::Note;
+    if (lower == "abstract" || lower == "summary" || lower == "tldr") return CalloutKind::Abstract;
+    if (lower == "info") return CalloutKind::Info;
+    if (lower == "todo") return CalloutKind::Todo;
+    if (lower == "tip" || lower == "hint" || lower == "important") return CalloutKind::Tip;
+    if (lower == "success" || lower == "check" || lower == "done") return CalloutKind::Success;
+    if (lower == "question" || lower == "help" || lower == "faq") return CalloutKind::Question;
+    if (lower == "warning" || lower == "caution" || lower == "attention") return CalloutKind::Warning;
+    if (lower == "failure" || lower == "fail" || lower == "missing") return CalloutKind::Failure;
+    if (lower == "danger" || lower == "error") return CalloutKind::Danger;
+    if (lower == "bug") return CalloutKind::Bug;
+    if (lower == "example") return CalloutKind::Example;
+    if (lower == "quote" || lower == "cite") return CalloutKind::Quote;
+    // Obsidian default rule: any non-empty unrecognized/custom type falls back to Note styling.
+    return CalloutKind::Note;
+}
+
+ParsedCalloutHeader parseObsidianCalloutHeader(std::string_view s) {
+    ParsedCalloutHeader out{};
+    if (s.size() < 4 || s[0] != '[' || s[1] != '!') return out;
+
+    size_t closeBr = std::string_view::npos;
+    size_t pipePos = std::string_view::npos;
+    for (size_t i = 2; i < s.size(); ++i) {
+        const unsigned char uc = static_cast<unsigned char>(s[i]);
+        if (uc == ']') {
+            closeBr = i;
+            break;
+        }
+        if (uc == '[' || uc == ' ' || uc == '\t' || uc == '\r' || uc == '\n' || uc < 0x20 || uc == 0x7F) {
+            return out;
+        }
+        if (uc == '|' && pipePos == std::string_view::npos) {
+            pipePos = i;
+        }
+    }
+    if (closeBr == std::string_view::npos) return out;
+
+    const size_t typeEnd = (pipePos != std::string_view::npos) ? pipePos : closeBr;
+    const std::string_view rawType = s.substr(2, typeEnd - 2);
+    if (rawType.empty()) return out;
+    if (pipePos != std::string_view::npos && pipePos + 1 >= closeBr) return out;
+
+    bool hasAlphaNumOrNonAscii = false;
+    for (char ch : rawType) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        if (uc >= 0x80) {
+            hasAlphaNumOrNonAscii = true;
+        } else if (asciiAlphaNum(ch)) {
+            hasAlphaNumOrNonAscii = true;
+        } else if (ch != '-' && ch != '_') {
+            return out;
+        }
+    }
+    if (!hasAlphaNumOrNonAscii) return out;
+
+    size_t next = closeBr + 1;
+    CalloutFold fold = CalloutFold::None;
+    if (next < s.size() && (s[next] == '+' || s[next] == '-')) {
+        fold = (s[next] == '+') ? CalloutFold::Expanded : CalloutFold::Collapsed;
+        ++next;
+    }
+
+    if (next < s.size() && s[next] != ' ' && s[next] != '\t' && s[next] != '\n' && s[next] != '\r') {
+        return out;
+    }
+
+    size_t titleStart = next;
+    while (titleStart < s.size() && (s[titleStart] == ' ' || s[titleStart] == '\t')) {
+        ++titleStart;
+    }
+
+    out.valid = true;
+    out.kind = resolveObsidianCalloutKind(rawType);
+    out.fold = fold;
+    out.rawType = rawType;
+    out.tagEnd = next;
+    out.titleStart = titleStart;
+    return out;
+}
+
+std::string formatObsidianCalloutDefaultTitle(std::string_view rawType) {
+    std::string out(rawType);
+    if (out.empty()) return out;
+    if (out[0] >= 'a' && out[0] <= 'z') {
+        out[0] = static_cast<char>(out[0] - 'a' + 'A');
+    }
+    for (size_t i = 1; i < out.size(); ++i) {
+        if (out[i] >= 'A' && out[i] <= 'Z') {
+            out[i] = static_cast<char>(out[i] - 'A' + 'a');
+        }
+    }
+    return out;
 }
 
 // ----------------------------------------------------------------------------
@@ -1469,21 +1549,20 @@ void highlightInto(std::string_view source, std::vector<unsigned char>& styles) 
             paintAbs(ls.start + first, ls.end, Quote);
         }
 
-        if (q.depth > 0 && looksCalloutTag(line.substr(first))) {
-            const size_t closeBr = line.find(']', first);
-            if (closeBr != std::string_view::npos) {
-                size_t tagEnd = closeBr + 1;
-                if (tagEnd < line.size() && (line[tagEnd] == '+' || line[tagEnd] == '-')) ++tagEnd;
+        if (q.depth > 0) {
+            const ParsedCalloutHeader calloutHdr = parseObsidianCalloutHeader(line.substr(first));
+            if (calloutHdr.valid) {
+                const size_t tagEnd = first + calloutHdr.tagEnd;
                 paintAbs(ls.start + first, ls.start + tagEnd, Heading);
                 if (tagEnd < line.size()) {
                     paintInlineSpans(styles, ls.start, line, tagEnd, false, Quote);
                 }
+                prevBlankOrIndentedCode = false;
+                prevWasBlankLine = false;
+                inTable = false;
+                paraStartLine = lines.size();
+                continue;
             }
-            prevBlankOrIndentedCode = false;
-            prevWasBlankLine = false;
-            inTable = false;
-            paraStartLine = lines.size();
-            continue;
         }
 
         const size_t hashes = (c == '#') ? run(line, first, '#') : 0;

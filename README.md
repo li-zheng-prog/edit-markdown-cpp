@@ -67,7 +67,7 @@ Get the latest Windows x64 builds from [**GitHub Releases**](https://github.com/
 
 ### Rich Markdown, Native Math & Interactive Diagrams
 
-Powered by **Scintilla** for source editing and **MD4C + Direct2D / DirectWrite** for live preview — including bidirectional proportional scroll sync, mouse text selection, `Ctrl+C` copy, clickable `http`/`https`/`mailto:` links, in-document `#heading` anchors, relative `.md` file navigation, CommonMark, GFM tables, task lists, nested blockquotes, and GitHub Callouts.
+Powered by **Scintilla** for source editing and **MD4C + Direct2D / DirectWrite** for live preview — including bidirectional proportional scroll sync, mouse text selection, `Ctrl+C` copy, clickable `http`/`https`/`mailto:` links, in-document `#heading` anchors, relative `.md` file navigation, CommonMark, GFM tables, task lists, nested blockquotes, and Obsidian & GitHub Callouts (all 13 built-in types, aliases, custom types, rich titles, and interactive folding).
 
 | Content Type | Syntax / Fence Languages | Native Capabilities |
 | --- | --- | --- |
@@ -174,10 +174,10 @@ Run from the repository root after building `EditMarkdown.exe`:
 
 ```powershell
 New-Item -ItemType Directory -Force -Path '.\dist' | Out-Null
-makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.12.0-win64-setup.exe installer\Moying.nsi
+makensis /V4 /INPUTCHARSET UTF8 "/DEXE_PATH=$PWD\build-release\EditMarkdown.exe" /DOUT_FILE=..\dist\EditMarkdown-2.13.0-win64-setup.exe installer\Moying.nsi
 ```
 
-The generated installer is written to `dist\EditMarkdown-2.12.0-win64-setup.exe`.
+The generated installer is written to `dist\EditMarkdown-2.13.0-win64-setup.exe`.
 
 </details>
 

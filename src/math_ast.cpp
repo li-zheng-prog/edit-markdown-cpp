@@ -28,6 +28,7 @@
 // ============================================================================
 
 #include "math_ast.h"
+#include "markdown.h"
 #include <algorithm>
 #include <cctype>
 #include <unordered_map>
@@ -119,25 +120,7 @@ bool isCurrencyPrefixText(std::string_view seg) {
 }
 
 bool looksLikeCalloutHeader(std::string_view s) {
-    static constexpr std::string_view kTags[] = {
-        "[!NOTE]", "[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"
-    };
-    for (auto tag : kTags) {
-        if (s.size() >= tag.size()) {
-            bool eq = true;
-            for (size_t i = 0; i < tag.size(); ++i) {
-                char a = s[i];
-                if (a >= 'a' && a <= 'z') a = static_cast<char>(a - 'a' + 'A');
-                if (a != tag[i]) { eq = false; break; }
-            }
-            if (eq) {
-                size_t next = tag.size();
-                if (next < s.size() && (s[next] == '+' || s[next] == '-')) ++next;
-                if (next == s.size() || isSpaceChar(s[next])) return true;
-            }
-        }
-    }
-    return false;
+    return parseObsidianCalloutHeader(s).valid;
 }
 
 bool isAtxHeadingBody(std::string_view body) {

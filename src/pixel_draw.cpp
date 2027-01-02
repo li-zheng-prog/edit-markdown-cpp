@@ -3342,7 +3342,7 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
 }
 
 void drawPixelSwatch(HDC dc, const RECT& bounds, COLORREF topHalf, COLORREF bottomLeft, COLORREF bottomRight,
-    bool selected, bool hovered, const MaterialPalette& p, int dpi) {
+    bool selected, const MaterialPalette& p, int dpi) {
     const float w = static_cast<float>(bounds.right - bounds.left);
     const float h = static_cast<float>(bounds.bottom - bounds.top);
     const float size = std::min(w, h);
@@ -3357,9 +3357,6 @@ void drawPixelSwatch(HDC dc, const RECT& bounds, COLORREF topHalf, COLORREF bott
 
     if (selected) {
         Gdiplus::Pen ring(toGdip(p.primary), static_cast<float>(dpiScale(2, dpi)));
-        g.DrawEllipse(&ring, cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
-    } else if (hovered) {
-        Gdiplus::Pen ring(toGdip(p.outline), 1.5f);
         g.DrawEllipse(&ring, cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
     }
 

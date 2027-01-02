@@ -395,9 +395,9 @@ void drawSegmentedControl(HDC dc, const RECT& bounds, const std::vector<Segmente
     float cornerRadius = -1.0f, int insetPad = -1, float activePos = -1.0f, int prevActiveIndex = -1,
     const std::vector<int>* segmentWeights = nullptr);
 
-// Draws a three-sector circular accent color swatch with hover/selection ring and centered check badge.
+// Draws a three-sector circular accent color swatch with optional selection ring and centered check badge.
 void drawPixelSwatch(HDC dc, const RECT& bounds, COLORREF topHalf, COLORREF bottomLeft, COLORREF bottomRight,
-    bool selected, bool hovered, const MaterialPalette& p, int dpi);
+    bool selected, const MaterialPalette& p, int dpi);
 
 // Draws an inverse-surface toast snackbar with drop shadow, leading check icon, and single-line message.
 void drawSnackbar(HDC dc, const RECT& bounds, std::wstring_view message, const MaterialPalette& p, HFONT font, int dpi);

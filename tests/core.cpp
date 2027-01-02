@@ -604,6 +604,116 @@ int main() try {
     }
 
     // ----------------------------------------------------------------------------
+    // [SECTION:TEST_OBSIDIAN_CALLOUTS] Obsidian Callout Spec: Built-ins, Aliases, Custom Fallback, Folding, Highlighting, Math
+    // ----------------------------------------------------------------------------
+    {
+        // All 13 Obsidian built-in types and their official aliases (case-insensitive).
+        REQUIRE(resolveObsidianCalloutKind("") == CalloutKind::None);
+        REQUIRE(resolveObsidianCalloutKind("note") == CalloutKind::Note);
+        REQUIRE(resolveObsidianCalloutKind("NOTE") == CalloutKind::Note);
+        REQUIRE(resolveObsidianCalloutKind("abstract") == CalloutKind::Abstract);
+        REQUIRE(resolveObsidianCalloutKind("Summary") == CalloutKind::Abstract);
+        REQUIRE(resolveObsidianCalloutKind("TLDR") == CalloutKind::Abstract);
+        REQUIRE(resolveObsidianCalloutKind("info") == CalloutKind::Info);
+        REQUIRE(resolveObsidianCalloutKind("TODO") == CalloutKind::Todo);
+        REQUIRE(resolveObsidianCalloutKind("tip") == CalloutKind::Tip);
+        REQUIRE(resolveObsidianCalloutKind("hint") == CalloutKind::Tip);
+        REQUIRE(resolveObsidianCalloutKind("IMPORTANT") == CalloutKind::Tip);
+        REQUIRE(resolveObsidianCalloutKind("success") == CalloutKind::Success);
+        REQUIRE(resolveObsidianCalloutKind("check") == CalloutKind::Success);
+        REQUIRE(resolveObsidianCalloutKind("DONE") == CalloutKind::Success);
+        REQUIRE(resolveObsidianCalloutKind("question") == CalloutKind::Question);
+        REQUIRE(resolveObsidianCalloutKind("help") == CalloutKind::Question);
+        REQUIRE(resolveObsidianCalloutKind("FAQ") == CalloutKind::Question);
+        REQUIRE(resolveObsidianCalloutKind("warning") == CalloutKind::Warning);
+        REQUIRE(resolveObsidianCalloutKind("Caution") == CalloutKind::Warning);
+        REQUIRE(resolveObsidianCalloutKind("attention") == CalloutKind::Warning);
+        REQUIRE(resolveObsidianCalloutKind("failure") == CalloutKind::Failure);
+        REQUIRE(resolveObsidianCalloutKind("fail") == CalloutKind::Failure);
+        REQUIRE(resolveObsidianCalloutKind("missing") == CalloutKind::Failure);
+        REQUIRE(resolveObsidianCalloutKind("danger") == CalloutKind::Danger);
+        REQUIRE(resolveObsidianCalloutKind("error") == CalloutKind::Danger);
+        REQUIRE(resolveObsidianCalloutKind("bug") == CalloutKind::Bug);
+        REQUIRE(resolveObsidianCalloutKind("example") == CalloutKind::Example);
+        REQUIRE(resolveObsidianCalloutKind("quote") == CalloutKind::Quote);
+        REQUIRE(resolveObsidianCalloutKind("cite") == CalloutKind::Quote);
+
+        // Unrecognized/custom types (including Notice, Theorem, custom-type, CJK) fall back to Note per Obsidian default.
+        REQUIRE(resolveObsidianCalloutKind("Notice") == CalloutKind::Note);
+        REQUIRE(resolveObsidianCalloutKind("notice") == CalloutKind::Note);
+        REQUIRE(resolveObsidianCalloutKind("Theorem") == CalloutKind::Note);
+        REQUIRE(resolveObsidianCalloutKind("custom-type") == CalloutKind::Note);
+        REQUIRE(resolveObsidianCalloutKind("\xE6\xB3\xA8\xE6\x84\x8F") == CalloutKind::Note);
+
+        // Default title formatting matches Obsidian (capitalize first ASCII letter, lowercase rest, keep UTF-8).
+        REQUIRE(formatObsidianCalloutDefaultTitle("NOTE") == "Note");
+        REQUIRE(formatObsidianCalloutDefaultTitle("Notice") == "Notice");
+        REQUIRE(formatObsidianCalloutDefaultTitle("tldr") == "Tldr");
+        REQUIRE(formatObsidianCalloutDefaultTitle("custom-type") == "Custom-type");
+        REQUIRE(formatObsidianCalloutDefaultTitle("\xE6\xB3\xA8\xE6\x84\x8F") == "\xE6\xB3\xA8\xE6\x84\x8F");
+
+        // Header parsing: custom Notice with inline math, foldable +/-, metadata pipe, trailing whitespace before newline.
+        const std::string noticeLine = "[!Notice] \xE4\xBE\x8B 5 \xE6\xB1\x82 $\\int \\ln x \\, dx$\xE3\x80\x82";
+        const auto hNotice = parseObsidianCalloutHeader(noticeLine);
+        REQUIRE(hNotice.valid && hNotice.kind == CalloutKind::Note && hNotice.fold == CalloutFold::None);
+        REQUIRE(hNotice.rawType == "Notice" && hNotice.tagEnd == 9 && hNotice.titleStart == 10);
+        REQUIRE(noticeLine.substr(hNotice.titleStart).find("\\int \\ln x") != std::string::npos);
+
+        const auto hFoldCollapsed = parseObsidianCalloutHeader("[!faq]- Collapsed title");
+        REQUIRE(hFoldCollapsed.valid && hFoldCollapsed.kind == CalloutKind::Question &&
+                hFoldCollapsed.fold == CalloutFold::Collapsed && hFoldCollapsed.rawType == "faq" &&
+                hFoldCollapsed.tagEnd == 7 && hFoldCollapsed.titleStart == 8);
+
+        const auto hFoldExpanded = parseObsidianCalloutHeader("[!tldr]+");
+        REQUIRE(hFoldExpanded.valid && hFoldExpanded.kind == CalloutKind::Abstract &&
+                hFoldExpanded.fold == CalloutFold::Expanded && hFoldExpanded.rawType == "tldr" &&
+                hFoldExpanded.tagEnd == 8 && hFoldExpanded.titleStart == 8);
+
+        const auto hMeta = parseObsidianCalloutHeader("[!warning|right]- Side warning");
+        REQUIRE(hMeta.valid && hMeta.kind == CalloutKind::Warning && hMeta.fold == CalloutFold::Collapsed &&
+                hMeta.rawType == "warning");
+
+        const auto hNewline = parseObsidianCalloutHeader("[!Notice]   \nBody");
+        REQUIRE(hNewline.valid && hNewline.titleStart == 12 && std::string_view("[!Notice]   \nBody")[hNewline.titleStart] == '\n');
+
+        // Reject invalid/non-callout prefixes (linked images, empty/punctuation types, missing space).
+        REQUIRE(!parseObsidianCalloutHeader("[!]").valid);
+        REQUIRE(!parseObsidianCalloutHeader("[!-]").valid);
+        REQUIRE(!parseObsidianCalloutHeader("[!__]").valid);
+        REQUIRE(!parseObsidianCalloutHeader("[!not valid]").valid);
+        REQUIRE(!parseObsidianCalloutHeader("[![badge](img.png)](https://example.com)").valid);
+        REQUIRE(!parseObsidianCalloutHeader("[!alt](img.png)").valid);
+        REQUIRE(!parseObsidianCalloutHeader("[!Notice]NoSpace").valid);
+        REQUIRE(!parseObsidianCalloutHeader("[!Notice]+NoSpace").valid);
+        REQUIRE(!parseObsidianCalloutHeader("[!Notice]++").valid);
+        REQUIRE(!parseObsidianCalloutHeader("[!note|]").valid);
+
+        // Editor syntax highlighting covers [!Notice] and arbitrary Obsidian callout headers + inline math in title.
+        const std::string noticeDoc =
+            "> [!Notice] \xE4\xBE\x8B 5 \xE6\xB1\x82 $\\int \\ln x \\, dx$\xE3\x80\x82\n"
+            "> \xE8\xA7\xA3\n"
+            "> $$\n"
+            "> \\int \\ln x \\, dx = x \\ln x - x + C.\n"
+            "> $$\n"
+            "> [!faq]- Collapsed\n"
+            "> > [!tldr]+ Nested\n";
+        const auto noticeSt = highlight(noticeDoc);
+        REQUIRE(noticeSt[noticeDoc.find("[!Notice]")] == Heading);
+        REQUIRE(noticeSt[noticeDoc.find("]")] == Heading);
+        REQUIRE(isMathSyntax(noticeSt[noticeDoc.find("\\ln")]));
+        REQUIRE(noticeSt[noticeDoc.find("[!faq]-")] == Heading);
+        REQUIRE(noticeSt[noticeDoc.find("[!tldr]+")] == Heading);
+
+        // Math extraction & blockquote continuation stop cleanly on arbitrary Obsidian callouts like [!Notice].
+        const auto noticeMath = extractMarkdownMath(noticeDoc);
+        REQUIRE(noticeMath.items.size() == 2);
+        REQUIRE(!noticeMath.items[0].display && noticeMath.items[0].latex == "\\int \\ln x \\, dx");
+        REQUIRE(noticeMath.items[1].display && noticeMath.items[1].latex.find("x \\ln x - x + C.") != std::string::npos);
+        REQUIRE(breaksBlockquoteMathContinuation("> [!Notice] Next example", 1, false));
+        REQUIRE(breaksBlockquoteMathContinuation("> [!faq]- Folded", 1, false));
+    }
+
+    // ----------------------------------------------------------------------------
     // [SECTION:TEST_THEME_PALETTE] Material You Light/Dark Palettes and Accent Presets
     // ----------------------------------------------------------------------------
     // Light and dark elevation hierarchy and foreground/container contrast bounds.

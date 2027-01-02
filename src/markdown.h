@@ -4,7 +4,7 @@
 // @layer   Parser
 // @brief   Scintilla Markdown syntax highlighter, extra-blank-line preprocessor, and legacy md4c-to-RTF renderer.
 // @deps    STL only (<array>, <string>, <string_view>, <vector>)
-// @exports Syntax, kSyntaxStyleCount, kFirstMathTokenStyle, kLastMathTokenStyle, kBlankSpacerFenceLang, isMathSyntax, preserveExtraBlankLines, highlightInto, highlight, PreviewColors, renderMarkdown
+// @exports Syntax, kSyntaxStyleCount, kFirstMathTokenStyle, kLastMathTokenStyle, kBlankSpacerFenceLang, isMathSyntax, CalloutKind, CalloutFold, ParsedCalloutHeader, resolveObsidianCalloutKind, parseObsidianCalloutHeader, formatObsidianCalloutDefaultTitle, preserveExtraBlankLines, highlightInto, highlight, PreviewColors, renderMarkdown
 // @invariants
 //   - Syntax slots 0..31 map 1-to-1 to Scintilla styles; slots 32..39 are skipped because Scintilla reserves them (STYLE_DEFAULT..STYLE_FOLDDISPLAYTEXT), and math sub-token styles resume at 40..48.
 //   - CodePlain..CodeRegex (11..26) MUST remain contiguous and in exact enum order with CodeToken (0..15 in syntax.h) because callers index via CodePlain + static_cast<unsigned char>(token).
@@ -82,6 +82,54 @@ inline constexpr std::string_view kBlankSpacerFenceLang = "__moying_blank_spacer
 inline constexpr bool isMathSyntax(unsigned char st) {
     return st == Math || (st >= MathDelim && st <= MathComment);
 }
+
+// Canonical Obsidian callout visual families (13 built-in types + None).
+// Any unrecognized/custom callout identifier (e.g. [!Notice], [!Theorem]) falls back to CalloutKind::Note
+// per Obsidian's default rule while preserving the raw type identifier for default title formatting.
+enum class CalloutKind : unsigned char {
+    None = 0,
+    Note,      // note (and fallback for arbitrary custom types such as notice)
+    Abstract,  // abstract, summary, tldr
+    Info,      // info
+    Todo,      // todo
+    Tip,       // tip, hint, important
+    Success,   // success, check, done
+    Question,  // question, help, faq
+    Warning,   // warning, caution, attention
+    Failure,   // failure, fail, missing
+    Danger,    // danger, error
+    Bug,       // bug
+    Example,   // example
+    Quote,     // quote, cite
+};
+
+// Optional Obsidian callout folding modifier immediately following `[!type]`.
+enum class CalloutFold : unsigned char {
+    None = 0,      // Non-foldable: [!type]
+    Expanded = 1,  // Foldable, expanded by default: [!type]+
+    Collapsed = 2, // Foldable, collapsed by default: [!type]-
+};
+
+// Result of parsing an Obsidian callout header prefix at byte 0 of a UTF-8 line/span.
+struct ParsedCalloutHeader {
+    bool valid = false;
+    CalloutKind kind = CalloutKind::None;
+    CalloutFold fold = CalloutFold::None;
+    std::string_view rawType;  // Raw identifier inside [!type] (before optional |metadata).
+    size_t tagEnd = 0;         // UTF-8 byte offset right after [!type(|meta)?][+-]?.
+    size_t titleStart = 0;     // UTF-8 byte offset of same-line custom title after horizontal spaces.
+};
+
+// Resolves a callout identifier (case-insensitive) to its canonical Obsidian CalloutKind.
+// Empty input yields CalloutKind::None; unknown non-empty types fall back to CalloutKind::Note.
+CalloutKind resolveObsidianCalloutKind(std::string_view rawType);
+
+// Parses `[!<type>(|<meta>)?][+-]?(?:[ \t]+<title>)?` at byte 0 of UTF-8 text `s`.
+ParsedCalloutHeader parseObsidianCalloutHeader(std::string_view s);
+
+// Formats the Obsidian default title when no custom title is supplied (first ASCII letter upper,
+// remaining ASCII letters lower, non-ASCII UTF-8 preserved verbatim).
+std::string formatObsidianCalloutDefaultTitle(std::string_view rawType);
 
 // Rewrites runs of N >= 2 consecutive blank lines (outside code blocks) into
 // synthetic kBlankSpacerFenceLang fenced blocks carrying (N - 1) for md4c.

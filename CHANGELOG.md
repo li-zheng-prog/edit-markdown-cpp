@@ -3,6 +3,27 @@
 All notable changes to **Edit Markdown** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.0] - 2027-01-02
+
+### Added
+- **Full Obsidian Callout Specification & Shared Parser (`src/markdown.h`, `src/markdown.cpp`, `src/math_ast.cpp`)**:
+  - Replaced the legacy 5-tag callout check with a shared Obsidian-compliant parser (`CalloutKind`, `CalloutFold`, `ParsedCalloutHeader`, `resolveObsidianCalloutKind()`, `parseObsidianCalloutHeader()`, `formatObsidianCalloutDefaultTitle()`) supporting all 13 built-in Obsidian callout families and official aliases (`note`, `abstract`/`summary`/`tldr`, `info`, `todo`, `tip`/`hint`/`important`, `success`/`check`/`done`, `question`/`help`/`faq`, `warning`/`caution`/`attention`, `failure`/`fail`/`missing`, `danger`/`error`, `bug`, `example`, `quote`/`cite`), optional `|metadata` modifiers (`[!warning|right]-`), foldable `+`/`-` suffixes, and arbitrary custom or non-ASCII UTF-8 types (e.g., `[!Notice]`, `[!Theorem]`) falling back to `Note` styling with Obsidian-style default title capitalization while rejecting malformed prefixes and linked badges.
+  - Wired `parseObsidianCalloutHeader()` into editor Markdown syntax highlighting (`highlightInto()`, preserving inline math and span highlighting in custom callout titles) and math extraction / blockquote continuation checks (`looksLikeCalloutHeader()` in `src/math_ast.cpp`).
+- **Obsidian-Style Tinted Callout Cards, Lucide Vector Icons & Interactive Folding (`src/preview_view.cpp`)**:
+  - Promoted callout opening lines into dedicated `BlockKind::CalloutHeader` AST nodes (`ParseState::tryPromotePendingCalloutHeader()`, `CalloutInfo`), supporting rich inline Markdown/code/math in custom callout titles, clean title/body splitting on soft and hard breaks, and deterministic per-callout fold keys.
+  - Rendered callouts as accent-tinted rounded cards (with concentric corner radii for nested callouts), custom Direct2D Lucide-style vector icons (`drawCalloutIcon()` with `roundStrokeStyle`) for all 13 families, and interactive expand/collapse chevrons (`drawCalloutChevron()`) with hover feedback.
+  - Added clickable folding state (`calloutFoldOverrides`, `calloutToggles`, `toggleCalloutFold()`, `isCalloutCollapsed()`, `isBlockHiddenByCollapse()`, `pruneCalloutFoldOverrides()`), cleanly excluding collapsed callout bodies from hit-testing, `Ctrl+A` select-all, `Ctrl+C` clipboard copy, and incremental backfill reflow.
+- **Regression Test Coverage (`tests/core.cpp`)**:
+  - Added `[SECTION:TEST_OBSIDIAN_CALLOUTS]` covering all 13 built-in callout types and aliases, custom/UTF-8 fallback to `Note`, default title formatting, foldable `+/-` and `|metadata` header parsing, invalid/linked-image prefix rejection, editor syntax highlighting with inline math in callout titles, and math extraction / blockquote continuation boundaries.
+
+### Changed
+- **Settings Accent Palette 4-Column Responsive Grid & Swatch Styling (`src/app.cpp`, `src/pixel_draw.h`, `src/pixel_draw.cpp`)**:
+  - Updated `Application::layoutSettings()` to lay out accent color swatches in a full-width 4-column responsive grid (`kSwatchGridCols = 4`) distributing card width evenly across tiles and clamping swatch circle diameter on narrow layouts.
+  - Simplified `px::drawPixelSwatch()` by removing the unused `hovered` parameter and secondary hover outline ring so only the active selected swatch renders a ring.
+- **Callout Body Typography & A4 PDF Pagination (`src/preview_view.cpp`)**:
+  - Kept callout body paragraphs in primary surface ink (`palette.onSurface`) instead of muted plain-blockquote ink (`palette.onSurfaceVariant`).
+  - Updated `computePdfPages()` to honor `calloutCardTopY`, `isCalloutTitle`, and `calloutHasBody` so callout headers stay attached to their card top edge and avoid orphan splits, while respecting initial `[-]` collapsed callouts in print mode.
+
 ## [2.12.0] - 2027-01-01
 
 ### Added

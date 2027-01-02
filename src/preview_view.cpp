@@ -301,14 +301,17 @@ std::wstring decodeMdAttributeWide(const MD_ATTRIBUTE& attr) {
     return out;
 }
 
-std::string decodeMdAttributeUtf8(const MD_ATTRIBUTE& attr) {
-    const std::wstring w = decodeMdAttributeWide(attr);
+std::string wideToUtf8(std::wstring_view w) {
     if (w.empty()) return {};
     const int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
     if (needed <= 0) return {};
     std::string out(static_cast<size_t>(needed), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
     return out;
+}
+
+std::string decodeMdAttributeUtf8(const MD_ATTRIBUTE& attr) {
+    return wideToUtf8(decodeMdAttributeWide(attr));
 }
 
 // PUA sentinels emitted by preprocessObsidianSyntax to carry ==highlight== spans through md4c.
@@ -1238,13 +1241,12 @@ private:
 // [SECTION:MARKDOWN_AST_MODELS] Internal Markdown block/inline/table AST and parser state
 // ----------------------------------------------------------------------------
 
-enum class CalloutKind : unsigned char {
-    None = 0,
-    Note,
-    Tip,
-    Important,
-    Warning,
-    Caution,
+struct CalloutInfo {
+    CalloutKind kind = CalloutKind::Note;
+    CalloutFold fold = CalloutFold::None;
+    std::wstring rawType;
+    std::wstring defaultTitle;
+    uint64_t foldKey = 0;
 };
 
 struct InlineRun {
@@ -1277,6 +1279,7 @@ struct TableRowAst {
 
 enum class BlockKind {
     Heading,
+    CalloutHeader,
     Paragraph,
     CodeBlock,
     MathBlock,
@@ -1290,6 +1293,10 @@ enum class BlockKind {
 struct BlockAst {
     BlockKind kind = BlockKind::Paragraph;
     int headingLevel = 1;
+    CalloutKind calloutKind = CalloutKind::None;
+    CalloutFold calloutFold = CalloutFold::None;
+    uint32_t calloutQuoteId = 0;
+    uint64_t calloutFoldKey = 0;
     int blankLines = 0;
     int quoteDepth = 0;
     std::vector<uint32_t> quoteIds;
@@ -1317,7 +1324,7 @@ struct BlockAst {
 struct ParsedDocument {
     int totalSourceLines = 1;
     std::vector<BlockAst> blocks;
-    std::unordered_map<uint32_t, CalloutKind> quoteCallouts;
+    std::unordered_map<uint32_t, CalloutInfo> quoteCallouts;
     std::unordered_map<uint32_t, int> quoteOuterListDepth;
 };
 
@@ -1388,7 +1395,11 @@ struct ParseState {
     };
     std::vector<ListFrame> lists;
     std::vector<uint32_t> activeQuoteIds;
+    std::vector<bool> activeQuoteSawBlock;
     uint32_t nextQuoteId = 1;
+    bool pendingCalloutFirstPara = false;
+    bool splitCalloutBodyPara = false;
+    std::unordered_map<uint64_t, uint32_t> calloutSigCounts;
 
     bool pendingListMarker = false;
     bool pendingOrdered = false;
@@ -1461,6 +1472,9 @@ struct ParseState {
 
     void ensureParagraphForInline() {
         if (inCell || inParagraph || inHeading || inCode) return;
+        if (!activeQuoteSawBlock.empty()) {
+            activeQuoteSawBlock.back() = true;
+        }
         BlockAst b{};
         b.kind = BlockKind::Paragraph;
         consumeLeafRange(MD_BLOCK_P, b);
@@ -1590,9 +1604,114 @@ struct ParseState {
         }
     }
 
+    bool tryPromotePendingCalloutHeader(bool splitBodyAfter) {
+        if (!pendingCalloutFirstPara || doc.blocks.empty()) return false;
+        auto& b = doc.blocks.back();
+        if (b.kind != BlockKind::Paragraph || b.quoteIds.empty() || b.runs.empty()) {
+            pendingCalloutFirstPara = false;
+            return false;
+        }
+        const auto& firstRun = b.runs[0];
+        if (firstRun.bold || firstRun.italic || firstRun.strike || firstRun.code ||
+            firstRun.math || firstRun.link || firstRun.highlight || firstRun.underline ||
+            firstRun.scriptPos != 0) {
+            pendingCalloutFirstPara = false;
+            return false;
+        }
+        const std::string firstUtf8 = wideToUtf8(firstRun.text);
+        const ParsedCalloutHeader hdr = parseObsidianCalloutHeader(firstUtf8);
+        if (!hdr.valid) {
+            pendingCalloutFirstPara = false;
+            return false;
+        }
+
+        const std::wstring rawTypeW = utf8ToWideStrict(hdr.rawType);
+        const std::wstring defaultTitleW = utf8ToWideStrict(formatObsidianCalloutDefaultTitle(hdr.rawType));
+        const std::wstring remainderW = (hdr.titleStart < firstUtf8.size())
+            ? utf8ToWideStrict(std::string_view(firstUtf8).substr(hdr.titleStart))
+            : std::wstring{};
+
+        b.runs[0].text = remainderW;
+        if (b.runs[0].text.empty()) {
+            b.runs.erase(b.runs.begin());
+        }
+        while (!b.runs.empty() && !b.runs.front().code && !b.runs.front().math) {
+            auto& t = b.runs.front().text;
+            size_t p = 0;
+            while (p < t.size() && (t[p] == L' ' || t[p] == L'\t')) ++p;
+            if (p > 0) t.erase(0, p);
+            if (t.empty()) b.runs.erase(b.runs.begin());
+            else break;
+        }
+        while (!b.runs.empty() && !b.runs.back().code && !b.runs.back().math) {
+            auto& t = b.runs.back().text;
+            while (!t.empty() && (t.back() == L' ' || t.back() == L'\t')) t.pop_back();
+            if (t.empty()) b.runs.pop_back();
+            else break;
+        }
+        if (b.runs.empty()) {
+            InlineRun defRun{};
+            defRun.text = defaultTitleW;
+            b.runs.push_back(std::move(defRun));
+        }
+
+        const uint32_t qid = b.quoteIds.back();
+        uint64_t baseKey = 14695981039346656037ULL;
+        for (char ch : hdr.rawType) {
+            const unsigned char c = static_cast<unsigned char>(
+                (ch >= 'A' && ch <= 'Z') ? (ch - 'A' + 'a') : ch);
+            baseKey ^= c;
+            baseKey *= 1099511628211ULL;
+        }
+        baseKey ^= static_cast<uint64_t>(hdr.fold) + 0x9e3779b97f4a7c15ULL;
+        baseKey *= 1099511628211ULL;
+        for (const auto& r : b.runs) {
+            for (wchar_t ch : r.text) {
+                baseKey ^= static_cast<uint64_t>(ch);
+                baseKey *= 1099511628211ULL;
+            }
+        }
+        const uint32_t occ = calloutSigCounts[baseKey]++;
+        const uint64_t foldKey = (baseKey ^ (static_cast<uint64_t>(occ) * 0x9e3779b97f4a7c15ULL)) | 1ULL;
+
+        CalloutInfo info{};
+        info.kind = hdr.kind;
+        info.fold = hdr.fold;
+        info.rawType = rawTypeW;
+        info.defaultTitle = defaultTitleW;
+        info.foldKey = foldKey;
+        doc.quoteCallouts[qid] = info;
+
+        b.kind = BlockKind::CalloutHeader;
+        b.calloutKind = hdr.kind;
+        b.calloutFold = hdr.fold;
+        b.calloutQuoteId = qid;
+        b.calloutFoldKey = foldKey;
+        pendingCalloutFirstPara = false;
+
+        if (splitBodyAfter) {
+            const int origEndLine = b.sourceEndLine;
+            const int bodyStartLine = std::min(std::max(0, totalSourceLines - 1), b.sourceStartLine + 1);
+            b.sourceEndLine = std::max(b.sourceStartLine + 1, bodyStartLine);
+
+            BlockAst body{};
+            body.kind = BlockKind::Paragraph;
+            body.quoteIds = b.quoteIds;
+            body.quoteDepth = b.quoteDepth;
+            body.listDepth = b.listDepth;
+            body.sourceStartLine = bodyStartLine;
+            body.sourceEndLine = std::max(bodyStartLine + 1, origEndLine);
+            doc.blocks.push_back(std::move(body));
+            splitCalloutBodyPara = true;
+        }
+        return true;
+    }
+
     void closeParagraphIfOpen() {
         inParagraph = false;
         inHeading = false;
+        pendingCalloutFirstPara = false;
+        splitCalloutBodyPara = false;
         resetInlineHtmlStates();
     }
 };
@@ -1627,19 +1746,25 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
         switch (type) {
         case MD_BLOCK_QUOTE: {
             st.closeParagraphIfOpen();
+            if (!st.activeQuoteSawBlock.empty()) {
+                st.activeQuoteSawBlock.back() = true;
+            }
             const uint32_t qid = st.nextQuoteId++;
             st.doc.quoteOuterListDepth[qid] = static_cast<int>(st.lists.size());
             st.activeQuoteIds.push_back(qid);
+            st.activeQuoteSawBlock.push_back(false);
             break;
         }
         case MD_BLOCK_UL:
             if (st.pendingListMarker) st.ensureParagraphForInline();
             st.closeParagraphIfOpen();
+            if (!st.activeQuoteSawBlock.empty()) st.activeQuoteSawBlock.back() = true;
             st.lists.push_back({false, 1});
             break;
         case MD_BLOCK_OL: {
             if (st.pendingListMarker) st.ensureParagraphForInline();
             st.closeParagraphIfOpen();
+            if (!st.activeQuoteSawBlock.empty()) st.activeQuoteSawBlock.back() = true;
             const auto* d = static_cast<const MD_BLOCK_OL_DETAIL*>(detail);
             st.lists.push_back({true, d ? d->start : 1u});
             break;
@@ -1663,6 +1788,7 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
         }
         case MD_BLOCK_H: {
             st.closeParagraphIfOpen();
+            if (!st.activeQuoteSawBlock.empty()) st.activeQuoteSawBlock.back() = true;
             const auto* d = static_cast<const MD_BLOCK_H_DETAIL*>(detail);
             BlockAst b{};
             b.kind = BlockKind::Heading;
@@ -1675,16 +1801,27 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
         }
         case MD_BLOCK_P: {
             st.closeParagraphIfOpen();
+            bool isFirstDirectQuotePara = false;
+            if (!st.activeQuoteIds.empty() && !st.activeQuoteSawBlock.empty()) {
+                const uint32_t qid = st.activeQuoteIds.back();
+                const int outerListD = st.doc.quoteOuterListDepth[qid];
+                isFirstDirectQuotePara = !st.activeQuoteSawBlock.back() &&
+                                         static_cast<int>(st.lists.size()) == outerListD;
+                st.activeQuoteSawBlock.back() = true;
+            }
             BlockAst b{};
             b.kind = BlockKind::Paragraph;
             st.consumeLeafRange(MD_BLOCK_P, b);
             st.attachContext(b);
             st.doc.blocks.push_back(std::move(b));
             st.inParagraph = true;
+            st.pendingCalloutFirstPara = isFirstDirectQuotePara;
+            st.splitCalloutBodyPara = false;
             break;
         }
         case MD_BLOCK_HR: {
             st.closeParagraphIfOpen();
+            if (!st.activeQuoteSawBlock.empty()) st.activeQuoteSawBlock.back() = true;
             BlockAst b{};
             b.kind = BlockKind::Hr;
             st.consumeLeafRange(MD_BLOCK_HR, b);
@@ -1697,6 +1834,9 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
             const auto* d = static_cast<const MD_BLOCK_CODE_DETAIL*>(detail);
             const bool isBlankSpacer = d && d->lang.text && d->lang.size > 0 &&
                 std::string_view(d->lang.text, d->lang.size) == kBlankSpacerFenceLang;
+            if (!isBlankSpacer && !st.activeQuoteSawBlock.empty()) {
+                st.activeQuoteSawBlock.back() = true;
+            }
             if (isBlankSpacer && st.pendingListMarker) {
                 st.ensureParagraphForInline();
                 st.closeParagraphIfOpen();
@@ -1728,6 +1868,7 @@ int mdEnterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
         }
         case MD_BLOCK_TABLE: {
             st.closeParagraphIfOpen();
+            if (!st.activeQuoteSawBlock.empty()) st.activeQuoteSawBlock.back() = true;
             const auto* d = static_cast<const MD_BLOCK_TABLE_DETAIL*>(detail);
             BlockAst b{};
             b.kind = BlockKind::Table;
@@ -1778,6 +1919,7 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
         case MD_BLOCK_QUOTE:
             st.closeParagraphIfOpen();
             if (!st.activeQuoteIds.empty()) st.activeQuoteIds.pop_back();
+            if (!st.activeQuoteSawBlock.empty()) st.activeQuoteSawBlock.pop_back();
             break;
         case MD_BLOCK_UL:
         case MD_BLOCK_OL:
@@ -1795,6 +1937,17 @@ int mdLeaveBlock(MD_BLOCKTYPE type, void*, void* userdata) {
             break;
         case MD_BLOCK_P: {
             st.inParagraph = false;
+            if (st.pendingCalloutFirstPara) {
+                st.tryPromotePendingCalloutHeader(false);
+            }
+            if (st.splitCalloutBodyPara) {
+                st.splitCalloutBodyPara = false;
+                if (!st.doc.blocks.empty() && st.doc.blocks.back().kind == BlockKind::Paragraph &&
+                    st.doc.blocks.back().runs.empty()) {
+                    st.doc.blocks.pop_back();
+                    break;
+                }
+            }
             if (!st.doc.blocks.empty() && st.doc.blocks.back().kind == BlockKind::Paragraph) {
                 auto& b = st.doc.blocks.back();
                 int displayMathIdx = -1;
@@ -2124,9 +2277,15 @@ int mdText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) 
             break;
         }
         case MD_TEXT_BR:
+            if (st.inParagraph && st.pendingCalloutFirstPara && st.tryPromotePendingCalloutHeader(true)) {
+                break;
+            }
             st.appendInlineRun(L"\n", false, false);
             break;
         case MD_TEXT_SOFTBR:
+            if (st.inParagraph && st.pendingCalloutFirstPara && st.tryPromotePendingCalloutHeader(true)) {
+                break;
+            }
             st.appendInlineRun(L" ", false, false);
             break;
         case MD_TEXT_ENTITY:
@@ -2150,94 +2309,6 @@ int mdText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) 
             break;
         }
     });
-}
-
-CalloutKind matchCalloutPrefix(std::wstring_view text, size_t& consumedLen) {
-    struct Spec { std::wstring_view tag; CalloutKind kind; };
-    static constexpr Spec kSpecs[] = {
-        {L"[!NOTE]", CalloutKind::Note},
-        {L"[!TIP]", CalloutKind::Tip},
-        {L"[!IMPORTANT]", CalloutKind::Important},
-        {L"[!WARNING]", CalloutKind::Warning},
-        {L"[!CAUTION]", CalloutKind::Caution},
-    };
-    for (const auto& sp : kSpecs) {
-        if (text.size() >= sp.tag.size()) {
-            bool eq = true;
-            for (size_t i = 0; i < sp.tag.size(); ++i) {
-                wchar_t c = text[i];
-                if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
-                if (c != sp.tag[i]) { eq = false; break; }
-            }
-            if (eq) {
-                size_t next = sp.tag.size();
-                if (next < text.size() && (text[next] == L'+' || text[next] == L'-')) ++next;
-                if (next == text.size() || text[next] == L' ' || text[next] == L'\t' || text[next] == L'\n') {
-                    consumedLen = next;
-                    while (consumedLen < text.size() &&
-                           (text[consumedLen] == L' ' || text[consumedLen] == L'\t' || text[consumedLen] == L'\n')) {
-                        ++consumedLen;
-                    }
-                    return sp.kind;
-                }
-            }
-        }
-    }
-    return CalloutKind::None;
-}
-
-// Detects GFM/Obsidian [!NOTE|TIP|IMPORTANT|WARNING|CAUTION] tags on the first paragraph of each quote.
-void detectQuoteCallouts(ParsedDocument& doc) {
-    std::unordered_map<uint32_t, bool> seenQuote;
-    std::vector<size_t> removeIndices;
-
-    for (size_t i = 0; i < doc.blocks.size(); ++i) {
-        auto& b = doc.blocks[i];
-        if (b.quoteIds.empty()) continue;
-        const uint32_t qid = b.quoteIds.back();
-        const bool alreadySeenInner = seenQuote[qid];
-        for (uint32_t ancestorQid : b.quoteIds) {
-            seenQuote[ancestorQid] = true;
-        }
-        if (alreadySeenInner) continue;
-
-        int outerListD = 0;
-        if (auto it = doc.quoteOuterListDepth.find(qid); it != doc.quoteOuterListDepth.end()) {
-            outerListD = it->second;
-        }
-
-        if (b.kind == BlockKind::Paragraph && b.listDepth == outerListD &&
-            !b.runs.empty() && !b.runs[0].code && !b.runs[0].math) {
-            size_t consumed = 0;
-            const CalloutKind ck = matchCalloutPrefix(b.runs[0].text, consumed);
-            if (ck != CalloutKind::None) {
-                doc.quoteCallouts[qid] = ck;
-                b.runs[0].text.erase(0, consumed);
-                if (b.runs[0].text.empty()) {
-                    b.runs.erase(b.runs.begin());
-                }
-                if (b.runs.empty()) {
-                    if (i + 1 < doc.blocks.size() &&
-                        std::find(doc.blocks[i + 1].quoteIds.begin(), doc.blocks[i + 1].quoteIds.end(), qid) !=
-                            doc.blocks[i + 1].quoteIds.end()) {
-                        auto& nextB = doc.blocks[i + 1];
-                        if (b.isListItemStart && !nextB.isListItemStart && b.listDepth == nextB.listDepth) {
-                            nextB.isListItemStart = b.isListItemStart;
-                            nextB.listOrdered = b.listOrdered;
-                            nextB.listIndex = b.listIndex;
-                            nextB.isTask = b.isTask;
-                            nextB.taskChecked = b.taskChecked;
-                        }
-                        removeIndices.push_back(i);
-                    }
-                }
-            }
-        }
-    }
-
-    for (auto it = removeIndices.rbegin(); it != removeIndices.rend(); ++it) {
-        doc.blocks.erase(doc.blocks.begin() + static_cast<ptrdiff_t>(*it));
-    }
 }
 
 // Merges adjacent BlankSpacers in the same quote chain and strips leading/trailing boundary spacers.
@@ -2346,7 +2417,6 @@ ParsedDocument parseMarkdownDoc(std::string_view utf8, bool englishUi = false) {
     if (withSpacers.size() <= std::numeric_limits<MD_SIZE>::max()) {
         md_parse(withSpacers.empty() ? "" : withSpacers.data(), static_cast<MD_SIZE>(withSpacers.size()), &parser, &st);
     }
-    detectQuoteCallouts(st.doc);
     normalizeBlankSpacers(st.doc);
     return std::move(st.doc);
 }
@@ -2476,6 +2546,7 @@ struct LaidOutTextBox {
     bool isTableCell = false;
     bool isTableRowEnd = false;
     bool isMathBlock = false;
+    bool hidden = false;
     bool hasClipRect = false;
     D2D1_RECT_F clipRect{};
     bool hasHitRect = false;
@@ -2572,6 +2643,10 @@ struct PreparedTableRow {
 struct PreparedBlock {
     BlockKind kind = BlockKind::Paragraph;
     int headingLevel = 1;
+    CalloutKind calloutKind = CalloutKind::None;
+    CalloutFold calloutFold = CalloutFold::None;
+    uint32_t calloutQuoteId = 0;
+    uint64_t calloutFoldKey = 0;
     int blankLines = 0;
     int quoteDepth = 0;
     std::vector<uint32_t> quoteIds;
@@ -2653,8 +2728,16 @@ struct VisualItem {
     int listDepth = 0;
     int quoteDepth = 0;
     CalloutKind callout = CalloutKind::None;
+    CalloutFold calloutFold = CalloutFold::None;
+    bool calloutCollapsed = false;
+    bool calloutHasBody = false;
+    uint64_t calloutFoldKey = 0;
+    float calloutCardTopY = 0.0f;
+    D2D1_RECT_F calloutIconRect{};
+    D2D1_RECT_F calloutChevronRect{};
     bool checked = false;
     bool isHeading = false;
+    bool isCalloutTitle = false;
     std::wstring label;
     float headerBottomY = 0.0f;
     D2D1_RECT_F copyBtnRect{};
@@ -2682,6 +2765,14 @@ struct CopyButtonHit {
     size_t blockIndex = 0;
 };
 
+struct CalloutToggleHit {
+    D2D1_RECT_F headerRect{};
+    D2D1_RECT_F iconRect{};
+    D2D1_RECT_F chevronRect{};
+    uint64_t foldKey = 0;
+    bool collapsed = false;
+};
+
 struct TextPos {
     int box = -1;
     uint32_t pos = 0;
@@ -2696,24 +2787,280 @@ bool posEqual(const TextPos& a, const TextPos& b) {
 }
 
 struct CalloutStyleInfo {
-    const wchar_t* title;
     COLORREF accent;
 };
 
 CalloutStyleInfo calloutStyle(CalloutKind kind, bool dark, COLORREF fallbackPrimary) {
     switch (kind) {
     case CalloutKind::Note:
-        return {L"NOTE", dark ? RGB(0x58, 0xA6, 0xFF) : RGB(0x09, 0x69, 0xDA)};
+        return {dark ? RGB(0x4D, 0x9B, 0xFF) : RGB(0x08, 0x6D, 0xDD)};
+    case CalloutKind::Abstract:
+        return {dark ? RGB(0x3B, 0xD6, 0xD1) : RGB(0x00, 0x8F, 0x9C)};
+    case CalloutKind::Info:
+        return {dark ? RGB(0x4D, 0x9B, 0xFF) : RGB(0x08, 0x6D, 0xDD)};
+    case CalloutKind::Todo:
+        return {dark ? RGB(0x4D, 0x9B, 0xFF) : RGB(0x08, 0x6D, 0xDD)};
     case CalloutKind::Tip:
-        return {L"TIP", dark ? RGB(0x3F, 0xB9, 0x50) : RGB(0x1A, 0x7F, 0x37)};
-    case CalloutKind::Important:
-        return {L"IMPORTANT", dark ? RGB(0xA3, 0x71, 0xF7) : RGB(0x82, 0x50, 0xDF)};
+        return {dark ? RGB(0x38, 0xD6, 0xC4) : RGB(0x00, 0x96, 0x88)};
+    case CalloutKind::Success:
+        return {dark ? RGB(0x44, 0xCF, 0x6E) : RGB(0x0D, 0x8A, 0x3E)};
+    case CalloutKind::Question:
+        return {dark ? RGB(0xE8, 0xB8, 0x38) : RGB(0xB8, 0x7A, 0x00)};
     case CalloutKind::Warning:
-        return {L"WARNING", dark ? RGB(0xD2, 0x99, 0x22) : RGB(0x9A, 0x67, 0x00)};
-    case CalloutKind::Caution:
-        return {L"CAUTION", dark ? RGB(0xF8, 0x51, 0x49) : RGB(0xCF, 0x22, 0x2E)};
+        return {dark ? RGB(0xF0, 0x9A, 0x3E) : RGB(0xC9, 0x5E, 0x00)};
+    case CalloutKind::Failure:
+        return {dark ? RGB(0xFB, 0x5B, 0x62) : RGB(0xD3, 0x2F, 0x43)};
+    case CalloutKind::Danger:
+        return {dark ? RGB(0xFB, 0x5B, 0x62) : RGB(0xD3, 0x2F, 0x43)};
+    case CalloutKind::Bug:
+        return {dark ? RGB(0xFB, 0x5B, 0x62) : RGB(0xD3, 0x2F, 0x43)};
+    case CalloutKind::Example:
+        return {dark ? RGB(0xA8, 0x82, 0xFF) : RGB(0x78, 0x52, 0xEE)};
+    case CalloutKind::Quote:
+        return {dark ? RGB(0x9E, 0x9E, 0x9E) : RGB(0x6E, 0x77, 0x81)};
     default:
-        return {L"", fallbackPrimary};
+        return {fallbackPrimary};
+    }
+}
+
+void drawCalloutIcon(
+    ID2D1Factory* factory,
+    ID2D1RenderTarget* rt,
+    ID2D1SolidColorBrush* br,
+    ID2D1StrokeStyle* stroke,
+    CalloutKind kind,
+    const D2D1_RECT_F& r,
+    float s) {
+    if (!rt || !br) return;
+    const float sz = std::min(r.right - r.left, r.bottom - r.top);
+    if (sz <= 1.0f) return;
+    const float ox = r.left + ((r.right - r.left) - sz) * 0.5f;
+    const float oy = r.top + ((r.bottom - r.top) - sz) * 0.5f;
+    const float sw = std::max(1.2f, std::round(1.55f * s * 2.0f) * 0.5f);
+    auto pt = [&](float u, float v) -> D2D1_POINT_2F {
+        return makePointF(ox + u * sz, oy + v * sz);
+    };
+    auto drawClosedPoly = [&](std::initializer_list<D2D1_POINT_2F> pts) {
+        if (!factory || pts.size() < 2) return;
+        ComPtr<ID2D1PathGeometry> geom;
+        if (FAILED(factory->CreatePathGeometry(geom.put())) || !geom) return;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(geom->Open(sink.put())) || !sink) return;
+        auto it = pts.begin();
+        sink->BeginFigure(*it++, D2D1_FIGURE_BEGIN_HOLLOW);
+        for (; it != pts.end(); ++it) sink->AddLine(*it);
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (SUCCEEDED(sink->Close())) {
+            rt->DrawGeometry(geom.get(), br, sw, stroke);
+        }
+    };
+
+    switch (kind) {
+    case CalloutKind::Note: {
+        // Lucide pencil
+        drawClosedPoly({pt(0.15f, 0.85f), pt(0.21f, 0.61f), pt(0.68f, 0.14f), pt(0.86f, 0.32f), pt(0.39f, 0.79f)});
+        rt->DrawLine(pt(0.58f, 0.24f), pt(0.76f, 0.42f), br, sw, stroke);
+        break;
+    }
+    case CalloutKind::Abstract: {
+        // Lucide clipboard-list
+        const D2D1_ROUNDED_RECT clip = makeRoundedRect(
+            ox + 0.34f * sz, oy + 0.10f * sz, ox + 0.66f * sz, oy + 0.25f * sz, 0.05f * sz);
+        rt->DrawRoundedRectangle(&clip, br, sw, stroke);
+        if (factory) {
+            ComPtr<ID2D1PathGeometry> geom;
+            if (SUCCEEDED(factory->CreatePathGeometry(geom.put())) && geom) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(geom->Open(sink.put())) && sink) {
+                    sink->BeginFigure(pt(0.34f, 0.18f), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink->AddLine(pt(0.20f, 0.18f));
+                    sink->AddLine(pt(0.20f, 0.88f));
+                    sink->AddLine(pt(0.80f, 0.88f));
+                    sink->AddLine(pt(0.80f, 0.18f));
+                    sink->AddLine(pt(0.66f, 0.18f));
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    if (SUCCEEDED(sink->Close())) {
+                        rt->DrawGeometry(geom.get(), br, sw, stroke);
+                    }
+                }
+            }
+        }
+        rt->DrawLine(pt(0.34f, 0.44f), pt(0.66f, 0.44f), br, sw, stroke);
+        rt->DrawLine(pt(0.34f, 0.60f), pt(0.66f, 0.60f), br, sw, stroke);
+        rt->DrawLine(pt(0.34f, 0.75f), pt(0.56f, 0.75f), br, sw, stroke);
+        break;
+    }
+    case CalloutKind::Info: {
+        // Lucide info
+        const D2D1_ELLIPSE ring{pt(0.50f, 0.50f), 0.41f * sz, 0.41f * sz};
+        rt->DrawEllipse(&ring, br, sw, stroke);
+        rt->DrawLine(pt(0.50f, 0.46f), pt(0.50f, 0.72f), br, sw, stroke);
+        const D2D1_ELLIPSE dot{pt(0.50f, 0.29f), 0.06f * sz, 0.06f * sz};
+        rt->FillEllipse(&dot, br);
+        break;
+    }
+    case CalloutKind::Todo: {
+        // Lucide check-circle-2
+        const D2D1_ELLIPSE ring{pt(0.50f, 0.50f), 0.41f * sz, 0.41f * sz};
+        rt->DrawEllipse(&ring, br, sw, stroke);
+        rt->DrawLine(pt(0.31f, 0.51f), pt(0.45f, 0.65f), br, sw, stroke);
+        rt->DrawLine(pt(0.45f, 0.65f), pt(0.71f, 0.37f), br, sw, stroke);
+        break;
+    }
+    case CalloutKind::Tip: {
+        // Lucide flame
+        if (factory) {
+            ComPtr<ID2D1PathGeometry> geom;
+            if (SUCCEEDED(factory->CreatePathGeometry(geom.put())) && geom) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(geom->Open(sink.put())) && sink) {
+                    sink->BeginFigure(pt(0.50f, 0.90f), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink->AddBezier(D2D1_BEZIER_SEGMENT{pt(0.76f, 0.90f), pt(0.86f, 0.68f), pt(0.77f, 0.45f)});
+                    sink->AddBezier(D2D1_BEZIER_SEGMENT{pt(0.71f, 0.30f), pt(0.60f, 0.21f), pt(0.52f, 0.10f)});
+                    sink->AddBezier(D2D1_BEZIER_SEGMENT{pt(0.50f, 0.25f), pt(0.42f, 0.34f), pt(0.36f, 0.40f)});
+                    sink->AddBezier(D2D1_BEZIER_SEGMENT{pt(0.34f, 0.32f), pt(0.30f, 0.27f), pt(0.27f, 0.26f)});
+                    sink->AddBezier(D2D1_BEZIER_SEGMENT{pt(0.18f, 0.44f), pt(0.16f, 0.70f), pt(0.30f, 0.83f)});
+                    sink->AddBezier(D2D1_BEZIER_SEGMENT{pt(0.36f, 0.88f), pt(0.43f, 0.90f), pt(0.50f, 0.90f)});
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if (SUCCEEDED(sink->Close())) {
+                        rt->DrawGeometry(geom.get(), br, sw, stroke);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case CalloutKind::Success: {
+        // Lucide check
+        const float boldSw = sw * 1.15f;
+        rt->DrawLine(pt(0.16f, 0.54f), pt(0.39f, 0.77f), br, boldSw, stroke);
+        rt->DrawLine(pt(0.39f, 0.77f), pt(0.85f, 0.26f), br, boldSw, stroke);
+        break;
+    }
+    case CalloutKind::Question: {
+        // Lucide help-circle
+        const D2D1_ELLIPSE ring{pt(0.50f, 0.50f), 0.41f * sz, 0.41f * sz};
+        rt->DrawEllipse(&ring, br, sw, stroke);
+        if (factory) {
+            ComPtr<ID2D1PathGeometry> geom;
+            if (SUCCEEDED(factory->CreatePathGeometry(geom.put())) && geom) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(geom->Open(sink.put())) && sink) {
+                    sink->BeginFigure(pt(0.37f, 0.37f), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink->AddBezier(D2D1_BEZIER_SEGMENT{pt(0.37f, 0.25f), pt(0.63f, 0.25f), pt(0.63f, 0.38f)});
+                    sink->AddBezier(D2D1_BEZIER_SEGMENT{pt(0.63f, 0.47f), pt(0.50f, 0.48f), pt(0.50f, 0.57f)});
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    if (SUCCEEDED(sink->Close())) {
+                        rt->DrawGeometry(geom.get(), br, sw, stroke);
+                    }
+                }
+            }
+        }
+        const D2D1_ELLIPSE dot{pt(0.50f, 0.72f), 0.058f * sz, 0.058f * sz};
+        rt->FillEllipse(&dot, br);
+        break;
+    }
+    case CalloutKind::Warning: {
+        // Lucide alert-triangle
+        drawClosedPoly({pt(0.50f, 0.13f), pt(0.89f, 0.84f), pt(0.11f, 0.84f)});
+        rt->DrawLine(pt(0.50f, 0.38f), pt(0.50f, 0.58f), br, sw, stroke);
+        const D2D1_ELLIPSE dot{pt(0.50f, 0.72f), 0.055f * sz, 0.055f * sz};
+        rt->FillEllipse(&dot, br);
+        break;
+    }
+    case CalloutKind::Failure: {
+        // Lucide x
+        const float boldSw = sw * 1.15f;
+        rt->DrawLine(pt(0.22f, 0.22f), pt(0.78f, 0.78f), br, boldSw, stroke);
+        rt->DrawLine(pt(0.78f, 0.22f), pt(0.22f, 0.78f), br, boldSw, stroke);
+        break;
+    }
+    case CalloutKind::Danger: {
+        // Lucide zap
+        drawClosedPoly({
+            pt(0.56f, 0.10f), pt(0.18f, 0.55f), pt(0.48f, 0.55f),
+            pt(0.44f, 0.90f), pt(0.82f, 0.45f), pt(0.52f, 0.45f)
+        });
+        break;
+    }
+    case CalloutKind::Bug: {
+        // Lucide bug
+        const D2D1_ELLIPSE body{pt(0.50f, 0.59f), 0.22f * sz, 0.27f * sz};
+        rt->DrawEllipse(&body, br, sw, stroke);
+        const D2D1_ELLIPSE head{pt(0.50f, 0.25f), 0.11f * sz, 0.08f * sz};
+        rt->DrawEllipse(&head, br, sw, stroke);
+        rt->DrawLine(pt(0.42f, 0.18f), pt(0.32f, 0.09f), br, sw, stroke);
+        rt->DrawLine(pt(0.58f, 0.18f), pt(0.68f, 0.09f), br, sw, stroke);
+        rt->DrawLine(pt(0.28f, 0.47f), pt(0.13f, 0.41f), br, sw, stroke);
+        rt->DrawLine(pt(0.27f, 0.59f), pt(0.10f, 0.59f), br, sw, stroke);
+        rt->DrawLine(pt(0.29f, 0.72f), pt(0.14f, 0.79f), br, sw, stroke);
+        rt->DrawLine(pt(0.72f, 0.47f), pt(0.87f, 0.41f), br, sw, stroke);
+        rt->DrawLine(pt(0.73f, 0.59f), pt(0.90f, 0.59f), br, sw, stroke);
+        rt->DrawLine(pt(0.71f, 0.72f), pt(0.86f, 0.79f), br, sw, stroke);
+        rt->DrawLine(pt(0.50f, 0.36f), pt(0.50f, 0.85f), br, sw, stroke);
+        break;
+    }
+    case CalloutKind::Example: {
+        // Lucide list
+        const float dotR = 0.055f * sz;
+        for (float vy : {0.26f, 0.50f, 0.74f}) {
+            const D2D1_ELLIPSE dot{pt(0.18f, vy), dotR, dotR};
+            rt->FillEllipse(&dot, br);
+            rt->DrawLine(pt(0.34f, vy), pt(0.86f, vy), br, sw, stroke);
+        }
+        break;
+    }
+    case CalloutKind::Quote: {
+        // Lucide quote
+        auto drawMark = [&](float x0) {
+            const D2D1_ROUNDED_RECT box = makeRoundedRect(
+                ox + x0 * sz, oy + 0.24f * sz, ox + (x0 + 0.28f) * sz, oy + 0.52f * sz, 0.06f * sz);
+            rt->DrawRoundedRectangle(&box, br, sw, stroke);
+            if (factory) {
+                ComPtr<ID2D1PathGeometry> geom;
+                if (SUCCEEDED(factory->CreatePathGeometry(geom.put())) && geom) {
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(geom->Open(sink.put())) && sink) {
+                        sink->BeginFigure(pt(x0 + 0.28f, 0.48f), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink->AddBezier(D2D1_BEZIER_SEGMENT{
+                            pt(x0 + 0.28f, 0.68f), pt(x0 + 0.18f, 0.76f), pt(x0 + 0.08f, 0.78f)});
+                        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                        if (SUCCEEDED(sink->Close())) {
+                            rt->DrawGeometry(geom.get(), br, sw, stroke);
+                        }
+                    }
+                }
+            }
+        };
+        drawMark(0.13f);
+        drawMark(0.57f);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void drawCalloutChevron(
+    ID2D1RenderTarget* rt,
+    ID2D1SolidColorBrush* br,
+    ID2D1StrokeStyle* stroke,
+    const D2D1_RECT_F& r,
+    bool collapsed,
+    float s) {
+    if (!rt || !br) return;
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    const float arm = std::min(r.right - r.left, r.bottom - r.top) * 0.26f;
+    const float sw = std::max(1.3f, std::round(1.65f * s * 2.0f) * 0.5f);
+    if (collapsed) {
+        // Right-pointing chevron '>'
+        rt->DrawLine(makePointF(cx - arm * 0.55f, cy - arm), makePointF(cx + arm * 0.55f, cy), br, sw, stroke);
+        rt->DrawLine(makePointF(cx + arm * 0.55f, cy), makePointF(cx - arm * 0.55f, cy + arm), br, sw, stroke);
+    } else {
+        // Downward chevron 'v'
+        rt->DrawLine(makePointF(cx - arm, cy - arm * 0.45f), makePointF(cx, cy + arm * 0.55f), br, sw, stroke);
+        rt->DrawLine(makePointF(cx, cy + arm * 0.55f), makePointF(cx + arm, cy - arm * 0.45f), br, sw, stroke);
     }
 }
 
@@ -3044,6 +3391,7 @@ struct MarkdownPreview::Impl {
     COLORREF cachedDotColor = 0;
     BYTE cachedDotAlpha = 0;
     ComPtr<ID2D1StrokeStyle> dashedStrokeStyle;
+    ComPtr<ID2D1StrokeStyle> roundStrokeStyle;
     ComPtr<D2DTextRenderer> textRenderer;
     DibBackbuffer backbuffer;
     bool backbufferValid = false;
@@ -3056,7 +3404,6 @@ struct MarkdownPreview::Impl {
     ComPtr<IDWriteTextFormat> listNumFmt;
     ComPtr<IDWriteTextFormat> codeLangFmt;
     ComPtr<IDWriteTextFormat> copyBtnFmt;
-    ComPtr<IDWriteTextFormat> calloutTitleFmt;
     ComPtr<IDWriteTextFormat> mindmapBadgeFmt;
     ComPtr<IDWriteTextFormat> mindmapHintFmt;
 
@@ -3138,6 +3485,8 @@ struct MarkdownPreview::Impl {
     std::vector<PreparedBlock> preparedBlocks;
     std::vector<VisualItem> visuals;
     std::vector<CopyButtonHit> copyButtons;
+    std::vector<CalloutToggleHit> calloutToggles;
+    std::unordered_map<uint64_t, bool> calloutFoldOverrides;
     std::vector<MindmapRuntimeState> mindmapStates;
     std::vector<FlowchartRuntimeState> flowchartStates;
 
@@ -3208,6 +3557,7 @@ struct MarkdownPreview::Impl {
     std::wstring hoveredHref;
     int hoveredCopyBlock = -1;
     int copiedBlock = -1;
+    uint64_t hoveredCalloutToggleKey = 0;
 
     int activeMindmapBlock = -1;
     int hoveredMindmapIdx = -1;
@@ -3283,6 +3633,17 @@ struct MarkdownPreview::Impl {
             props.dashOffset = 0.0f;
             static constexpr FLOAT kDashes[] = {4.5f, 3.5f};
             d2dFactory->CreateStrokeStyle(&props, kDashes, 2, dashedStrokeStyle.put());
+        }
+        if (!roundStrokeStyle && d2dFactory) {
+            D2D1_STROKE_STYLE_PROPERTIES props{};
+            props.startCap = D2D1_CAP_STYLE_ROUND;
+            props.endCap = D2D1_CAP_STYLE_ROUND;
+            props.dashCap = D2D1_CAP_STYLE_ROUND;
+            props.lineJoin = D2D1_LINE_JOIN_ROUND;
+            props.miterLimit = 10.0f;
+            props.dashStyle = D2D1_DASH_STYLE_SOLID;
+            props.dashOffset = 0.0f;
+            d2dFactory->CreateStrokeStyle(&props, nullptr, 0, roundStrokeStyle.put());
         }
         if (!dwriteFactory) {
             const HRESULT hr = createDWriteFactoryDynamic(
@@ -4570,13 +4931,19 @@ struct MarkdownPreview::Impl {
         uint64_t h = 0x9e3779b97f4a7c15ULL;
         hashCombineU64(h, static_cast<uint64_t>(b.kind));
         hashCombineU64(h, static_cast<uint64_t>(b.headingLevel));
+        hashCombineU64(h, static_cast<uint64_t>(b.calloutKind));
+        hashCombineU64(h, static_cast<uint64_t>(b.calloutFold));
+        hashCombineU64(h, static_cast<uint64_t>(b.calloutQuoteId));
+        hashCombineU64(h, b.calloutFoldKey);
         hashCombineU64(h, static_cast<uint64_t>(b.blankLines));
         hashCombineU64(h, static_cast<uint64_t>(b.quoteDepth));
         hashCombineU64(h, static_cast<uint64_t>(b.quoteIds.size()));
         for (const uint32_t qid : b.quoteIds) {
             hashCombineU64(h, qid);
             if (auto it = doc.quoteCallouts.find(qid); it != doc.quoteCallouts.end()) {
-                hashCombineU64(h, static_cast<uint64_t>(it->second));
+                hashCombineU64(h, static_cast<uint64_t>(it->second.kind));
+                hashCombineU64(h, static_cast<uint64_t>(it->second.fold));
+                hashCombineU64(h, it->second.foldKey);
             }
             if (auto it = doc.quoteOuterListDepth.find(qid); it != doc.quoteOuterListDepth.end()) {
                 hashCombineU64(h, static_cast<uint64_t>(it->second));
@@ -4591,6 +4958,7 @@ struct MarkdownPreview::Impl {
 
         switch (b.kind) {
         case BlockKind::Heading:
+        case BlockKind::CalloutHeader:
         case BlockKind::Paragraph:
             hashInlineRuns(h, b.runs);
             break;
@@ -4651,6 +5019,7 @@ struct MarkdownPreview::Impl {
         lastSbPos = -1;
         visuals.clear();
         copyButtons.clear();
+        calloutToggles.clear();
         visualBins.clear();
         textBoxBins.clear();
         invalidateAllTiles();
@@ -4731,10 +5100,6 @@ struct MarkdownPreview::Impl {
             DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true,
             DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        calloutTitleFmt = createTextFormat(bodyEnFont(), std::max(11.0f * s, baseFontPx * 0.82f),
-            DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true,
-            DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
         mindmapBadgeFmt = createTextFormat(bodyEnFont(), std::max(9.0f * s, baseFontPx * 0.68f),
             DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true,
             DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -4794,6 +5159,7 @@ struct MarkdownPreview::Impl {
                         reused.blockContentHash = blkHash;
 
                         if (reused.kind == BlockKind::Heading ||
+                            reused.kind == BlockKind::CalloutHeader ||
                             reused.kind == BlockKind::Paragraph ||
                             reused.kind == BlockKind::CodeBlock ||
                             reused.kind == BlockKind::MathBlock) {
@@ -4879,6 +5245,10 @@ struct MarkdownPreview::Impl {
             PreparedBlock pb{};
             pb.kind = b.kind;
             pb.headingLevel = b.headingLevel;
+            pb.calloutKind = b.calloutKind;
+            pb.calloutFold = b.calloutFold;
+            pb.calloutQuoteId = b.calloutQuoteId;
+            pb.calloutFoldKey = b.calloutFoldKey;
             pb.blankLines = b.blankLines;
             pb.quoteDepth = b.quoteDepth;
             pb.quoteIds = b.quoteIds;
@@ -4914,9 +5284,25 @@ struct MarkdownPreview::Impl {
                     &mathBoxCache, largeDoc, atomicPillBudgetPtr);
                 break;
             }
+            case BlockKind::CalloutHeader: {
+                const auto cs = calloutStyle(b.calloutKind, palette.dark, palette.primary);
+                const float titleFontPx = baseFontPx;
+                const float titleLineSpacing = std::ceil(titleFontPx * 1.48f);
+                const float titleLineBaseline = std::round(titleLineSpacing * 0.74f);
+                const float titlePillH = std::ceil(titleFontPx * 1.36f);
+                const float titlePillR = std::clamp(std::round(titlePillH * 0.24f), 4.0f * s, 6.0f * s);
+                pb.textBoxIndex = buildRichTextBox(
+                    b.runs, titleFontPx, titleLineSpacing, titleLineBaseline,
+                    titlePillH, titlePillR, unifiedCodeFontPx, s,
+                    toD2dColor(cs.accent), true, false, DWRITE_TEXT_ALIGNMENT_LEADING, false, false, false,
+                    &mathBoxCache, largeDoc, atomicPillBudgetPtr);
+                break;
+            }
             case BlockKind::Paragraph: {
-                const bool inQuote = b.quoteDepth > 0;
-                const D2D1_COLOR_F pColor = inQuote
+                const bool inCallout = !b.quoteIds.empty() &&
+                    parsed.quoteCallouts.find(b.quoteIds.back()) != parsed.quoteCallouts.end();
+                const bool inPlainQuote = b.quoteDepth > 0 && !inCallout;
+                const D2D1_COLOR_F pColor = inPlainQuote
                     ? toD2dColor(palette.onSurfaceVariant)
                     : toD2dColor(palette.onSurface);
                 pb.textBoxIndex = buildRichTextBox(
@@ -5141,6 +5527,7 @@ struct MarkdownPreview::Impl {
         shrinkVectorIfOversized(preparedBlocks);
         shrinkVectorIfOversized(visuals);
         shrinkVectorIfOversized(copyButtons);
+        shrinkVectorIfOversized(calloutToggles);
     }
 
     // ----------------------------------------------------------------------------
@@ -5987,6 +6374,81 @@ struct MarkdownPreview::Impl {
         return ry;
     }
 
+    bool isCalloutCollapsed(uint32_t qid) const {
+        const auto it = parsed.quoteCallouts.find(qid);
+        if (it == parsed.quoteCallouts.end()) return false;
+        const auto& info = it->second;
+        if (info.fold == CalloutFold::None) return false;
+        if (printMode) {
+            return info.fold == CalloutFold::Collapsed;
+        }
+        if (const auto ov = calloutFoldOverrides.find(info.foldKey); ov != calloutFoldOverrides.end()) {
+            return ov->second;
+        }
+        return info.fold == CalloutFold::Collapsed;
+    }
+
+    bool isBlockHiddenByCollapse(const PreparedBlock& b) const {
+        if (b.quoteIds.empty()) return false;
+        const size_t checkCount = (b.kind == BlockKind::CalloutHeader)
+            ? (b.quoteIds.size() - 1u)
+            : b.quoteIds.size();
+        for (size_t k = 0; k < checkCount; ++k) {
+            if (isCalloutCollapsed(b.quoteIds[k])) return true;
+        }
+        return false;
+    }
+
+    bool hasVisibleBodyAfterHeader(size_t headerIdx, uint32_t qid) const {
+        if (isCalloutCollapsed(qid)) return false;
+        if (headerIdx + 1u >= preparedBlocks.size()) return false;
+        const auto& next = preparedBlocks[headerIdx + 1u];
+        return std::find(next.quoteIds.begin(), next.quoteIds.end(), qid) != next.quoteIds.end();
+    }
+
+    void pruneCalloutFoldOverrides() {
+        if (calloutFoldOverrides.empty()) return;
+        for (auto it = calloutFoldOverrides.begin(); it != calloutFoldOverrides.end();) {
+            bool found = false;
+            for (const auto& [qid, info] : parsed.quoteCallouts) {
+                (void)qid;
+                if (info.fold != CalloutFold::None && info.foldKey == it->first) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) it = calloutFoldOverrides.erase(it);
+            else ++it;
+        }
+    }
+
+    void toggleCalloutFold(uint64_t foldKey, bool currentlyCollapsed) {
+        if (foldKey == 0) return;
+        calloutFoldOverrides[foldKey] = !currentlyCollapsed;
+        selAnchor = {};
+        selFocus = {};
+        hoveredHref.clear();
+        reflowDirty = true;
+        backbufferValid = false;
+        resetPaintRetry();
+        if (hwnd) {
+            syncLayoutAndScrollBar();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (frameWakeCallback) frameWakeCallback();
+    }
+
+    const CalloutToggleHit* hitTestCalloutToggle(float xPx, float yPx) const {
+        for (const auto& hit : calloutToggles) {
+            if (ptInRectF(hit.headerRect, xPx, yPx) ||
+                ptInRectF(hit.iconRect, xPx, yPx) ||
+                ptInRectF(hit.chevronRect, xPx, yPx)) {
+                return &hit;
+            }
+        }
+        return nullptr;
+    }
+
     // Stage 2 layout: positions PreparedBlocks into flat document-space VisualItems for (widthPx, heightPx)
     // without re-parsing Markdown. Uses viewport-priority incremental layout both during interactive
     // resize (>40 blocks) and on initial/full reflow of large documents (>160 blocks), scheduling
@@ -6033,6 +6495,10 @@ struct MarkdownPreview::Impl {
         }
         visuals.clear();
         copyButtons.clear();
+        calloutToggles.clear();
+        for (auto& tb : textBoxes) {
+            tb.hidden = false;
+        }
 
         const int dpi = currentDpi();
         const float s = dpi / 96.0f;
@@ -6061,6 +6527,10 @@ struct MarkdownPreview::Impl {
         const float quoteInnerRight = 0.0f;
         const float quoteTopPad = std::round(2.0f * s);
         const float quoteBotPad = std::round(2.0f * s);
+        const float calloutPadX = std::round(14.0f * s);
+        const float calloutTopPad = std::round(10.0f * s);
+        const float calloutBotPad = std::round(10.0f * s);
+        const float calloutCardRadius = std::min(containerRadius, std::round(10.0f * s));
 
         ResizeAnchor activeAnchor = resizeAnchor;
         if (preserveAnchor && (!activeAnchor.valid || activeAnchor.blockIndex >= preparedBlocks.size())) {
@@ -6075,6 +6545,10 @@ struct MarkdownPreview::Impl {
             std::vector<float> estHeights(preparedBlocks.size(), bodyLineSpacing);
             for (size_t i = 0; i < preparedBlocks.size(); ++i) {
                 const auto& pb = preparedBlocks[i];
+                if (isBlockHiddenByCollapse(pb)) {
+                    estHeights[i] = 0.0f;
+                    continue;
+                }
                 if (pb.lastExactWidth > 0.0f) {
                     const float approxW = std::max(60.0f * s, contentW - pb.listDepth * listIndentStep);
                     if (!pb.didWrapAtExactWidth && approxW >= pb.unwrappedBlockWidth + 1.0f &&
@@ -6087,8 +6561,9 @@ struct MarkdownPreview::Impl {
                     }
                 } else if (pb.cachedBlockHeight > 0.0f) {
                     estHeights[i] = pb.cachedBlockHeight;
-                } else if ((pb.kind == BlockKind::Heading || pb.kind == BlockKind::Paragraph ||
-                            pb.kind == BlockKind::CodeBlock) && pb.textBoxIndex < textBoxes.size() &&
+                } else if ((pb.kind == BlockKind::Heading || pb.kind == BlockKind::CalloutHeader ||
+                            pb.kind == BlockKind::Paragraph || pb.kind == BlockKind::CodeBlock) &&
+                           pb.textBoxIndex < textBoxes.size() &&
                            textBoxes[pb.textBoxIndex].height > 0.0f) {
                     estHeights[i] = textBoxes[pb.textBoxIndex].height;
                 } else if (pb.kind == BlockKind::Table && !pb.tableRows.empty()) {
@@ -6119,6 +6594,7 @@ struct MarkdownPreview::Impl {
             float contentLeft = 0.0f;
             float contentRight = 0.0f;
             float radius = 0.0f;
+            float botPad = 0.0f;
             int depth = 1;
             CalloutKind callout = CalloutKind::None;
         };
@@ -6155,7 +6631,7 @@ struct MarkdownPreview::Impl {
             while (openQuotes.size() > targetDepth) {
                 const auto q = openQuotes.back();
                 openQuotes.pop_back();
-                y += quoteBotPad;
+                y += q.botPad;
                 if (q.visualIdx != kNoVisual && q.visualIdx < visuals.size()) {
                     visuals[q.visualIdx].rect.bottom = y;
                 }
@@ -6209,6 +6685,34 @@ struct MarkdownPreview::Impl {
 
         for (size_t i = 0; i < preparedBlocks.size(); ++i) {
             auto& b = preparedBlocks[i];
+            if (isBlockHiddenByCollapse(b)) {
+                auto hideBox = [&](size_t tbIdx) {
+                    if (tbIdx < textBoxes.size()) textBoxes[tbIdx].hidden = true;
+                };
+                switch (b.kind) {
+                case BlockKind::Heading:
+                case BlockKind::CalloutHeader:
+                case BlockKind::Paragraph:
+                case BlockKind::CodeBlock:
+                case BlockKind::MathBlock:
+                case BlockKind::MindmapBlock:
+                case BlockKind::FlowchartBlock:
+                    hideBox(b.textBoxIndex);
+                    break;
+                case BlockKind::Table:
+                    for (const auto& row : b.tableRows) {
+                        for (const size_t tbIdx : row.cellBoxIndices) hideBox(tbIdx);
+                    }
+                    break;
+                case BlockKind::Hr:
+                case BlockKind::BlankSpacer:
+                    break;
+                }
+                b.cachedBlockTopY = y;
+                b.cachedBlockHeight = 0.0f;
+                pushAnchor(b.sourceStartLine, y);
+                continue;
+            }
             const bool inExact = (i >= exactStart && i < exactEnd);
 
             size_t common = 0;
@@ -6226,14 +6730,13 @@ struct MarkdownPreview::Impl {
                 }
             }
 
-            bool openedCalloutHeader = false;
-            float calloutTopY = y;
+            const bool openedCalloutHeader = false;
+            const float calloutTopY = y;
             for (size_t d = common; d < b.quoteIds.size(); ++d) {
                 const uint32_t qid = b.quoteIds[d];
                 if (openQuotes.empty() && i > 0) {
                     y += std::round(2.0f * s);
                 }
-                const float cardStartY = y;
                 int outerListD = 0;
                 if (auto it = parsed.quoteOuterListDepth.find(qid); it != parsed.quoteOuterListDepth.end()) {
                     outerListD = it->second;
@@ -6254,42 +6757,39 @@ struct MarkdownPreview::Impl {
 
                 CalloutKind ck = CalloutKind::None;
                 if (auto it = parsed.quoteCallouts.find(qid); it != parsed.quoteCallouts.end()) {
-                    ck = it->second;
+                    ck = it->second.kind;
                 }
 
-                const float qRadius = currentContainerRadius();
+                const bool isCallout = (ck != CalloutKind::None);
+                const float qPadL = isCallout ? calloutPadX : quoteInnerLeft;
+                const float qPadR = isCallout ? calloutPadX : quoteInnerRight;
+                const float qTopP = isCallout ? calloutTopPad : quoteTopPad;
+                const float qBotP = isCallout ? calloutBotPad : quoteBotPad;
+                float qRadius = isCallout ? calloutCardRadius : currentContainerRadius();
+                if (isCallout && !openQuotes.empty() && openQuotes.back().callout != CalloutKind::None) {
+                    qRadius = apple::concentricRadius(
+                        openQuotes.back().radius,
+                        apple::kQuoteInnerPadDp * s,
+                        apple::kMinNestedRadiusDp * s);
+                }
+
                 ActiveQuote aq{};
                 aq.id = qid;
                 aq.startY = y;
                 aq.left = outerLeft;
                 aq.right = std::max(outerLeft + 80.0f * s, outerRight);
-                aq.contentLeft = aq.left + quoteInnerLeft;
-                aq.contentRight = std::max(aq.contentLeft + 60.0f * s, aq.right - quoteInnerRight);
+                aq.contentLeft = aq.left + qPadL;
+                aq.contentRight = std::max(aq.contentLeft + 60.0f * s, aq.right - qPadR);
                 aq.radius = qRadius;
+                aq.botPad = qBotP;
                 aq.depth = static_cast<int>(d + 1);
                 aq.callout = ck;
                 if (inExact) {
-                    materializeOpenQuote(aq, y + quoteTopPad);
+                    materializeOpenQuote(aq, y + qTopP);
                 }
                 openQuotes.push_back(aq);
 
-                y += quoteTopPad;
-
-                if (ck != CalloutKind::None) {
-                    if (!openedCalloutHeader) {
-                        openedCalloutHeader = true;
-                        calloutTopY = cardStartY;
-                    }
-                    const float hdrH = std::round(22.0f * s);
-                    if (inExact) {
-                        VisualItem ch{};
-                        ch.kind = VisualItem::Kind::CalloutHeader;
-                        ch.rect = makeRectF(aq.contentLeft, y, aq.contentRight, y + hdrH);
-                        ch.callout = ck;
-                        visuals.push_back(std::move(ch));
-                    }
-                    y += hdrH + std::round(4.0f * s);
-                }
+                y += qTopP;
             }
 
             const bool isLastInInnerQuote = !openQuotes.empty() &&
@@ -6391,6 +6891,123 @@ struct MarkdownPreview::Impl {
                 }
                 pushAnchor(b.sourceStartLine, blockSpanTopY);
                 pushAnchor(endAnchorLine, std::max(blockSpanTopY, blockSpanBotY));
+                break;
+            }
+
+            case BlockKind::CalloutHeader: {
+                auto& tb = textBoxes[b.textBoxIndex];
+                const float iconSize = std::round(std::clamp(baseFontPx * 0.96f, 14.0f * s, 20.0f * s));
+                const float iconGap = std::round(8.0f * s);
+                const float chevronSize = std::round(std::clamp(baseFontPx * 0.80f, 12.0f * s, 16.0f * s));
+                const float chevronGap = std::round(8.0f * s);
+                const bool foldable = (b.calloutFold != CalloutFold::None);
+                const bool collapsed = isCalloutCollapsed(b.calloutQuoteId);
+                const float headerLeft = blockLeft;
+                const float headerRight = blockLeft + blockW;
+                const float titleLeft = headerLeft + iconSize + iconGap;
+                const float titleRight = foldable
+                    ? std::max(titleLeft + 40.0f * s, headerRight - chevronSize - chevronGap)
+                    : headerRight;
+                const float titleW = std::max(40.0f * s, titleRight - titleLeft);
+                b.cachedTargetWidth = titleW;
+
+                const float headerTop = y;
+                const float cardTopY = openQuotes.empty() ? headerTop : openQuotes.back().startY;
+                float textH = std::max(tb.minLineHeight, iconSize);
+                if (inExact) {
+                    tb.x = titleLeft;
+                    tb.y = headerTop;
+                    if (!tb.layout && tb.canEvict && tb.needsReflow(titleW)) {
+                        ensureTextBoxLayout(tb);
+                    }
+                    tb.reflowWidth(titleW);
+                    const float headerH = std::max(tb.height, iconSize);
+                    if (tb.height < headerH) {
+                        tb.y = headerTop + std::round((headerH - tb.height) * 0.5f);
+                    }
+                    textH = headerH;
+                    b.lastExactWidth = titleW;
+                    b.lastExactContentH = headerH;
+                    b.lastExactMinH = std::max(tb.minLineHeight, iconSize);
+                    b.didWrapAtExactWidth = tb.didSoftWrap;
+                    b.unwrappedBlockWidth = tb.unwrappedWidth;
+                    b.reflowStale = false;
+
+                    const float opticalCenterY = tb.y + tb.firstLineBaseline - baseFontPx * 0.34f;
+                    const float iconTop = std::clamp(
+                        std::round(opticalCenterY - iconSize * 0.5f),
+                        headerTop,
+                        std::max(headerTop, headerTop + headerH - iconSize));
+                    const D2D1_RECT_F iconR = makeRectF(headerLeft, iconTop, headerLeft + iconSize, iconTop + iconSize);
+                    D2D1_RECT_F chevR{};
+                    if (foldable) {
+                        const float chevTop = std::clamp(
+                            std::round(opticalCenterY - chevronSize * 0.5f),
+                            headerTop,
+                            std::max(headerTop, headerTop + headerH - chevronSize));
+                        chevR = makeRectF(headerRight - chevronSize, chevTop, headerRight, chevTop + chevronSize);
+                    }
+
+                    const D2D1_RECT_F hdrRect = makeRectF(headerLeft, headerTop, headerRight, headerTop + headerH);
+                    emitListMarker(b, markerAnchorX, tb.y, tb.firstLineBaseline, tb.minLineHeight);
+
+                    const bool hasBody = hasVisibleBodyAfterHeader(i, b.calloutQuoteId);
+                    VisualItem ch{};
+                    ch.kind = VisualItem::Kind::CalloutHeader;
+                    ch.rect = hdrRect;
+                    ch.radius = std::round(6.0f * s);
+                    ch.callout = b.calloutKind;
+                    ch.calloutFold = b.calloutFold;
+                    ch.calloutCollapsed = collapsed;
+                    ch.calloutHasBody = hasBody;
+                    ch.calloutFoldKey = b.calloutFoldKey;
+                    ch.calloutCardTopY = cardTopY;
+                    ch.calloutIconRect = iconR;
+                    ch.calloutChevronRect = chevR;
+                    ch.blockIndex = i;
+                    visuals.push_back(std::move(ch));
+
+                    auto titleVis = VisualItem::make(VisualItem::Kind::TextBoxRef,
+                        makeRectF(tb.x, tb.y, tb.x + tb.width, tb.y + tb.height), 0.0f, b.textBoxIndex);
+                    titleVis.isCalloutTitle = true;
+                    titleVis.calloutCardTopY = cardTopY;
+                    titleVis.blockIndex = i;
+                    visuals.push_back(std::move(titleVis));
+
+                    if (!printMode && foldable) {
+                        const float padHit = std::round(4.0f * s);
+                        const D2D1_RECT_F hitHdr = makeRectF(
+                            hdrRect.left - padHit, hdrRect.top - padHit,
+                            hdrRect.right + padHit, hdrRect.bottom + padHit);
+                        const D2D1_RECT_F hitIcon = makeRectF(
+                            iconR.left - padHit, iconR.top - padHit,
+                            iconR.right + padHit, iconR.bottom + padHit);
+                        const D2D1_RECT_F hitChev = makeRectF(
+                            chevR.left - padHit, chevR.top - padHit,
+                            chevR.right + padHit, chevR.bottom + padHit);
+                        calloutToggles.push_back({hitHdr, hitIcon, hitChev, b.calloutFoldKey, collapsed});
+                    }
+                } else {
+                    if (b.lastExactWidth > 0.0f) {
+                        if (!b.didWrapAtExactWidth && titleW >= b.unwrappedBlockWidth + 1.0f &&
+                            b.lastExactWidth >= b.unwrappedBlockWidth + 1.0f) {
+                            textH = b.lastExactContentH;
+                        } else {
+                            textH = estimateScaledBlockHeight(
+                                b.lastExactWidth, b.lastExactContentH, titleW, std::max(tb.minLineHeight, iconSize));
+                        }
+                    } else if (tb.height > 0.0f) {
+                        textH = std::max(tb.height, iconSize);
+                    }
+                    b.reflowStale = true;
+                }
+
+                blockSpanTopY = cardTopY;
+                blockSpanBotY = std::max(blockSpanTopY, headerTop + textH);
+                pushAnchor(b.sourceStartLine, blockSpanTopY);
+                pushAnchor(endAnchorLine, blockSpanBotY);
+                const bool hasBody = hasVisibleBodyAfterHeader(i, b.calloutQuoteId);
+                y = headerTop + textH + (hasBody ? std::round(7.0f * s) : 0.0f);
                 break;
             }
 
@@ -6868,6 +7485,7 @@ struct MarkdownPreview::Impl {
         invalidateAllTiles();
         shrinkVectorIfOversized(visuals);
         shrinkVectorIfOversized(copyButtons);
+        shrinkVectorIfOversized(calloutToggles);
         if (!printMode && qpcFreq.QuadPart > 0) {
             LARGE_INTEGER rfEnd{};
             QueryPerformanceCounter(&rfEnd);
@@ -6937,10 +7555,11 @@ struct MarkdownPreview::Impl {
 
         while (backfillNextBlock < preparedBlocks.size()) {
             auto& b = preparedBlocks[backfillNextBlock];
-            if (b.reflowStale) {
+            if (b.reflowStale && !isBlockHiddenByCollapse(b)) {
                 const float blockW = std::max(60.0f * s, b.cachedTargetWidth);
                 switch (b.kind) {
                 case BlockKind::Heading:
+                case BlockKind::CalloutHeader:
                 case BlockKind::Paragraph: {
                     auto& tb = textBoxes[b.textBoxIndex];
                     if (!tb.layout && tb.canEvict && tb.needsReflow(blockW)) {
@@ -7126,6 +7745,7 @@ struct MarkdownPreview::Impl {
         } else {
             for (size_t i = 0; i < textBoxes.size(); ++i) {
                 const auto& tb = textBoxes[i];
+                if (tb.hidden) continue;
                 const float top = tb.hasHitRect ? tb.hitRect.top : tb.y;
                 const float bot = tb.hasHitRect ? tb.hitRect.bottom : (tb.y + tb.height);
                 int b0 = 0, b1 = 0;
@@ -7479,6 +8099,7 @@ struct MarkdownPreview::Impl {
         } else {
             for (size_t i = 0; i < textBoxes.size(); ++i) {
                 const auto& tb = textBoxes[i];
+                if (tb.hidden) continue;
                 if (tb.hasHitRect && ptInRectF(tb.hitRect, xPx, yPx)) {
                     bestIdx = static_cast<int>(i);
                     break;
@@ -7489,6 +8110,7 @@ struct MarkdownPreview::Impl {
                 float bestDist = std::numeric_limits<float>::max();
                 for (size_t i = 0; i < textBoxes.size(); ++i) {
                     const auto& tb = textBoxes[i];
+                    if (tb.hidden) continue;
                     if (!tb.layout && !tb.canEvict && !tb.isMathBlock) continue;
                     const D2D1_RECT_F r = tb.hasHitRect
                         ? tb.hitRect
@@ -7540,21 +8162,28 @@ struct MarkdownPreview::Impl {
         if (!hasSelection() || !hwnd) return;
         const auto [start, end] = orderedSelection();
         std::wstring result;
+        bool wroteAny = false;
         for (int i = start.box; i <= end.box && i < static_cast<int>(textBoxes.size()); ++i) {
             const auto& tb = textBoxes[static_cast<size_t>(i)];
+            if (tb.hidden) continue;
+            if (wroteAny) {
+                int prevIdx = i - 1;
+                while (prevIdx >= start.box && textBoxes[static_cast<size_t>(prevIdx)].hidden) --prevIdx;
+                if (prevIdx >= start.box) {
+                    const auto& prevTb = textBoxes[static_cast<size_t>(prevIdx)];
+                    if (prevTb.sameRowNext) {
+                        result += L"\t";
+                    } else if (prevTb.isTableRowEnd && tb.isTableCell) {
+                        result += L"\r\n";
+                    } else {
+                        result += L"\r\n\r\n";
+                    }
+                }
+            }
             const uint32_t from = (i == start.box) ? start.pos : 0u;
             const uint32_t to = (i == end.box) ? end.pos : static_cast<uint32_t>(tb.displayText.size());
             result += tb.extractRange(from, to);
-            if (i < end.box) {
-                if (tb.sameRowNext) {
-                    result += L"\t";
-                } else if (tb.isTableRowEnd && i + 1 < static_cast<int>(textBoxes.size()) &&
-                           textBoxes[static_cast<size_t>(i + 1)].isTableCell) {
-                    result += L"\r\n";
-                } else {
-                    result += L"\r\n\r\n";
-                }
-            }
+            wroteAny = true;
         }
         copyTextToClipboard(hwnd, result);
     }
@@ -8538,6 +9167,21 @@ struct MarkdownPreview::Impl {
         if (layer == RenderLayer::DynamicOverlay) {
             if (forPrint) return;
             switch (item.kind) {
+            case VisualItem::Kind::CalloutHeader:
+                if (item.calloutFold != CalloutFold::None &&
+                    item.calloutFoldKey != 0 &&
+                    item.calloutFoldKey == hoveredCalloutToggleKey) {
+                    const auto cs = calloutStyle(item.callout, palette.dark, palette.primary);
+                    const float pad = std::round(4.0f * s);
+                    br->SetColor(toD2dColor(cs.accent, palette.dark ? 0.16f : 0.11f));
+                    fillContinuousRectCached(rt, br,
+                        item.calloutChevronRect.left - pad,
+                        item.calloutChevronRect.top - pad,
+                        item.calloutChevronRect.right + pad,
+                        item.calloutChevronRect.bottom + pad,
+                        std::round(5.0f * s));
+                }
+                break;
             case VisualItem::Kind::CodeBlockCard:
                 drawCodeCopyButton(rt, br, item, vsPal);
                 break;
@@ -8664,33 +9308,60 @@ struct MarkdownPreview::Impl {
             break;
         }
         case VisualItem::Kind::QuoteCard: {
-            const auto cs = calloutStyle(item.callout, palette.dark, palette.primary);
-            const COLORREF accentColor = (item.callout != CalloutKind::None)
-                ? cs.accent
-                : (item.quoteDepth <= 1 ? palette.primary : blendColor(palette.primary, palette.tertiary, 0.45f));
+            if (item.callout != CalloutKind::None) {
+                const auto cs = calloutStyle(item.callout, palette.dark, palette.primary);
+                const COLORREF bgBase = forPrint ? RGB(255, 255, 255) : palette.cardBg;
+                const float tintAlpha = forPrint ? 0.07f : (palette.dark ? 0.13f : 0.085f);
+                const COLORREF fillColor = blendColor(bgBase, cs.accent, tintAlpha);
+                br->SetColor(toD2dColor(fillColor));
+                fillContinuousRectCached(rt, br,
+                    item.rect.left, item.rect.top, item.rect.right, item.rect.bottom, item.radius);
 
-            const float barW = 3.5f * s;
-            const float barLeft = item.rect.left + std::round(1.0f * s);
-            const float barPadY = std::round(2.0f * s);
-            const float barTop = item.rect.top + barPadY;
-            const float barBot = std::max(barTop + barW, item.rect.bottom - barPadY);
-            const D2D1_ROUNDED_RECT barRr = makeRoundedRect(
-                barLeft, barTop, barLeft + barW, barBot, barW * 0.5f);
-            br->SetColor(toD2dColor(accentColor));
-            rt->FillRoundedRectangle(&barRr, br);
+                const float strokeW = std::max(1.0f, std::round(1.0f * s));
+                const float half = strokeW * 0.5f;
+                br->SetColor(toD2dColor(cs.accent, forPrint ? 0.28f : (palette.dark ? 0.30f : 0.22f)));
+                drawContinuousRectCached(rt, br,
+                    item.rect.left + half, item.rect.top + half,
+                    item.rect.right - half, item.rect.bottom - half,
+                    std::max(0.5f, item.radius - half), strokeW);
+            } else {
+                const COLORREF accentColor = (item.quoteDepth <= 1)
+                    ? palette.primary
+                    : blendColor(palette.primary, palette.tertiary, 0.45f);
+
+                const float barW = 3.5f * s;
+                const float barLeft = item.rect.left + std::round(1.0f * s);
+                const float barPadY = std::round(2.0f * s);
+                const float barTop = item.rect.top + barPadY;
+                const float barBot = std::max(barTop + barW, item.rect.bottom - barPadY);
+                const D2D1_ROUNDED_RECT barRr = makeRoundedRect(
+                    barLeft, barTop, barLeft + barW, barBot, barW * 0.5f);
+                br->SetColor(toD2dColor(accentColor));
+                rt->FillRoundedRectangle(&barRr, br);
+            }
             break;
         }
         case VisualItem::Kind::CalloutHeader: {
             const auto cs = calloutStyle(item.callout, palette.dark, palette.primary);
-            const float cy = (item.rect.top + item.rect.bottom) * 0.5f;
-            const float dotR = 4.0f * s;
+            const bool isFoldable = (item.calloutFold != CalloutFold::None);
+            if (layer == RenderLayer::Full && !forPrint && isFoldable &&
+                item.calloutFoldKey != 0 && item.calloutFoldKey == hoveredCalloutToggleKey) {
+                const float pad = std::round(4.0f * s);
+                br->SetColor(toD2dColor(cs.accent, palette.dark ? 0.16f : 0.11f));
+                fillContinuousRectCached(rt, br,
+                    item.calloutChevronRect.left - pad,
+                    item.calloutChevronRect.top - pad,
+                    item.calloutChevronRect.right + pad,
+                    item.calloutChevronRect.bottom + pad,
+                    std::round(5.0f * s));
+            }
             br->SetColor(toD2dColor(cs.accent));
-            const D2D1_ELLIPSE el{makePointF(item.rect.left + dotR, cy), dotR, dotR};
-            rt->FillEllipse(&el, br);
-            if (calloutTitleFmt && cs.title && cs.title[0] != L'\0') {
-                const D2D1_RECT_F tr = makeRectF(item.rect.left + dotR * 2.0f + 7.0f * s, item.rect.top, item.rect.right, item.rect.bottom);
-                rt->DrawText(cs.title, static_cast<UINT32>(wcslen(cs.title)),
-                    calloutTitleFmt.get(), &tr, br);
+            drawCalloutIcon(drawCtx.d2dFactory, rt, br, roundStrokeStyle.get(),
+                item.callout, item.calloutIconRect, s);
+            if (isFoldable) {
+                br->SetColor(toD2dColor(cs.accent, forPrint ? 0.78f : 0.85f));
+                drawCalloutChevron(rt, br, roundStrokeStyle.get(),
+                    item.calloutChevronRect, item.calloutCollapsed, s);
             }
             break;
         }
@@ -9760,7 +10431,7 @@ struct MarkdownPreview::Impl {
                     mmHand = (st.hoveredBtn >= 0 || st.hoveredNodeIdx >= 0);
                     mmCanvas = !mmHand;
                 }
-                const bool hand = mmHand || !hoveredHref.empty() || hoveredCopyBlock >= 0;
+                const bool hand = mmHand || !hoveredHref.empty() || hoveredCopyBlock >= 0 || hoveredCalloutToggleKey != 0;
                 SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : (mmCanvas ? IDC_ARROW : IDC_IBEAM)));
                 return TRUE;
             }
@@ -9784,6 +10455,13 @@ struct MarkdownPreview::Impl {
                     SetTimer(wnd, kCopyFeedbackTimerId, 1500, nullptr);
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+
+            for (const auto& ct : calloutToggles) {
+                if (ptInRectF(ct.chevronRect, xPx, yPx) || ptInRectF(ct.iconRect, xPx, yPx)) {
+                    toggleCalloutFold(ct.foldKey, ct.collapsed);
                     return 0;
                 }
             }
@@ -10140,6 +10818,8 @@ struct MarkdownPreview::Impl {
             }
 
             const int nextCopy = hitTestCopyButton(xPx, yPx);
+            const CalloutToggleHit* toggleHit = (nextCopy < 0) ? hitTestCalloutToggle(xPx, yPx) : nullptr;
+            const uint64_t nextToggleKey = toggleHit ? toggleHit->foldKey : 0;
             std::wstring href;
             if (nextCopy < 0) {
                 hitTestDoc(xPx, yPx, &href);
@@ -10153,13 +10833,15 @@ struct MarkdownPreview::Impl {
                 TrackMouseEvent(&tme);
                 trackingMouseLeave = true;
             }
-            if (mmHoverChanged || nextCopy != hoveredCopyBlock || href != hoveredHref) {
+            if (mmHoverChanged || nextCopy != hoveredCopyBlock || nextToggleKey != hoveredCalloutToggleKey || href != hoveredHref) {
                 const bool copyChanged = (nextCopy != hoveredCopyBlock);
+                const bool toggleChanged = (nextToggleKey != hoveredCalloutToggleKey);
                 hoveredCopyBlock = nextCopy;
+                hoveredCalloutToggleKey = nextToggleKey;
                 hoveredHref = std::move(href);
-                const bool hand = !hoveredHref.empty() || hoveredCopyBlock >= 0;
+                const bool hand = !hoveredHref.empty() || hoveredCopyBlock >= 0 || hoveredCalloutToggleKey != 0;
                 SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_IBEAM));
-                if (mmHoverChanged || copyChanged) {
+                if (mmHoverChanged || copyChanged || toggleChanged) {
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
                     if (frameWakeCallback) frameWakeCallback();
@@ -10236,6 +10918,9 @@ struct MarkdownPreview::Impl {
                     break;
                 case PreviewLinkKind::Invalid:
                 default:
+                    if (const auto* ct = hitTestCalloutToggle(xPx, yPx)) {
+                        toggleCalloutFold(ct->foldKey, ct->collapsed);
+                    }
                     break;
                 }
             }
@@ -10274,6 +10959,10 @@ struct MarkdownPreview::Impl {
                     hoveredCopyBlock = -1;
                     needRepaint = true;
                 }
+                if (hoveredCalloutToggleKey != 0) {
+                    hoveredCalloutToggleKey = 0;
+                    needRepaint = true;
+                }
                 hoveredHref.clear();
                 if (needRepaint) {
                     backbufferValid = false;
@@ -10289,11 +10978,19 @@ struct MarkdownPreview::Impl {
                 return 0;
             }
             if (ctrl && wParam == 'A') {
-                if (!textBoxes.empty()) {
-                    selAnchor = {0, 0};
+                int firstVis = -1;
+                int lastVis = -1;
+                for (int i = 0; i < static_cast<int>(textBoxes.size()); ++i) {
+                    if (!textBoxes[static_cast<size_t>(i)].hidden) {
+                        if (firstVis < 0) firstVis = i;
+                        lastVis = i;
+                    }
+                }
+                if (firstVis >= 0 && lastVis >= firstVis) {
+                    selAnchor = {firstVis, 0};
                     selFocus = {
-                        static_cast<int>(textBoxes.size()) - 1,
-                        static_cast<uint32_t>(textBoxes.back().displayText.size()),
+                        lastVis,
+                        static_cast<uint32_t>(textBoxes[static_cast<size_t>(lastVis)].displayText.size()),
                     };
                     backbufferValid = false;
                     InvalidateRect(wnd, nullptr, FALSE);
@@ -10353,6 +11050,7 @@ struct MarkdownPreview::Impl {
         pressedMindmapSourceLine = -1;
         hoveredCopyBlock = -1;
         copiedBlock = -1;
+        hoveredCalloutToggleKey = 0;
         hoveredHref.clear();
         hoveredMindmapIdx = -1;
         hoveredFlowchartIdx = -1;
@@ -10431,6 +11129,8 @@ struct MarkdownPreview::Impl {
             std::vector<PreparedBlock>().swap(preparedBlocks);
             std::vector<VisualItem>().swap(visuals);
             std::vector<CopyButtonHit>().swap(copyButtons);
+            std::vector<CalloutToggleHit>().swap(calloutToggles);
+            calloutFoldOverrides.clear();
             std::vector<MindmapRuntimeState>().swap(mindmapStates);
             std::vector<FlowchartRuntimeState>().swap(flowchartStates);
             std::vector<std::vector<uint32_t>>().swap(visualBins);
@@ -10458,6 +11158,7 @@ struct MarkdownPreview::Impl {
             } else {
                 parsed = parseMarkdownDoc(utf8, englishUi);
             }
+            pruneCalloutFoldOverrides();
             astBlocksLoaded = true;
         }
         selAnchor = {};
@@ -10465,6 +11166,7 @@ struct MarkdownPreview::Impl {
         hoveredHref.clear();
         hoveredCopyBlock = -1;
         copiedBlock = -1;
+        hoveredCalloutToggleKey = 0;
         panningMindmap = false;
         panningIsFlowchart = false;
         hoveredMindmapIdx = -1;
@@ -10598,12 +11300,14 @@ void MarkdownPreview::configureInitial(
         impl_->fallbackSourceUtf8.assign(utf8.data(), utf8.size());
     }
     impl_->parsed = parseMarkdownDoc(utf8, impl_->englishUi);
+    impl_->calloutFoldOverrides.clear();
     impl_->astBlocksLoaded = !utf8.empty();
     impl_->selAnchor = {};
     impl_->selFocus = {};
     impl_->hoveredHref.clear();
     impl_->hoveredCopyBlock = -1;
     impl_->copiedBlock = -1;
+    impl_->hoveredCalloutToggleKey = 0;
     impl_->panningMindmap = false;
     impl_->panningIsFlowchart = false;
     impl_->hoveredMindmapIdx = -1;
@@ -10655,6 +11359,7 @@ void MarkdownPreview::setLoadingPlaceholder(bool loading) {
         std::vector<PreparedBlock>().swap(impl_->preparedBlocks);
         std::vector<VisualItem>().swap(impl_->visuals);
         std::vector<CopyButtonHit>().swap(impl_->copyButtons);
+        std::vector<CalloutToggleHit>().swap(impl_->calloutToggles);
     }
     impl_->blocksDirty = true;
     impl_->reflowDirty = true;
@@ -10981,6 +11686,9 @@ void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget, bool rel
         std::vector<PreparedBlock>().swap(impl_->preparedBlocks);
         std::vector<VisualItem>().swap(impl_->visuals);
         std::vector<CopyButtonHit>().swap(impl_->copyButtons);
+        std::vector<CalloutToggleHit>().swap(impl_->calloutToggles);
+        impl_->calloutFoldOverrides.clear();
+        impl_->hoveredCalloutToggleKey = 0;
         std::vector<std::vector<uint32_t>>().swap(impl_->visualBins);
         std::vector<std::vector<uint32_t>>().swap(impl_->textBoxBins);
         std::vector<uint32_t>().swap(impl_->frameVisIndices);
@@ -10998,7 +11706,6 @@ void MarkdownPreview::releaseTransientBuffers(bool releaseDeviceTarget, bool rel
         impl_->listNumFmt.reset();
         impl_->codeLangFmt.reset();
         impl_->copyBtnFmt.reset();
-        impl_->calloutTitleFmt.reset();
         impl_->mindmapBadgeFmt.reset();
         impl_->mindmapHintFmt.reset();
         impl_->blocksDirty = true;
@@ -11399,7 +12106,15 @@ static std::vector<PdfPageSlice> computePdfPages(MarkdownPreview::Impl& impl, fl
                 case VisualItem::Kind::ListBullet:
                 case VisualItem::Kind::ListNumber:
                 case VisualItem::Kind::TaskBox:
-                case VisualItem::Kind::CalloutHeader:
+                case VisualItem::Kind::CalloutHeader: {
+                    const float hdrTop = (v.calloutCardTopY > 0.0f)
+                        ? std::min(v.rect.top, v.calloutCardTopY)
+                        : v.rect.top;
+                    if (hdrTop > curY + minAdvance && itemH <= printableH) {
+                        splitY = std::min(splitY, hdrTop);
+                    }
+                    break;
+                }
                 case VisualItem::Kind::MathBlockCard:
                 case VisualItem::Kind::MindmapCard:
                 case VisualItem::Kind::FlowchartCard:
@@ -11438,6 +12153,15 @@ static std::vector<PdfPageSlice> computePdfPages(MarkdownPreview::Impl& impl, fl
                     if (v.textBoxIndex >= impl.textBoxes.size()) break;
                     auto& tb = impl.textBoxes[v.textBoxIndex];
                     if (tb.isTableCell) break;
+                    if (v.isCalloutTitle && itemH <= printableH) {
+                        const float hdrTop = (v.calloutCardTopY > 0.0f)
+                            ? std::min(v.rect.top, v.calloutCardTopY)
+                            : v.rect.top;
+                        if (hdrTop > curY + minAdvance) {
+                            splitY = std::min(splitY, hdrTop);
+                        }
+                        break;
+                    }
                     if (v.isHeading && v.rect.top > curY + minAdvance && itemH <= printableH) {
                         splitY = std::min(splitY, v.rect.top);
                         break;
@@ -11479,7 +12203,7 @@ static std::vector<PdfPageSlice> computePdfPages(MarkdownPreview::Impl& impl, fl
 
             for (const auto& v : impl.visuals) {
                 const bool isHeaderItem = (v.kind == VisualItem::Kind::TextBoxRef && v.isHeading) ||
-                                          (v.kind == VisualItem::Kind::CalloutHeader);
+                                          (v.kind == VisualItem::Kind::CalloutHeader && v.calloutHasBody);
                 if (!isHeaderItem) continue;
                 if (v.rect.top > curY + minAdvance && v.rect.bottom <= splitY + 0.5f &&
                     (splitY - v.rect.bottom) < orphanMargin) {
@@ -11493,7 +12217,10 @@ static std::vector<PdfPageSlice> computePdfPages(MarkdownPreview::Impl& impl, fl
                         }
                     }
                     if (!hasBodyBelow) {
-                        splitY = std::min(splitY, v.rect.top);
+                        const float hdrTop = (v.kind == VisualItem::Kind::CalloutHeader && v.calloutCardTopY > 0.0f)
+                            ? std::min(v.rect.top, v.calloutCardTopY)
+                            : v.rect.top;
+                        splitY = std::min(splitY, hdrTop);
                     }
                 }
             }
